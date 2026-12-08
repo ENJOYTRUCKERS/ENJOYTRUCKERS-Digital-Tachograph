@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.1.45"
+version = "0.1.46"
 description = "ENJOYTRUCKERS Digital Tachograph Client"
 authors = ["ENJOYTRUCKERS"]
 edition = "2021"
