@@ -90,8 +90,8 @@ pub(crate) mod win_impl {
                 Err(e) => {
                     running_thread.store(false, Ordering::SeqCst);
                     let _ = init_tx.send(Err(format!(
-                        "ETS2プロセス音声の初期化に失敗しました (Windows 10/11 Build 20348以降が必要): {:?}",
-                        e
+                        "ETS2プロセス音声の初期化に失敗しました (pid={}, Windows 10/11 Build 20348以降が必要): {:?}",
+                        pid, e
                     )));
                     return;
                 }
@@ -106,8 +106,8 @@ pub(crate) mod win_impl {
             {
                 running_thread.store(false, Ordering::SeqCst);
                 let _ = init_tx.send(Err(format!(
-                    "WASAPI 音声クライアント初期化失敗: {:?}",
-                    e
+                    "WASAPI 音声クライアント初期化失敗 (pid={}): {:?}",
+                    pid, e
                 )));
                 return;
             }
@@ -116,7 +116,7 @@ pub(crate) mod win_impl {
                 Ok(h) => h,
                 Err(e) => {
                     running_thread.store(false, Ordering::SeqCst);
-                    let _ = init_tx.send(Err(format!("WASAPI イベント取得失敗: {:?}", e)));
+                    let _ = init_tx.send(Err(format!("WASAPI イベント取得失敗 (pid={}): {:?}", pid, e)));
                     return;
                 }
             };
@@ -126,8 +126,8 @@ pub(crate) mod win_impl {
                 Err(e) => {
                     running_thread.store(false, Ordering::SeqCst);
                     let _ = init_tx.send(Err(format!(
-                        "WASAPI キャプチャクライアント取得失敗: {:?}",
-                        e
+                        "WASAPI キャプチャクライアント取得失敗 (pid={}): {:?}",
+                        pid, e
                     )));
                     return;
                 }
@@ -135,7 +135,7 @@ pub(crate) mod win_impl {
 
             if let Err(e) = audio_client.start_stream() {
                 running_thread.store(false, Ordering::SeqCst);
-                let _ = init_tx.send(Err(format!("WASAPI ストリーム開始失敗: {:?}", e)));
+                let _ = init_tx.send(Err(format!("WASAPI ストリーム開始失敗 (pid={}): {:?}", pid, e)));
                 return;
             }
 
@@ -208,6 +208,10 @@ pub(crate) mod win_impl {
 
         spawn_loopback_worker(running, pid, move |pcm| {
             queue.extend(pcm);
+            if queue.len() > MAX_PCM_BUFFER_BYTES {
+                let excess = queue.len() - MAX_PCM_BUFFER_BYTES;
+                queue.drain(..excess);
+            }
             while queue.len() >= chunk_bytes {
                 let mut out = Vec::with_capacity(chunk_bytes);
                 for _ in 0..chunk_bytes {
