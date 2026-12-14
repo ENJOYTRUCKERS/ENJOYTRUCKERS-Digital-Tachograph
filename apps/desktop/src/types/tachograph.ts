@@ -523,3 +523,45 @@ export interface NativeRecordingInfo {
   hdrEnabled: boolean;
   sdrWhiteNits: number;
 }
+
+export type EarthDatasetId = "ets2" | "ats" | "sakurajimap";
+
+export interface DetectedEarthSource {
+  dataset: string;
+  gameDir: string;
+  buildId: string | null;
+  scsFiles: string[];
+  dlcNames: string[];
+}
+
+export interface EarthExtractProgressEvent {
+  phase: string;
+  current: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
+export interface EarthSyncProgressEvent {
+  phase: string;
+  uploadedFiles: number;
+  totalFiles: number;
+  reusedFiles: number;
+  uploadedBytes: number;
+  totalBytes: number;
+  speedMbps: number;
+  etaSeconds: number;
+}
+
+export interface EarthSyncReport {
+  dataset: string;
+  buildId: string;
+  extractedSectors: number;
+  totalFiles: number;
+  uploadedFiles: number;
+  reusedFiles: number;
+  transferredBytes: number;
+  speedMbps: number;
+  versionPath: string | null;
+  exportedLocalDir: string | null;
+}

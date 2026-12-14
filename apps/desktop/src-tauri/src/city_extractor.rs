@@ -42,7 +42,7 @@ pub struct CitySyncSummary {
     pub synced_count: usize,
 }
 
-fn read_build_id(app_id: &str) -> Option<String> {
+pub(crate) fn read_build_id(app_id: &str) -> Option<String> {
     let manifest_name = format!("appmanifest_{}.acf", app_id);
     for steamapps in collect_steamapps_dirs() {
         let p = steamapps.join(&manifest_name);

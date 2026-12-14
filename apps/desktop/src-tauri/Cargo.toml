@@ -43,6 +43,7 @@ tauri-plugin-process = "2.3.1"
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-single-instance = "2.4.2"
 sysinfo = "0.33"
+enjoy-earth-core = { path = "../../../tools/enjoy-earth-core" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = "0.17"

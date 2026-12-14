@@ -1,10 +1,685 @@
-import React from "react";
-import { FlaskConical, GraduationCap, Settings } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FlaskConical,
+  FolderOpen,
+  FolderOutput,
+  Globe,
+  GraduationCap,
+  HardDriveUpload,
+  PackagePlus,
+  RefreshCw,
+  Settings,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import type {
   CompanionInfo,
   DesktopFeatureFlags,
+  DetectedEarthSource,
+  EarthDatasetId,
+  EarthExtractProgressEvent,
+  EarthSyncProgressEvent,
+  EarthSyncReport,
   OverlayState,
 } from "../types/tachograph";
+
+export const DEFAULT_EARTH_LAN_URL = "";
+
+export function resolveEffectiveLanUrlOverride(lanUrl: string): string | null {
+  const trimmed = lanUrl.trim();
+  if (!trimmed || trimmed === DEFAULT_EARTH_LAN_URL) {
+    return null;
+  }
+  return trimmed;
+}
+
+export type TauriInvokeFn = <T>(
+  cmd: string,
+  args?: Record<string, unknown>
+) => Promise<T>;
+
+export function sanitizeEarthError(
+  err: unknown,
+  secrets: string[] = []
+): string {
+  let text = err instanceof Error ? err.message : String(err ?? "不明なエラー");
+  for (const secret of secrets) {
+    const trimmed = secret.trim();
+    if (trimmed) {
+      text = text.split(trimmed).join("[REDACTED]");
+    }
+    if (secret && secret !== trimmed) {
+      text = text.split(secret).join("[REDACTED]");
+    }
+  }
+  return text;
+}
+
+export async function invokeEarthScanSources(
+  params: {
+    token: string;
+    portalUrl?: string;
+  },
+  invokeFn: TauriInvokeFn = invoke
+): Promise<DetectedEarthSource[]> {
+  const token = params.token.trim();
+  if (!token) {
+    throw new Error("ポータル連携ログインが完了していません。");
+  }
+  try {
+    return await invokeFn<DetectedEarthSource[]>("earth_scan_sources", {
+      token,
+      portalUrl: params.portalUrl?.trim() || null,
+    });
+  } catch (err) {
+    throw new Error(sanitizeEarthError(err, [token]));
+  }
+}
+
+export async function invokeEarthExtractAndSync(
+  params: {
+    token: string;
+    dataset: EarthDatasetId;
+    sourceDirOverride?: string | null;
+    modPaths?: string[];
+    lanUrlOverride?: string | null;
+    exportLocalDir?: string | null;
+    portalUrl?: string;
+  },
+  invokeFn: TauriInvokeFn = invoke
+): Promise<EarthSyncReport> {
+  const token = params.token.trim();
+  if (!token) {
+    throw new Error("ポータル連携ログインが完了していません。");
+  }
+  const modPaths = (params.modPaths ?? [])
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const exportLocalDir = params.exportLocalDir?.trim() || null;
+  const lanUrlOverride = exportLocalDir
+    ? null
+    : params.lanUrlOverride?.trim() || null;
+
+  try {
+    return await invokeFn<EarthSyncReport>("earth_extract_and_lan_sync", {
+      token,
+      dataset: params.dataset,
+      sourceDirOverride: params.sourceDirOverride?.trim() || null,
+      modPaths,
+      lanUrlOverride,
+      exportLocalDir,
+      portalUrl: params.portalUrl?.trim() || null,
+    });
+  } catch (err) {
+    throw new Error(sanitizeEarthError(err, [token]));
+  }
+}
+
+const DATASET_OPTIONS: { id: EarthDatasetId; label: string }[] = [
+  { id: "ets2", label: "ETS2" },
+  { id: "ats", label: "ATS" },
+  { id: "sakurajimap", label: "SAKURAJIMAP (Mod)" },
+];
+
+const PHASE_LABELS: Record<string, string> = {
+  mount: "アーカイブ読込",
+  defs: "定義・ロケール解析",
+  parse_sectors: "3Dセクタ解析",
+  write_chunks: "EJC1 3Dチャンク生成",
+  write_2d: "E2D1 2Dタイル生成",
+  write_nav: "3Dナビグラフ・POI生成",
+  manifest: "SHA-256 マニフェスト検証",
+  create_session: "LANセッション作成",
+  uploading: "1Gbps LAN 差分転送",
+  commit: "アトミック公開",
+  export_local: "ローカルフォルダ書き出し",
+  done: "完了",
+};
+
+function formatPhaseLabel(phase: string): string {
+  return PHASE_LABELS[phase] ?? phase;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${Math.round(bytes)} B`;
+}
+
+function formatMegabytesPerSec(speedMbps: number): string {
+  if (!Number.isFinite(speedMbps) || speedMbps <= 0) return "0.0 MB/s";
+  return `${(speedMbps / 8).toFixed(1)} MB/s`;
+}
+
+interface FounderEarthSyncPanelProps {
+  telemetryToken: string;
+  portalUrl: string;
+}
+
+const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
+  telemetryToken,
+  portalUrl,
+}) => {
+  const [dataset, setDataset] = useState<EarthDatasetId>("ets2");
+  const [lanUrl, setLanUrl] = useState<string>(DEFAULT_EARTH_LAN_URL);
+  const [sourceDirOverride, setSourceDirOverride] = useState<string>("");
+  const [modPaths, setModPaths] = useState<string[]>([]);
+  const [detectedSources, setDetectedSources] = useState<DetectedEarthSource[]>(
+    []
+  );
+  const [hasScanned, setHasScanned] = useState<boolean>(false);
+  const [isScanning, setIsScanning] = useState<boolean>(false);
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [extractProgress, setExtractProgress] =
+    useState<EarthExtractProgressEvent | null>(null);
+  const [syncProgress, setSyncProgress] =
+    useState<EarthSyncProgressEvent | null>(null);
+  const [syncReport, setSyncReport] = useState<EarthSyncReport | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const unlistenExtract = listen<EarthExtractProgressEvent>(
+      "earth_extract_progress",
+      (event) => {
+        if (active) {
+          setExtractProgress(event.payload);
+        }
+      }
+    ).catch(() => () => {});
+
+    const unlistenSync = listen<EarthSyncProgressEvent>(
+      "earth_sync_progress",
+      (event) => {
+        if (active) {
+          setSyncProgress(event.payload);
+        }
+      }
+    ).catch(() => () => {});
+
+    return () => {
+      active = false;
+      unlistenExtract.then((fn) => fn());
+      unlistenSync.then((fn) => fn());
+    };
+  }, []);
+
+  const matchedSource =
+    detectedSources.find((src) => src.dataset === dataset) ?? null;
+
+  const handleScanSources = async () => {
+    if (isScanning || isRunning) return;
+    setErrorText(null);
+    setIsScanning(true);
+    try {
+      const sources = await invokeEarthScanSources({
+        token: telemetryToken,
+        portalUrl,
+      });
+      setDetectedSources(sources);
+      setHasScanned(true);
+    } catch (err) {
+      setErrorText(sanitizeEarthError(err, [telemetryToken]));
+    } finally {
+      setIsScanning(false);
+    }
+  };
+
+  const handlePickSourceDir = async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "ゲームまたは展開済みソースフォルダを選択",
+      });
+      if (typeof selected === "string" && selected.trim()) {
+        setSourceDirOverride(selected.trim());
+      }
+    } catch (err) {
+      setErrorText(sanitizeEarthError(err, [telemetryToken]));
+    }
+  };
+
+  const handlePickModFiles = async () => {
+    try {
+      const selected = await openDialog({
+        directory: false,
+        multiple: true,
+        title: "Mod (.scs) ファイルを選択",
+        filters: [{ name: "SCS Archive", extensions: ["scs"] }],
+      });
+      if (!selected) return;
+      const incoming = Array.isArray(selected) ? selected : [selected];
+      setModPaths((prev) => {
+        const next = [...prev];
+        for (const item of incoming) {
+          const clean = item.trim();
+          if (clean && !next.includes(clean)) {
+            next.push(clean);
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      setErrorText(sanitizeEarthError(err, [telemetryToken]));
+    }
+  };
+
+  const handleRunLanSync = async () => {
+    if (isRunning) return;
+    setErrorText(null);
+    setSyncReport(null);
+    setExtractProgress(null);
+    setSyncProgress(null);
+    setIsRunning(true);
+    try {
+      const report = await invokeEarthExtractAndSync({
+        token: telemetryToken,
+        dataset,
+        sourceDirOverride: sourceDirOverride || null,
+        modPaths,
+        lanUrlOverride: resolveEffectiveLanUrlOverride(lanUrl),
+        exportLocalDir: null,
+        portalUrl,
+      });
+      setSyncReport(report);
+    } catch (err) {
+      setErrorText(sanitizeEarthError(err, [telemetryToken]));
+    } finally {
+      setIsRunning(false);
+    }
+  };
+
+  const handleRunLocalExport = async () => {
+    if (isRunning) return;
+    setErrorText(null);
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "書き出し先フォルダを選択 (USB / rsync 用)",
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      setSyncReport(null);
+      setExtractProgress(null);
+      setSyncProgress(null);
+      setIsRunning(true);
+      try {
+        const report = await invokeEarthExtractAndSync({
+          token: telemetryToken,
+          dataset,
+          sourceDirOverride: sourceDirOverride || null,
+          modPaths,
+          lanUrlOverride: null,
+          exportLocalDir: selected,
+          portalUrl,
+        });
+        setSyncReport(report);
+      } finally {
+        setIsRunning(false);
+      }
+    } catch (err) {
+      setErrorText(sanitizeEarthError(err, [telemetryToken]));
+    }
+  };
+
+  const activeProgressPercent = (() => {
+    if (syncProgress) {
+      if (syncProgress.phase === "done") return 100;
+      if (syncProgress.totalBytes > 0) {
+        return Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round((syncProgress.uploadedBytes / syncProgress.totalBytes) * 100)
+          )
+        );
+      }
+      if (syncProgress.totalFiles > 0) {
+        return Math.min(
+          100,
+          Math.max(
+            0,
+            Math.round(
+              ((syncProgress.uploadedFiles + syncProgress.reusedFiles) /
+                syncProgress.totalFiles) *
+                100
+            )
+          )
+        );
+      }
+      return 10;
+    }
+    if (extractProgress) {
+      return Math.min(100, Math.max(0, Math.round(extractProgress.percent)));
+    }
+    return 0;
+  })();
+
+  const activePhaseLabel = syncProgress
+    ? formatPhaseLabel(syncProgress.phase)
+    : extractProgress
+    ? formatPhaseLabel(extractProgress.phase)
+    : "待機中";
+
+  return (
+    <div className="bg-[#1b142c] border border-purple-500/40 p-2.5 space-y-2.5">
+      <div className="flex items-start justify-between gap-2 border-b border-purple-500/25 pb-2">
+        <div className="min-w-0">
+          <div className="font-bold text-purple-200 flex items-center gap-1.5">
+            <Globe className="w-3.5 h-3.5 shrink-0 text-[#ff1155]" />
+            <span>ENJOY Earth マップ抽出・LAN同期 (Founder限定)</span>
+          </div>
+          <p className="text-[11px] text-zinc-300 mt-0.5 leading-snug">
+            SCSゲームデータから著作権クリーンな3D/2D/ナビデータを抽出し、1Gbps LAN 差分同期またはオフライン書き出しを行います。
+          </p>
+        </div>
+        <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-[2px] bg-[#ff1155]/15 border border-[#ff1155]/40 text-[#ff6692] text-[10px] font-bold">
+          <ShieldCheck className="w-3 h-3" />
+          <span>3層認可保護</span>
+        </span>
+      </div>
+
+      {/* Dataset Selector & Steam Scan */}
+      <div className="grid grid-cols-2 gap-2">
+        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1.5">
+          <div className="text-[11px] font-bold text-[#64c4ed]">
+            抽出対象データセット
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {DATASET_OPTIONS.map((opt) => {
+              const active = dataset === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={isRunning}
+                  onClick={() => setDataset(opt.id)}
+                  className={`px-2 py-1 text-[11px] font-bold rounded-[2px] border transition-colors ${
+                    active
+                      ? "bg-[#ff1155] border-[#ff1155] text-white"
+                      : "bg-[#0e101c] border-[#2a2e45] text-zinc-300 hover:border-purple-400/60"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+          {dataset === "sakurajimap" && (
+            <div className="bg-[#182235] border border-[#3ca4d4]/40 px-2 py-1 text-[10px] text-sky-200 leading-snug">
+              Phase 2: SAKURAJIMAP (1:1・左側通行) の Mod .scs を追加して抽出・LAN同期できます
+            </div>
+          )}
+          <div className="flex items-center gap-1.5 pt-0.5">
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={handlePickSourceDir}
+              className="px-2 py-1 bg-[#25283d] hover:bg-[#313552] text-zinc-200 text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
+            >
+              <FolderOpen className="w-3 h-3" />
+              <span>ソースフォルダ指定</span>
+            </button>
+            <button
+              type="button"
+              disabled={isRunning}
+              onClick={handlePickModFiles}
+              className="px-2 py-1 bg-[#25283d] hover:bg-[#313552] text-zinc-200 text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
+            >
+              <PackagePlus className="w-3 h-3" />
+              <span>Mod .scs 追加</span>
+            </button>
+          </div>
+          {sourceDirOverride && (
+            <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-300 bg-[#0e101c] border border-[#2a2e45] px-1.5 py-0.5">
+              <span className="truncate">指定: {sourceDirOverride}</span>
+              <button
+                type="button"
+                aria-label="ソース指定を解除"
+                onClick={() => setSourceDirOverride("")}
+                className="text-zinc-400 hover:text-white shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[#64c4ed]">
+              Steam 環境検出
+            </span>
+            <button
+              type="button"
+              disabled={isScanning || isRunning || !telemetryToken}
+              onClick={handleScanSources}
+              className="px-2 py-0.5 bg-[#3ca4d4] hover:bg-[#3393c0] disabled:opacity-50 text-white text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${isScanning ? "animate-spin" : ""}`}
+              />
+              <span>Steam環境をスキャン</span>
+            </button>
+          </div>
+
+          {matchedSource ? (
+            <div className="text-[10px] text-zinc-300 space-y-0.5">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-white">
+                  {matchedSource.dataset.toUpperCase()}
+                </span>
+                <span className="font-mono tabular-nums text-[#64c4ed]">
+                  Build {matchedSource.buildId || "未取得"} / DLC{" "}
+                  {matchedSource.dlcNames.length}件
+                </span>
+              </div>
+              <div className="truncate text-zinc-400">
+                {matchedSource.gameDir}
+              </div>
+            </div>
+          ) : (
+            <div className="text-[10px] text-zinc-400 leading-snug">
+              {hasScanned
+                ? `${dataset.toUpperCase()} の自動検出なし（手動指定または Mod .scs を追加してください）`
+                : "「Steam環境をスキャン」で導入済みビルドIDとDLCを自動確認できます。"}
+            </div>
+          )}
+
+          {detectedSources.length > 0 && (
+            <div className="text-[10px] text-zinc-400 font-mono tabular-nums">
+              検出済み:{" "}
+              {detectedSources
+                .map(
+                  (s) =>
+                    `${s.dataset.toUpperCase()}(DLC:${s.dlcNames.length})`
+                )
+                .join(" / ")}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Mod .scs list (highlighted for SAKURAJIMAP or when custom mods are attached) */}
+      {(dataset === "sakurajimap" || modPaths.length > 0) && (
+        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-bold text-purple-300">
+              追加 Mod アーカイブ ({modPaths.length}件)
+            </span>
+            {dataset === "sakurajimap" && modPaths.length === 0 && (
+              <span className="text-[10px] text-amber-300">
+                SAKURAJIMAP の .scs ファイルを追加してください
+              </span>
+            )}
+          </div>
+          {modPaths.length > 0 && (
+            <div className="space-y-1 max-h-20 overflow-y-auto">
+              {modPaths.map((modPath) => (
+                <div
+                  key={modPath}
+                  className="flex items-center justify-between gap-2 bg-[#0e101c] border border-[#2a2e45] px-2 py-0.5 text-[10px] text-zinc-200"
+                >
+                  <span className="truncate font-mono">{modPath}</span>
+                  <button
+                    type="button"
+                    aria-label="Modを削除"
+                    disabled={isRunning}
+                    onClick={() =>
+                      setModPaths((prev) => prev.filter((p) => p !== modPath))
+                    }
+                    className="text-zinc-400 hover:text-red-400 shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* LAN Ingest Endpoint Input */}
+      <div className="bg-[#151828] border border-[#2a2e45] p-2 flex items-center gap-2">
+        <label
+          htmlFor="earth-lan-endpoint"
+          className="text-[11px] font-bold text-[#64c4ed] shrink-0"
+        >
+          LAN 転送先
+        </label>
+        <input
+          id="earth-lan-endpoint"
+          type="text"
+          value={lanUrl}
+          disabled={isRunning}
+          onChange={(e) => setLanUrl(e.target.value)}
+          placeholder="未指定時はポータル発行の LAN URL を自動使用"
+          className="flex-1 bg-[#0e101c] border border-[#2a2e45] focus:border-[#3ca4d4] focus:outline-none px-2 py-1 text-[11px] font-mono text-white rounded-[2px]"
+        />
+      </div>
+
+      {/* Live Progress Bar */}
+      {(isRunning || extractProgress || syncProgress) && (
+        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-bold text-white">{activePhaseLabel}</span>
+            <span className="font-mono tabular-nums text-[#64c4ed] font-bold">
+              {activeProgressPercent}%
+            </span>
+          </div>
+          <div className="h-2 bg-[#0e101c] border border-[#2a2e45] overflow-hidden rounded-[2px]">
+            <div
+              className="h-full bg-gradient-to-r from-[#ff1155] to-[#3ca4d4] transition-all duration-150"
+              style={{ width: `${activeProgressPercent}%` }}
+            />
+          </div>
+          {syncProgress ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-zinc-300 font-mono tabular-nums">
+              <span>
+                再利用 {syncProgress.reusedFiles} / {syncProgress.totalFiles}{" "}
+                (転送 {syncProgress.uploadedFiles})
+              </span>
+              <span>
+                {formatMegabytesPerSec(syncProgress.speedMbps)} / 残り{" "}
+                {Math.max(0, Math.ceil(syncProgress.etaSeconds))}秒
+              </span>
+            </div>
+          ) : extractProgress ? (
+            <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-300">
+              <span className="truncate">{extractProgress.message}</span>
+              <span className="font-mono tabular-nums shrink-0">
+                {extractProgress.current} / {extractProgress.total}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {/* Primary LAN Sync & Offline Local Export Actions */}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={isRunning || !telemetryToken}
+          onClick={handleRunLanSync}
+          className="flex-1 px-3 py-2 bg-gradient-to-r from-[#ff1155] to-purple-600 hover:opacity-95 disabled:opacity-50 text-white font-bold rounded-[2px] inline-flex items-center justify-center gap-1.5"
+        >
+          <HardDriveUpload className="w-3.5 h-3.5 shrink-0" />
+          <span>{isRunning ? "抽出・転送中..." : "抽出して LAN 転送"}</span>
+        </button>
+        <button
+          type="button"
+          disabled={isRunning || !telemetryToken}
+          onClick={handleRunLocalExport}
+          className="px-3 py-2 bg-[#151828] hover:bg-[#222742] disabled:opacity-50 border border-[#3ca4d4]/60 text-[#64c4ed] font-bold rounded-[2px] inline-flex items-center justify-center gap-1.5 shrink-0"
+        >
+          <FolderOutput className="w-3.5 h-3.5 shrink-0" />
+          <span>ローカルフォルダ書き出し (USB/rsync)</span>
+        </button>
+      </div>
+
+      {/* Result Banner */}
+      {syncReport && (
+        <div className="bg-emerald-950/40 border border-emerald-500/40 p-2 text-[11px] text-emerald-200 space-y-1">
+          <div className="font-bold flex items-center gap-1.5 text-emerald-300">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {syncReport.exportedLocalDir
+                ? "ローカル書き出しが完了しました"
+                : "LAN 差分同期・公開が完了しました"}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] font-mono tabular-nums text-zinc-200">
+            <span>
+              対象: {syncReport.dataset.toUpperCase()} ({syncReport.buildId})
+            </span>
+            <span>抽出セクタ: {syncReport.extractedSectors}</span>
+            <span>
+              新規転送: {syncReport.uploadedFiles} / 再利用:{" "}
+              {syncReport.reusedFiles} / 計: {syncReport.totalFiles}
+            </span>
+            <span>
+              転送量: {formatBytes(syncReport.transferredBytes)} (
+              {formatMegabytesPerSec(syncReport.speedMbps)})
+            </span>
+          </div>
+          {syncReport.versionPath && (
+            <div className="text-[10px] font-mono text-emerald-300 truncate">
+              公開パス: {syncReport.versionPath}
+            </div>
+          )}
+          {syncReport.exportedLocalDir && (
+            <div className="text-[10px] font-mono text-emerald-300 truncate">
+              書き出し先: {syncReport.exportedLocalDir}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Error Banner */}
+      {errorText && (
+        <div className="bg-red-950/40 border border-red-500/40 p-2 text-[11px] text-red-200 flex items-start gap-1.5">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-400 mt-0.5" />
+          <span className="break-all leading-snug">{errorText}</span>
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface SettingsViewProps {
   smartAutoMode: boolean;
@@ -14,6 +689,9 @@ interface SettingsViewProps {
   companionInfo: CompanionInfo | null;
   featureFlags: DesktopFeatureFlags;
   canUseTestMode?: boolean;
+  canExtractEarthMap?: boolean;
+  telemetryToken?: string;
+  portalUrl?: string;
   onEnterAcademyTestMode?: () => void;
   onToggleSmartAuto: (enabled: boolean) => void;
   onToggleVoice: (enabled: boolean) => void;
@@ -52,6 +730,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   companionInfo,
   featureFlags,
   canUseTestMode = false,
+  canExtractEarthMap = false,
+  telemetryToken = "",
+  portalUrl = "https://portal.truckers.jp",
   onEnterAcademyTestMode,
   onToggleSmartAuto,
   onToggleVoice,
@@ -242,6 +923,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span>技能研修テストモードを起動</span>
             </button>
           </div>
+        )}
+
+        {canExtractEarthMap === true && (
+          <FounderEarthSyncPanel
+            telemetryToken={telemetryToken}
+            portalUrl={portalUrl}
+          />
         )}
       </div>
 

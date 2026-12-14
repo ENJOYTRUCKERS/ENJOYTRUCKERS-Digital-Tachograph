@@ -19,6 +19,7 @@ import type {
 interface NavViewProps {
   portalUrl: string;
   iframeRef: React.RefObject<HTMLIFrameElement | null>;
+  isVisible?: boolean;
   telemetry: TelemetryData;
   featureFlags: DesktopFeatureFlags;
   isFullScreenMap: boolean;
@@ -32,6 +33,7 @@ interface NavViewProps {
 export const NavView: React.FC<NavViewProps> = ({
   portalUrl,
   iframeRef,
+  isVisible = true,
   telemetry,
   featureFlags,
   isFullScreenMap,
@@ -66,7 +68,13 @@ export const NavView: React.FC<NavViewProps> = ({
       : srcCity || dstCity || "現在地 / ナビゲーション";
 
   return (
-    <div className="flex-1 bg-black relative flex flex-col overflow-hidden min-h-0">
+    <div
+      className={
+        isVisible
+          ? "flex-1 bg-black relative flex flex-col overflow-hidden min-h-0"
+          : "hidden pointer-events-none"
+      }
+    >
       {hazardWarningText && (
         <div className="absolute top-2 left-2 z-20 px-2.5 py-1 bg-red-600/95 text-white text-xs font-bold flex items-center gap-1.5 shadow animate-pulse">
           <AlertTriangle className="w-3.5 h-3.5" />
@@ -77,6 +85,12 @@ export const NavView: React.FC<NavViewProps> = ({
       <iframe
         ref={iframeRef}
         src={`${portalUrl}/map?embed=desktop`}
+        onLoad={() => {
+          iframeRef.current?.contentWindow?.postMessage(
+            { type: "ENJOY_DESKTOP_VISIBILITY", visible: isVisible },
+            "*"
+          );
+        }}
         className="w-full flex-1 border-0 min-h-0"
         title="ENJOYTRUCKERS Live Navigation"
       />

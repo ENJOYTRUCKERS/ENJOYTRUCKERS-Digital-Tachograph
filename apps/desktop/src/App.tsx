@@ -253,6 +253,8 @@ function App() {
   const [expectedEmployeeId, setExpectedEmployeeId] = useState("");
   const [isTraineeOnly, setIsTraineeOnly] = useState(false);
   const [canUseTestMode, setCanUseTestMode] = useState(false);
+  const [canExtractEarthMap, setCanExtractEarthMap] = useState(false);
+  const authRequestSeqRef = useRef(0);
   const [isAcademyTestMode, setIsAcademyTestMode] = useState(false);
   const [traineeId, setTraineeId] = useState("");
   const [userSteamId, setUserSteamId] = useState("");
@@ -344,6 +346,7 @@ function App() {
   const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const workStateRef = useRef<WorkState>(workState);
   const currentViewRef = useRef<DtsViewId>(currentView);
+  const lastSpoken430StopRef = useRef<string | null>(null);
   const previousViewRef = useRef<DtsViewId>(previousView);
   const isFullScreenMapRef = useRef<boolean>(isFullScreenMap);
   const isTraineeOnlyRef = useRef<boolean>(false);
@@ -716,16 +719,28 @@ function App() {
 
   const fetchProfileWithToken = useCallback(
     async (token: string, autoPopulateLogin = false) => {
-      if (!token) return;
+      const requestSeq = ++authRequestSeqRef.current;
+      if (!token) {
+        setCanUseTestMode(false);
+        setCanExtractEarthMap(false);
+        return;
+      }
       setTelemetryToken(token);
+      setCanExtractEarthMap(false);
       try {
         const res = await fetch(`${portalUrl}/api/desktop/auth`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ telemetryToken: token }),
         });
+        if (authRequestSeqRef.current !== requestSeq) {
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
+          if (authRequestSeqRef.current !== requestSeq) {
+            return;
+          }
           setIsOnline(true);
           if (data.wsAuthToken) {
             wsAuthTokenRef.current = data.wsAuthToken;
@@ -736,6 +751,7 @@ function App() {
           if (data.user) {
             const traineeOnly = Boolean(data.user.isTraineeOnly);
             const allowTestMode = Boolean(data.user.canUseTestMode);
+            const allowEarthExtract = Boolean(data.user.canExtractEarthMap);
             const tId = String(data.user.traineeId || "");
             const empId = String(
               data.user.employeeId || (traineeOnly ? tId || data.user.id || "" : "")
@@ -747,6 +763,7 @@ function App() {
             isTraineeOnlyRef.current = traineeOnly;
             setIsTraineeOnly(traineeOnly);
             setCanUseTestMode(allowTestMode);
+            setCanExtractEarthMap(allowEarthExtract);
             if (!allowTestMode) {
               isAcademyTestModeRef.current = false;
               setIsAcademyTestMode(false);
@@ -785,9 +802,19 @@ function App() {
                 .then((resList) => setCitySyncResult(resList))
                 .catch(() => {});
             }
+          } else {
+            setCanUseTestMode(false);
+            setCanExtractEarthMap(false);
           }
+        } else {
+          setCanUseTestMode(false);
+          setCanExtractEarthMap(false);
         }
       } catch (e) {
+        if (authRequestSeqRef.current === requestSeq) {
+          setCanUseTestMode(false);
+          setCanExtractEarthMap(false);
+        }
         console.error("Failed to fetch profile with token", e);
       }
     },
@@ -799,6 +826,14 @@ function App() {
       fetchHazardHotspots,
     ]
   );
+
+  useEffect(() => {
+    if (!telemetryToken) {
+      authRequestSeqRef.current += 1;
+      setCanUseTestMode(false);
+      setCanExtractEarthMap(false);
+    }
+  }, [telemetryToken]);
 
   // Splash 3s auto-transition matching real DTS-G1D boot sequence
   useEffect(() => {
@@ -1391,6 +1426,45 @@ function App() {
     setTimeout(() => {
       setNavFullscreenHint(false);
     }, 2000);
+  }, []);
+
+  // Sync visibility of embedded ENJOY Earth NavView (halts WebGL rAF -> 0% GPU when hidden)
+  useEffect(() => {
+    iframeRef.current?.contentWindow?.postMessage(
+      { type: "ENJOY_DESKTOP_VISIBILITY", visible: currentView === "nav" },
+      "*"
+    );
+  }, [currentView]);
+
+  // Listen to continuous 1Hz ENJOY_NAV_STATE from embedded navigation (keeps audio & overlay live even when hidden)
+  useEffect(() => {
+    const onNavStateMessage = (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object" || msg.type !== "ENJOY_NAV_STATE" || !msg.payload) {
+        return;
+      }
+      const p = msg.payload as {
+        voiceTextJa?: string | null;
+        is430Warning?: boolean;
+        recommendedRestStop?: { nameJa?: string } | null;
+      };
+      if (p.voiceTextJa) {
+        speakJapanese(p.voiceTextJa, voiceEnabledRef.current);
+      }
+      if (p.is430Warning && p.recommendedRestStop?.nameJa) {
+        if (lastSpoken430StopRef.current !== p.recommendedRestStop.nameJa) {
+          lastSpoken430StopRef.current = p.recommendedRestStop.nameJa;
+          speakJapanese(
+            `430連続運転警告。最寄りの休憩所、${p.recommendedRestStop.nameJa}を経由地に提案しています。`,
+            voiceEnabledRef.current
+          );
+        }
+      } else if (!p.is430Warning) {
+        lastSpoken430StopRef.current = null;
+      }
+    };
+    window.addEventListener("message", onNavStateMessage);
+    return () => window.removeEventListener("message", onNavStateMessage);
   }, []);
 
   // Numpad + / - Hotkeys matching real hardware top physical + / - buttons
@@ -2117,10 +2191,11 @@ function App() {
         />
       )}
 
-      {currentView === "nav" && (
+      {currentView !== "splash" && currentView !== "login" && (
         <NavView
           portalUrl={portalUrl}
           iframeRef={iframeRef}
+          isVisible={currentView === "nav"}
           telemetry={telemetry}
           featureFlags={featureFlags}
           isFullScreenMap={isFullScreenMap}
@@ -2201,6 +2276,9 @@ function App() {
           companionInfo={companionInfo}
           featureFlags={featureFlags}
           canUseTestMode={canUseTestMode}
+          canExtractEarthMap={canExtractEarthMap}
+          telemetryToken={telemetryToken}
+          portalUrl={portalUrl}
           onEnterAcademyTestMode={handleEnterAcademyTestMode}
           onToggleSmartAuto={(enabled) => {
             invoke<WorkState>("set_smart_auto_mode", { enabled })

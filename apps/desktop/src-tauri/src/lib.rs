@@ -2,6 +2,7 @@ pub mod academy_exam;
 pub mod city_extractor;
 pub mod companion_server;
 pub mod dashcam;
+pub mod earth_sync;
 pub mod game_audio;
 pub mod native_capture;
 pub mod overlay;
@@ -1090,6 +1091,8 @@ pub fn run() {
             overlay::set_overlay_mode,
             overlay::toggle_overlay_click_through,
             city_extractor::sync_official_cities,
+            earth_sync::earth_scan_sources,
+            earth_sync::earth_extract_and_lan_sync,
             companion_server::get_companion_info,
             companion_server::set_lan_companion_enabled,
             dashcam::capture_dashcam_screenshot,
