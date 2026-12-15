@@ -993,6 +993,29 @@ pub fn build_e2d_tiles(sectors: &[ParsedSector]) -> Vec<E2dTile> {
                     }
                 }
 
+                // Include all prefab curves in 2D tiles so intersections, ICs, roundabouts, and docks have ZERO gaps
+                for pf in &sec.prefabs {
+                    for curve in &pf.curves {
+                        let stride = match zoom {
+                            4 => 1,
+                            3 => 1,
+                            _ => 2,
+                        };
+                        let pts: Vec<[f32; 2]> = decimate_polyline_3d(curve, stride)
+                            .into_iter()
+                            .map(|p| [p[0], p[2]])
+                            .collect();
+                        if pts.len() >= 2 {
+                            roads.push(E2dRoad {
+                                road_class: if pf.kind == 1 || zoom == 4 { 2 } else { 3 },
+                                flags: 0,
+                                width_dm: 85,
+                                points: pts,
+                            });
+                        }
+                    }
+                }
+
                 for a in &sec.areas {
                     if zoom == 2 && a.kind != 0 && a.kind != 1 {
                         continue;
@@ -1032,14 +1055,10 @@ pub fn build_e2d_tiles(sectors: &[ParsedSector]) -> Vec<E2dTile> {
                 }
 
                 for poi in &sec.pois {
-                    if zoom == 2 && poi.kind != 0 {
+                    // Only emit clean city labels into E2D1; facilities, companies, and shields render from rich assets/map-pois.json icons
+                    if poi.kind != 0 {
                         continue;
                     }
-                    let (lkind, prio) = match poi.kind {
-                        0 => (0u8, 100u8), // city
-                        7 => (1u8, 70u8),  // ferry / ic_jct
-                        _ => (5u8, 40u8),  // poi
-                    };
                     let text = if !poi.name_ja.is_empty() && poi.name_ja != poi.name_en {
                         format!("{} ({})", poi.name_ja, poi.name_en)
                     } else if !poi.name_en.is_empty() {
@@ -1048,8 +1067,8 @@ pub fn build_e2d_tiles(sectors: &[ParsedSector]) -> Vec<E2dTile> {
                         continue;
                     };
                     labels.push(E2dLabel {
-                        kind: lkind,
-                        priority: prio,
+                        kind: 0,
+                        priority: 100,
                         x: poi.pos[0],
                         z: poi.pos[2],
                         text,

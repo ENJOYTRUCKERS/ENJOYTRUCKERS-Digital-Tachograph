@@ -56,11 +56,130 @@ pub enum CompressionKind {
     Zstd,
 }
 
+#[derive(Debug, Clone)]
+pub struct RawTexture {
+    pub width: u32,
+    pub height: u32,
+    pub dxgi_format: u32,
+    pub data: Vec<u8>,
+}
+
+/// Extracts a referenced `.dds` path from a legacy/plain `.tobj` buffer.
+pub fn parse_tobj_dds_path(tobj: &[u8]) -> Option<String> {
+    if tobj.len() >= 48 {
+        if let Ok(path_len) = read_u32_le(tobj, 40) {
+            let len = path_len as usize;
+            if len > 0 && len <= 512 && 48 + len <= tobj.len() {
+                let s = String::from_utf8_lossy(&tobj[48..48 + len])
+                    .trim_start_matches('/')
+                    .to_string();
+                if s.to_lowercase().ends_with(".dds") {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(tobj);
+    if let Some(end) = text.to_lowercase().find(".dds") {
+        let end_idx = end + 4;
+        let start_idx = text[..end_idx]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.')))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let candidate = text[start_idx..end_idx].trim_start_matches('/').to_string();
+        if candidate.to_lowercase().ends_with(".dds") {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn decompress_gdeflate_bounded(raw: &[u8], limit: u64) -> Result<Vec<u8>, ArchiveError> {
+    if raw.len() < 12 || raw[0] != 0x04 || raw[1] != 0xFB {
+        return Err(ArchiveError::Malformed("missing DirectStorage GDeflate 0x04 0xFB header".into()));
+    }
+    let num_tiles = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+    if num_tiles == 0 {
+        return Err(ArchiveError::Malformed("GDeflate num_tiles is 0".into()));
+    }
+    let bitfield = read_u32_le(raw, 4)?;
+    let last_tile_uncompressed = {
+        let v = ((bitfield >> 2) & 0x3FFFF) as usize;
+        if v == 0 { 65536 } else { v }
+    };
+    let expected_total = (num_tiles - 1) as u64 * 65536 + last_tile_uncompressed as u64;
+    if expected_total > limit {
+        return Err(ArchiveError::Malformed("GDeflate uncompressed size exceeds limit".into()));
+    }
+    let data_start = 8usize
+        .checked_add(num_tiles.saturating_mul(4))
+        .ok_or_else(|| ArchiveError::Malformed("GDeflate tile table overflow".into()))?;
+    if data_start > raw.len() {
+        return Err(ArchiveError::Malformed("truncated GDeflate tile table".into()));
+    }
+    let mut tile_offsets = Vec::with_capacity(num_tiles);
+    for i in 0..num_tiles {
+        tile_offsets.push(read_u32_le(raw, 8 + i * 4)?);
+    }
+    let mut tiles = Vec::with_capacity(num_tiles);
+    for i in 0..num_tiles {
+        let csize = if num_tiles == 1 {
+            tile_offsets[0]
+        } else if i == 0 {
+            tile_offsets[1]
+        } else if i + 1 < num_tiles {
+            tile_offsets[i + 1].saturating_sub(tile_offsets[i])
+        } else {
+            tile_offsets[0]
+        };
+        let u_size = if i + 1 < num_tiles { 65536 } else { last_tile_uncompressed as u32 };
+        tiles.push(gdeflate::Tile {
+            compressed_size: csize,
+            uncompressed_size: u_size,
+        });
+    }
+    let payload = &raw[data_start..];
+    let mut dec = gdeflate::Decompressor::new()
+        .map_err(|e| ArchiveError::Malformed(format!("GDeflate init failed: {e}")))?;
+    dec.decompress(gdeflate::CompressionResult::new(payload, &tiles, 65536))
+        .map_err(|e| ArchiveError::Malformed(format!("GDeflate decompress failed: {e}")))
+}
+
 pub trait ArchiveSource: Send + Sync {
     fn read_file(&self, path: &str) -> Result<Vec<u8>, ArchiveError>;
     fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>, ArchiveError>;
     fn contains(&self, path: &str) -> bool {
         self.read_file(path).is_ok()
+    }
+    fn read_texture(&self, path: &str) -> Result<RawTexture, ArchiveError> {
+        let norm = normalize_path(path);
+        if norm.to_lowercase().ends_with(".dds") {
+            let data = self.read_file(&norm)?;
+            return Ok(RawTexture {
+                width: 0,
+                height: 0,
+                dxgi_format: 0,
+                data,
+            });
+        }
+        let tobj = self.read_file(&norm)?;
+        if tobj.starts_with(b"DDS ") {
+            return Ok(RawTexture {
+                width: 0,
+                height: 0,
+                dxgi_format: 0,
+                data: tobj,
+            });
+        }
+        let dds_path = parse_tobj_dds_path(&tobj)
+            .ok_or_else(|| ArchiveError::Unsupported(format!("tobj has no dds ref: {path}")))?;
+        let data = self.read_file(&dds_path)?;
+        Ok(RawTexture {
+            width: 0,
+            height: 0,
+            dxgi_format: 0,
+            data,
+        })
     }
 }
 
@@ -702,9 +821,126 @@ impl HashFsV2Archive {
 
         Ok((is_dir, decoded))
     }
+
+    fn resolve_image_meta(&self, entry: &V2Entry) -> Result<(u32, u32, u32, u8, u64, u64, u64), ArchiveError> {
+        let base = entry.meta_idx as usize;
+        if base + 10 > self.meta_words.len() {
+            return Err(ArchiveError::Unsupported(
+                "HashFS v2 entry lacks 10-word image metadata".into(),
+            ));
+        }
+        let m = &self.meta_words[base..base + 10];
+        let tag0 = (m[0] >> 24) as u8;
+        let tag_payload = (m[5] >> 24) as u8;
+        let tag_alt = (m[6] >> 24) as u8;
+        if tag0 != 0x01 && tag_payload != 0x84 && tag_alt != 0x84 {
+            return Err(ArchiveError::Unsupported(
+                "HashFS v2 entry is not an image metadata record".into(),
+            ));
+        }
+        let width = (m[3] & 0xFFFF) + 1;
+        let height = ((m[3] >> 16) & 0xFFFF) + 1;
+        let dxgi_format = (m[4] >> 4) & 0xFF;
+        // Handle both standard 0x01(4w)+0x02(2w)+0x84(4w) layout where m[6]=csize,m[7]=usize,m[9]=off/16
+        let csize = (m[6] & 0x0FFF_FFFF) as u64;
+        let ctype = ((m[6] >> 28) & 0x0F) as u8;
+        let usize_val = (m[7] & 0x0FFF_FFFF) as u64;
+        let offset = (m[9] as u64)
+            .checked_mul(16)
+            .ok_or_else(|| ArchiveError::Malformed("image offset overflow".into()))?;
+        Ok((width, height, dxgi_format, ctype, csize, usize_val, offset))
+    }
+
+    fn read_entry_texture(&self, entry: &V2Entry) -> Result<RawTexture, ArchiveError> {
+        let (width, height, dxgi_format, ctype, csize, usize_val, offset) =
+            self.resolve_image_meta(entry)?;
+        if csize > MAX_ENTRY_BYTES || usize_val > MAX_ENTRY_BYTES {
+            return Err(ArchiveError::Malformed(
+                "HashFS v2 texture size exceeds safety limit".into(),
+            ));
+        }
+        let end = offset
+            .checked_add(csize)
+            .ok_or_else(|| ArchiveError::Malformed("HashFS v2 texture offset overflow".into()))?;
+        if end > self.file_len {
+            return Err(ArchiveError::Malformed(
+                "HashFS v2 texture extends past EOF".into(),
+            ));
+        }
+        let mut raw = vec![0u8; csize as usize];
+        if !raw.is_empty() {
+            let mut guard = self
+                .file
+                .lock()
+                .map_err(|_| ArchiveError::Malformed("archive mutex poisoned".into()))?;
+            guard.seek(SeekFrom::Start(offset))?;
+            guard.read_exact(&mut raw)?;
+        }
+        let data = match ctype {
+            0 => raw,
+            1 => {
+                if raw.len() >= 4 && raw[0..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+                    decompress_zstd_bounded(&raw, MAX_ENTRY_BYTES)?
+                } else {
+                    decompress_zlib_bounded(&raw, MAX_ENTRY_BYTES)?
+                }
+            }
+            2 => decompress_zstd_bounded(&raw, MAX_ENTRY_BYTES)?,
+            3 => {
+                if raw.len() >= 2 && raw[0] == 0x04 && raw[1] == 0xFB {
+                    decompress_gdeflate_bounded(&raw, MAX_ENTRY_BYTES)?
+                } else {
+                    decompress_zstd_bounded(&raw, MAX_ENTRY_BYTES)?
+                }
+            }
+            other => {
+                return Err(ArchiveError::Unsupported(format!(
+                    "unsupported HashFS v2 texture compression {other}"
+                )));
+            }
+        };
+        Ok(RawTexture {
+            width,
+            height,
+            dxgi_format,
+            data,
+        })
+    }
 }
 
 impl ArchiveSource for HashFsV2Archive {
+    fn read_texture(&self, path: &str) -> Result<RawTexture, ArchiveError> {
+        let h = hash_path(path, self.salt);
+        let entry = self
+            .entries
+            .get(&h)
+            .ok_or_else(|| ArchiveError::NotFound(path.to_string()))?;
+        if let Ok(tex) = self.read_entry_texture(entry) {
+            return Ok(tex);
+        }
+        // Fallback for plain `.tobj` or direct `.dds` stored with tag 0x80
+        let (is_dir, data) = self.read_entry_payload(entry)?;
+        if is_dir {
+            return Err(ArchiveError::NotFound(format!("path '{path}' is a directory")));
+        }
+        if data.starts_with(b"DDS ") {
+            return Ok(RawTexture {
+                width: 0,
+                height: 0,
+                dxgi_format: 0,
+                data,
+            });
+        }
+        let dds_path = parse_tobj_dds_path(&data)
+            .ok_or_else(|| ArchiveError::Unsupported(format!("tobj has no dds ref: {path}")))?;
+        let dds_bytes = self.read_file(&dds_path)?;
+        Ok(RawTexture {
+            width: 0,
+            height: 0,
+            dxgi_format: 0,
+            data: dds_bytes,
+        })
+    }
     fn read_file(&self, path: &str) -> Result<Vec<u8>, ArchiveError> {
         let h = hash_path(path, self.salt);
         let entry = self
@@ -875,17 +1111,32 @@ impl ArchiveSource for ZipModArchive {
 
 pub struct DirSource {
     root: PathBuf,
+    top_entries: BTreeSet<String>,
 }
 
 impl DirSource {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        let mut top_entries = BTreeSet::new();
+        if let Ok(rd) = fs::read_dir(&root) {
+            for e in rd.flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    top_entries.insert(name.to_string());
+                }
+            }
+        }
+        Self { root, top_entries }
     }
 
     fn resolve_safe(&self, path: &str) -> Result<PathBuf, ArchiveError> {
         let norm = normalize_path(path);
         if norm.is_empty() {
             return Ok(self.root.clone());
+        }
+        let mut parts = norm.split('/');
+        if let Some(first) = parts.next() {
+            if !self.top_entries.contains(first) {
+                return Err(ArchiveError::NotFound(path.to_string()));
+            }
         }
         let mut out = self.root.clone();
         for seg in norm.split('/') {
@@ -1042,6 +1293,27 @@ impl VirtualFs {
         for mount in self.mounts.iter().rev() {
             if let Ok(bytes) = mount.read_file(path) {
                 return Ok(bytes);
+            }
+        }
+        Err(ArchiveError::NotFound(path.to_string()))
+    }
+
+    pub fn read_texture(&self, path: &str) -> Result<RawTexture, ArchiveError> {
+        for mount in self.mounts.iter().rev() {
+            if let Ok(tex) = mount.read_texture(path) {
+                return Ok(tex);
+            }
+            if let Ok(tobj_bytes) = mount.read_file(path) {
+                if let Some(dds_path) = parse_tobj_dds_path(&tobj_bytes) {
+                    if let Ok(dds_bytes) = self.read_file(&dds_path) {
+                        return Ok(RawTexture {
+                            width: 0,
+                            height: 0,
+                            dxgi_format: 0,
+                            data: dds_bytes,
+                        });
+                    }
+                }
             }
         }
         Err(ArchiveError::NotFound(path.to_string()))

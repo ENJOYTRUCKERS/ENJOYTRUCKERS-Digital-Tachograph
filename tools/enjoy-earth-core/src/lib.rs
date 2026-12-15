@@ -1,9 +1,12 @@
+pub mod dds;
 pub mod earth_macro;
 pub mod ejc_writer;
+pub mod game_assets;
 pub mod hashfs;
 pub mod lan_sync;
 pub mod nav_graph;
 pub mod pmg_bbox;
+pub mod ppd;
 pub mod sector;
 pub mod sii;
 pub mod terrain;
@@ -23,13 +26,15 @@ use sha2::{Digest, Sha256};
 use crate::ejc_writer::{
     build_e2d_tiles, build_ejc_chunk_for_lod, decode_e2d, decode_ejc, encode_e2d, encode_ejc,
 };
+use crate::game_assets::{extract_post_assets, extract_pre_assets};
 use crate::hashfs::VirtualFs;
 use crate::nav_graph::{
     build_nav_graph, decode_nav_graph, decode_pois, encode_nav_graph, encode_pois,
 };
-use crate::sector::{parse_sector_files, ParsedPoi, ParsedSector, ROAD_FLAG_BRIDGE, ROAD_FLAG_TUNNEL};
+use crate::ppd::PpdCache;
+use crate::sector::{parse_sector_files_with_ppd, ParsedPoi, ParsedSector, ROAD_FLAG_BRIDGE, ROAD_FLAG_TUNNEL};
 use crate::sii::SiiDefs;
-use crate::terrain::{build_terrain_grid, SECTOR_SIZE_M};
+use crate::terrain::{build_terrain_grid_with_mask, SECTOR_SIZE_M};
 
 #[derive(Debug)]
 pub enum CoreError {
@@ -146,6 +151,19 @@ pub struct SectorGridMetadata {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DatasetAssetsMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icons_manifest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub textures_manifest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map2d_bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_pois: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DatasetMetadata {
     pub id: String,
     pub build_id: String,
@@ -155,6 +173,8 @@ pub struct DatasetMetadata {
     pub scale: Option<f32>,
     pub bounds_wgs84: [f64; 4],
     pub sector_grid: SectorGridMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets: Option<DatasetAssetsMetadata>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -523,7 +543,7 @@ fn gather_neighbor_samples(
 
 fn deduplicate_pois(sectors: &[ParsedSector]) -> Vec<ParsedPoi> {
     let mut seen_cities: HashSet<String> = HashSet::new();
-    let mut seen_facilities: HashSet<(u8, i32, i32)> = HashSet::new();
+    let mut seen_facilities: HashSet<(u8, String, i32, i32)> = HashSet::new();
     let mut out = Vec::new();
 
     for sec in sectors {
@@ -535,9 +555,14 @@ fn deduplicate_pois(sectors: &[ParsedSector]) -> Vec<ParsedPoi> {
                 }
                 out.push(poi.clone());
             } else {
-                let qx = (poi.pos[0] / 30.0).round() as i32;
-                let qz = (poi.pos[2] / 30.0).round() as i32;
-                if seen_facilities.insert((poi.kind, qx, qz)) {
+                let qx = (poi.pos[0] / 25.0).round() as i32;
+                let qz = (poi.pos[2] / 25.0).round() as i32;
+                let sub = poi
+                    .company_token
+                    .clone()
+                    .or_else(|| poi.icon_key.clone())
+                    .unwrap_or_default();
+                if seen_facilities.insert((poi.kind, sub, qx, qz)) {
                     out.push(poi.clone());
                 }
             }
@@ -758,6 +783,7 @@ where
         message: "Loading road_look, prefab, model, city, and ja_jp locale definitions".to_string(),
     });
     let defs = SiiDefs::load_from_vfs(&vfs);
+    let ppd_cache = PpdCache::load_for_defs(&vfs, &defs);
 
     // 3. Discover sectors and apply filter / limit
     let mut sector_specs = find_map_sectors(&vfs, &dataset)?;
@@ -808,7 +834,14 @@ where
                 }
             };
             let aux_bytes = vfs.read_file(aux_path).ok();
-            let res = parse_sector_files(*sx, *sz, &base_bytes, aux_bytes.as_deref(), &defs);
+            let res = parse_sector_files_with_ppd(
+                *sx,
+                *sz,
+                &base_bytes,
+                aux_bytes.as_deref(),
+                &defs,
+                Some(&ppd_cache),
+            );
             let done = parsed_counter.fetch_add(1, Ordering::Relaxed) + 1;
             match res {
                 Ok(sec) => {
@@ -852,7 +885,7 @@ where
 
     // Prepare clean staging subdirectories
     fs::create_dir_all(&cfg.out_dir)?;
-    for sub in ["chunks", "chunks2d", "nav"] {
+    for sub in ["chunks", "chunks2d", "nav", "assets"] {
         let p = cfg.out_dir.join(sub);
         if p.exists() {
             fs::remove_dir_all(&p)?;
@@ -865,6 +898,9 @@ where
         fs::create_dir_all(cfg.out_dir.join(format!("chunks2d/z{z}")))?;
     }
     fs::create_dir_all(cfg.out_dir.join("nav"))?;
+
+    // 4b. Extract real 2D background, LandMask for ocean carving, and 3D WebP textures
+    let land_mask = extract_pre_assets(&vfs, &defs, &dataset, &cfg.out_dir, &mut warnings)?;
 
     // 5. Collect neighbor boundary elevation samples for seamless inter-sector stitching
     let border_margin = 260.0f32;
@@ -887,7 +923,14 @@ where
         .par_iter()
         .map(|sec| {
             let neighbors = gather_neighbor_samples(sec.sx, sec.sz, &border_map, border_margin);
-            let lod0_terrain = build_terrain_grid(sec, &neighbors, 129, None, cfg.dem_blend_weight);
+            let lod0_terrain = build_terrain_grid_with_mask(
+                sec,
+                &neighbors,
+                129,
+                None,
+                cfg.dem_blend_weight,
+                land_mask.as_ref(),
+            );
 
             let mut min_elev = f32::INFINITY;
             let mut max_elev = f32::NEG_INFINITY;
@@ -978,6 +1021,7 @@ where
     let all_pois = deduplicate_pois(&parsed_sectors);
     let poi_bytes = encode_pois(&all_pois)?;
     fs::write(cfg.out_dir.join("nav/pois.bin"), poi_bytes)?;
+    extract_post_assets(&vfs, &all_pois, &cfg.out_dir)?;
 
     let places_json: Vec<PlaceJsonEntry> = all_pois
         .iter()
@@ -1037,6 +1081,33 @@ where
         _ => 19.35_f32,
     });
 
+    let assets_meta = DatasetAssetsMetadata {
+        icons_manifest: cfg
+            .out_dir
+            .join("assets/icons/manifest.json")
+            .exists()
+            .then(|| "assets/icons/manifest.json".to_string()),
+        textures_manifest: cfg
+            .out_dir
+            .join("assets/textures/manifest.json")
+            .exists()
+            .then(|| "assets/textures/manifest.json".to_string()),
+        map2d_bg: cfg
+            .out_dir
+            .join("assets/map2d/bg.json")
+            .exists()
+            .then(|| "assets/map2d/bg.json".to_string()),
+        map_pois: cfg
+            .out_dir
+            .join("assets/map-pois.json")
+            .exists()
+            .then(|| "assets/map-pois.json".to_string()),
+    };
+    let has_any_asset = assets_meta.icons_manifest.is_some()
+        || assets_meta.textures_manifest.is_some()
+        || assets_meta.map2d_bg.is_some()
+        || assets_meta.map_pois.is_some();
+
     let dataset_meta = DatasetMetadata {
         id: dataset.clone(),
         build_id: build_id.clone(),
@@ -1048,6 +1119,7 @@ where
             size_m: SECTOR_SIZE_M as u32,
             sectors: sector_grid_entries,
         },
+        assets: if has_any_asset { Some(assets_meta) } else { None },
     };
     fs::write(
         cfg.out_dir.join("dataset.json"),
