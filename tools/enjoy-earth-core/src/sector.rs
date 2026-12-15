@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use crate::ppd::{align_ppd_to_world_nodes, PpdCache};
 use crate::sii::SiiDefs;
 
 pub const ROAD_FLAG_BRIDGE: u8 = 1 << 0;
@@ -92,6 +93,8 @@ pub struct ParsedPoi {
     pub name_en: String,
     pub name_ja: String,
     pub country: String,
+    pub icon_key: Option<String>,
+    pub company_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -795,6 +798,18 @@ pub fn parse_sector_files(
     aux_bytes: Option<&[u8]>,
     defs: &SiiDefs,
 ) -> Result<ParsedSector, SectorError> {
+    parse_sector_files_with_ppd(sx, sz, base_bytes, aux_bytes, defs, None)
+}
+
+/// Parses `.base` and `.aux` with optional `.ppd` prefab geometry & spawn-point cache.
+pub fn parse_sector_files_with_ppd(
+    sx: i32,
+    sz: i32,
+    base_bytes: &[u8],
+    aux_bytes: Option<&[u8]>,
+    defs: &SiiDefs,
+    ppd_cache: Option<&PpdCache>,
+) -> Result<ParsedSector, SectorError> {
     let base = parse_binary_sector(base_bytes)?;
 
     let mut out = ParsedSector {
@@ -908,46 +923,79 @@ pub fn parse_sector_files(
                     String::new()
                 };
                 let desc = defs.prefab_descs.get(&tok).map(|s| s.as_str()).unwrap_or("");
+                let ppd_path = defs.prefab_ppd_paths.get(&tok);
                 let kind = classify_prefab_kind(&tok, desc);
 
+                let mut used_real_ppd = false;
                 let mut curves = Vec::new();
-                let max_ports = p_nodes.len().min(8);
-                for a_i in 0..max_ports {
-                    for b_i in (a_i + 1)..max_ports {
-                        let c_pts = sample_hermite(p_nodes[a_i], p_nodes[b_i], 0.0, true, 6, 10.0);
-                        curves.push(c_pts);
+                if let (Some(cache), Some(ppd_rel)) = (ppd_cache, ppd_path) {
+                    if let Some(ppd) = cache.get(ppd_rel) {
+                        let world_ports: Vec<([f32; 3], [f32; 3])> = p_nodes
+                            .iter()
+                            .map(|n| ([n.x, n.y, n.z], quat_fwd(n)))
+                            .collect();
+                        let (real_curves, spawn_pois) = align_ppd_to_world_nodes(ppd, &world_ports);
+                        if !real_curves.is_empty() {
+                            curves = real_curves;
+                            used_real_ppd = true;
+                        }
+                        for (sp_pos, sp_kind, sp_icon, sp_en, sp_ja) in spawn_pois {
+                            out.pois.push(ParsedPoi {
+                                pos: sp_pos,
+                                kind: sp_kind,
+                                flags: 0,
+                                name_en: sp_en.to_string(),
+                                name_ja: sp_ja.to_string(),
+                                country: String::new(),
+                                icon_key: Some(sp_icon.to_string()),
+                                company_token: None,
+                            });
+                        }
+                    }
+                }
+
+                if !used_real_ppd {
+                    let max_ports = p_nodes.len().min(8);
+                    for a_i in 0..max_ports {
+                        for b_i in (a_i + 1)..max_ports {
+                            let c_pts = sample_hermite(p_nodes[a_i], p_nodes[b_i], 0.0, true, 6, 10.0);
+                            curves.push(c_pts);
+                        }
                     }
                 }
 
                 let node_uids: Vec<u64> = p_nodes.iter().map(|n| n.uid).collect();
                 let node_coords: Vec<[f32; 3]> = p_nodes.iter().map(|n| [n.x, n.y, n.z]).collect();
 
-                // Emit facility POI for non-intersection service/fuel/rest/company/ferry prefabs
-                let poi_kind = match kind {
-                    3 => Some((3u8, "Fuel Station", "ガソリンスタンド")),
-                    4 => Some((2u8, "Rest Area", "休憩所")),
-                    5 => Some((1u8, "Company Depot", "配送拠点")),
-                    6 => Some((7u8, "Ferry Port", "フェリー港")),
-                    7 => Some((6u8, "Garage", "ガレージ")),
-                    8 => Some((5u8, "Truck Dealer", "ディーラー")),
-                    9 => Some((4u8, "Service Shop", "修理工場")),
-                    _ => None,
-                };
-                if let Some((pk, en, ja)) = poi_kind {
-                    let count_f = node_coords.len() as f32;
-                    let avg = [
-                        node_coords.iter().map(|p| p[0]).sum::<f32>() / count_f,
-                        node_coords.iter().map(|p| p[1]).sum::<f32>() / count_f,
-                        node_coords.iter().map(|p| p[2]).sum::<f32>() / count_f,
-                    ];
-                    out.pois.push(ParsedPoi {
-                        pos: avg,
-                        kind: pk,
-                        flags: 0,
-                        name_en: en.to_string(),
-                        name_ja: ja.to_string(),
-                        country: String::new(),
-                    });
+                // Fallback POI if no spawn_points came from .ppd (or ferry/port prefab)
+                if !used_real_ppd || kind == 6 {
+                    let poi_spec = match kind {
+                        3 if !used_real_ppd => Some((3u8, "map/gas_ico", "Fuel Station", "ガソリンスタンド")),
+                        4 if !used_real_ppd => Some((2u8, "map/parking_ico", "Rest Area", "休憩所")),
+                        6 => Some((7u8, "map/port_overlay", "Ferry Port", "フェリー港")),
+                        7 if !used_real_ppd => Some((6u8, "map/garage_large_ico", "Garage", "ガレージ")),
+                        8 if !used_real_ppd => Some((5u8, "map/dealer_ico", "Truck Dealer", "ディーラー")),
+                        9 if !used_real_ppd => Some((4u8, "map/service_ico", "Service Shop", "修理工場")),
+                        _ => None,
+                    };
+                    if let Some((pk, icon_key, en, ja)) = poi_spec {
+                        let count_f = node_coords.len() as f32;
+                        let avg = [
+                            node_coords.iter().map(|p| p[0]).sum::<f32>() / count_f,
+                            node_coords.iter().map(|p| p[1]).sum::<f32>() / count_f,
+                            node_coords.iter().map(|p| p[2]).sum::<f32>() / count_f,
+                        ];
+                        out.pois.push(ParsedPoi {
+                            pos: avg,
+                            kind: pk,
+                            flags: 0,
+                            name_en: en.to_string(),
+                            name_ja: ja.to_string(),
+                            country: String::new(),
+                            icon_key: Some(icon_key.to_string()),
+                            company_token: None,
+                        });
+                    }
                 }
 
                 out.prefabs.push(ParsedPrefab {
@@ -981,16 +1029,21 @@ pub fn parse_sector_files(
                             name_en: name.clone(),
                             name_ja: defs.locale_ja.get(&name).cloned().unwrap_or(name),
                             country: String::new(),
+                            icon_key: Some("map/port_overlay".to_string()),
+                            company_token: None,
                         });
                     }
                 }
             }
             12 => {
-                // City item
+                // City item: filter against loaded SII cities when available to eliminate non-city hashes
                 if chunk.len() >= 65 {
                     if let Some(tok_raw) = read_u64_le(chunk, 57) {
                         let tok = decode_token(tok_raw);
-                        if !tok.is_empty() && seen_cities.insert(tok.clone()) {
+                        if tok.is_empty() || (!defs.cities.is_empty() && !defs.cities.contains_key(&tok)) {
+                            continue;
+                        }
+                        if seen_cities.insert(tok.clone()) {
                             if let Some((u, _)) = nlist.first() {
                                 if let Some(n) = base.nodes.get(u) {
                                     let (name_en, name_ja, country) =
@@ -1023,8 +1076,40 @@ pub fn parse_sector_files(
                                         name_en,
                                         name_ja,
                                         country,
+                                        icon_key: None,
+                                        company_token: None,
                                     });
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            19 if chunk.len() >= 81 => {
+                // MapOverlay item (e.g. highway road shields)
+                if let Some(tok_raw) = read_u64_le(chunk, 57) {
+                    let tok = decode_token(tok_raw);
+                    if !tok.is_empty()
+                        && (defs.overlay_road_shields.contains(&tok) || tok.starts_with("road_"))
+                    {
+                        if let Some((u, _)) = nlist.first() {
+                            if let Some(n) = base.nodes.get(u) {
+                                let shield_name = tok.strip_prefix("road_").unwrap_or(&tok).to_uppercase();
+                                let icon_tok = if tok.starts_with("road_") {
+                                    tok.clone()
+                                } else {
+                                    format!("road_{tok}")
+                                };
+                                out.pois.push(ParsedPoi {
+                                    pos: [n.x, n.y, n.z],
+                                    kind: 9, // road shield
+                                    flags: 0,
+                                    name_en: shield_name.clone(),
+                                    name_ja: shield_name,
+                                    country: String::new(),
+                                    icon_key: Some(format!("road/{icon_tok}")),
+                                    company_token: None,
+                                });
                             }
                         }
                     }
@@ -1067,6 +1152,51 @@ pub fn parse_sector_files(
                 }
             }
             _ => {}
+        }
+    }
+
+    // 1b. Scan `.base` for Company items (itype == 6) which often point TO node UIDs rather than being linked via node.bw/fw
+    if !defs.companies.is_empty() && !defs.cities.is_empty() {
+        let mut seen_company_uids: HashSet<u64> = HashSet::new();
+        let mut pos = 20usize;
+        let scan_limit = base_bytes.len().saturating_sub(89);
+        while pos <= scan_limit {
+            if base_bytes[pos] == 6
+                && base_bytes[pos + 1] == 0
+                && base_bytes[pos + 2] == 0
+                && base_bytes[pos + 3] == 0
+            {
+                if let (Some(item_uid), Some(city_tok_raw), Some(comp_tok_raw), Some(node_uid)) = (
+                    read_u64_le(base_bytes, pos + 4),
+                    read_u64_le(base_bytes, pos + 57),
+                    read_u64_le(base_bytes, pos + 73),
+                    read_u64_le(base_bytes, pos + 81),
+                ) {
+                    if let Some(n) = base.nodes.get(&node_uid) {
+                        let city_tok = decode_token(city_tok_raw);
+                        let comp_tok = decode_token(comp_tok_raw);
+                        if defs.cities.contains_key(&city_tok) {
+                            if let Some(cdef) = defs.companies.get(&comp_tok) {
+                                if seen_company_uids.insert(item_uid) {
+                                    out.pois.push(ParsedPoi {
+                                        pos: [n.x, n.y, n.z],
+                                        kind: 1, // company depot
+                                        flags: 0,
+                                        name_en: cdef.name.clone(),
+                                        name_ja: cdef.name.clone(),
+                                        country: String::new(),
+                                        icon_key: Some(format!("company/{comp_tok}")),
+                                        company_token: Some(comp_tok),
+                                    });
+                                    pos += 89;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pos += 1;
         }
     }
 

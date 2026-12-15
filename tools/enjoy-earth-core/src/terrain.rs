@@ -4,6 +4,34 @@ use crate::sector::{ParsedSector, ROAD_FLAG_BRIDGE, ROAD_FLAG_TUNNEL};
 
 pub const SECTOR_SIZE_M: f32 = 4000.0;
 
+#[derive(Debug, Clone)]
+pub struct LandMask {
+    pub width: u32,
+    pub height: u32,
+    pub min_x: f32,
+    pub min_z: f32,
+    pub max_x: f32,
+    pub max_z: f32,
+    /// `1` = land, `0` = ocean (row-major `y * width + x`)
+    pub land_bits: Vec<u8>,
+}
+
+impl LandMask {
+    pub fn is_ocean(&self, wx: f32, wz: f32) -> bool {
+        if self.width == 0 || self.height == 0 || self.land_bits.is_empty() {
+            return false;
+        }
+        let u = (wx - self.min_x) / (self.max_x - self.min_x);
+        let v = (wz - self.min_z) / (self.max_z - self.min_z);
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+            return false;
+        }
+        let px = ((u * self.width as f32).floor() as u32).min(self.width - 1) as usize;
+        let py = ((v * self.height as f32).floor() as u32).min(self.height - 1) as usize;
+        self.land_bits.get(py * self.width as usize + px).copied().unwrap_or(1) == 0
+    }
+}
+
 pub trait DemSampler: Send + Sync {
     fn sample_elev_m(&self, wx: f32, wz: f32) -> Option<f32>;
 }
@@ -194,6 +222,18 @@ pub fn build_terrain_grid(
     dem: Option<&dyn DemSampler>,
     dem_blend_weight: u8,
 ) -> TerrainGrid {
+    build_terrain_grid_with_mask(sector, neighbor_samples, grid_size, dem, dem_blend_weight, None)
+}
+
+/// Builds a carved terrain heightfield with optional coastal ocean carving via `LandMask`.
+pub fn build_terrain_grid_with_mask(
+    sector: &ParsedSector,
+    neighbor_samples: &[[f32; 3]],
+    grid_size: u16,
+    dem: Option<&dyn DemSampler>,
+    dem_blend_weight: u8,
+    land_mask: Option<&LandMask>,
+) -> TerrainGrid {
     let gs = grid_size.max(2) as usize;
     let origin_x = (sector.sx as f32 + 0.5) * SECTOR_SIZE_M;
     let origin_z = (sector.sz as f32 + 0.5) * SECTOR_SIZE_M;
@@ -319,6 +359,11 @@ pub fn build_terrain_grid(
             // Strict road & prefab carving pass: never allow terrain to poke through drivable roads!
             if let Some(min_road_y) = carve_spatial.min_elev_within(wx, wz, carve_radius) {
                 h = h.min(min_road_y - 0.5);
+            } else if let Some(mask) = land_mask {
+                let near_dist = nearest.first().map(|n| n.0.sqrt()).unwrap_or(9999.0);
+                if near_dist > 55.0 && mask.is_ocean(wx, wz) {
+                    h = h.min(-5.0);
+                }
             }
 
             heights[iz * gs + ix] = h;

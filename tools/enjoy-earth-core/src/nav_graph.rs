@@ -777,6 +777,8 @@ pub fn decode_pois(bytes: &[u8]) -> Result<Vec<ParsedPoi>, CoreError> {
             name_en: read_pool_str(str_pool, en_off, en_len)?,
             name_ja: read_pool_str(str_pool, ja_off, ja_len)?,
             country: read_pool_str(str_pool, ct_off, ct_len)?,
+            icon_key: None,
+            company_token: None,
         });
     }
 

@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
 
 use crate::hashfs::VirtualFs;
-use crate::pmg_bbox::{read_pmg_bbox, PmgBBox};
+use crate::pmg_bbox::PmgBBox;
 
 #[derive(Debug, Clone)]
 pub struct RoadLookDef {
@@ -27,6 +28,18 @@ pub struct CityDef {
     pub country: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct CompanyDef {
+    pub token: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MapDataDef {
+    pub ui_map_center: [f32; 2],
+    pub ui_map_size: [f32; 2],
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SiiDefs {
     pub road_looks: HashMap<String, RoadLookDef>,
@@ -34,8 +47,12 @@ pub struct SiiDefs {
     pub model_pmg_paths: HashMap<String, String>,
     pub model_bboxes: HashMap<String, PmgBBox>,
     pub prefab_descs: HashMap<String, String>,
+    pub prefab_ppd_paths: HashMap<String, String>,
     pub building_schemes: HashMap<String, String>,
     pub cities: HashMap<String, CityDef>,
+    pub companies: HashMap<String, CompanyDef>,
+    pub overlay_road_shields: HashSet<String>,
+    pub map_data: Option<MapDataDef>,
     pub locale_ja: HashMap<String, String>,
     pub country_driving_left: HashMap<String, bool>,
 }
@@ -147,44 +164,88 @@ impl SiiDefs {
             }
         }
 
-        // 2. def/world/*.sii
+        // 2. def/world/*.sii (read in parallel via rayon)
         if let Ok(entries) = vfs.list_dir("def/world") {
-            for e in entries {
-                if e.is_dir || !(e.name.ends_with(".sii") || e.name.ends_with(".sui")) {
-                    continue;
-                }
-                let path = format!("def/world/{}", e.name);
-                let Ok(bytes) = vfs.read_file(&path) else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&bytes);
-                if e.name.starts_with("road_look") {
+            let paths: Vec<(String, String)> = entries
+                .into_iter()
+                .filter(|e| !e.is_dir && (e.name.ends_with(".sii") || e.name.ends_with(".sui")))
+                .map(|e| (e.name.clone(), format!("def/world/{}", e.name)))
+                .collect();
+            let loaded: Vec<(String, String)> = paths
+                .par_iter()
+                .filter_map(|(name, path)| {
+                    let bytes = vfs.read_file(path).ok()?;
+                    Some((name.clone(), String::from_utf8_lossy(&bytes).into_owned()))
+                })
+                .collect();
+            for (name, text) in loaded {
+                if name.starts_with("road_look") {
                     defs.parse_road_looks(&text);
-                } else if e.name.starts_with("prefab") {
+                } else if name.starts_with("prefab") && !name.starts_with("prefab_corner") {
                     defs.parse_prefabs(&text);
-                } else if e.name.starts_with("model") {
+                } else if name.starts_with("model") {
                     defs.parse_models(&text);
-                } else if e.name.starts_with("building_scheme") || e.name.starts_with("building_model") {
+                } else if name.starts_with("building_scheme") || name.starts_with("building_model") {
                     defs.parse_building_schemes(&text);
+                } else if name.starts_with("overlay") {
+                    defs.parse_overlays(&text);
                 }
             }
         }
 
-        // 3. def/city/*.sui + def/city.sii
-        if let Ok(entries) = vfs.list_dir("def/city") {
-            for e in entries {
-                if !e.is_dir && (e.name.ends_with(".sui") || e.name.ends_with(".sii")) {
-                    let path = format!("def/city/{}", e.name);
-                    if let Ok(bytes) = vfs.read_file(&path) {
-                        let text = String::from_utf8_lossy(&bytes);
-                        defs.parse_cities(&text);
+        // 2b. def/map_data.sii + material/ui/map/road directory
+        if let Ok(bytes) = vfs.read_file("def/map_data.sii") {
+            let text = String::from_utf8_lossy(&bytes);
+            defs.parse_map_data(&text);
+        }
+        if let Ok(road_icons) = vfs.list_dir("material/ui/map/road") {
+            for e in road_icons {
+                if !e.is_dir {
+                    if let Some(stem) = e.name.strip_suffix(".tobj").or_else(|| e.name.strip_suffix(".mat")) {
+                        defs.overlay_road_shields.insert(stem.to_lowercase());
                     }
                 }
+            }
+        }
+
+        // 3. def/city/*.sui + def/city.sii (parallel)
+        if let Ok(entries) = vfs.list_dir("def/city") {
+            let paths: Vec<String> = entries
+                .into_iter()
+                .filter(|e| !e.is_dir && (e.name.ends_with(".sui") || e.name.ends_with(".sii")))
+                .map(|e| format!("def/city/{}", e.name))
+                .collect();
+            let texts: Vec<String> = paths
+                .par_iter()
+                .filter_map(|p| vfs.read_file(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned()))
+                .collect();
+            for text in texts {
+                defs.parse_cities(&text);
             }
         }
         if let Ok(bytes) = vfs.read_file("def/city.sii") {
             let text = String::from_utf8_lossy(&bytes);
             defs.parse_cities(&text);
+        }
+
+        // 3b. def/company/*.sui + def/company.sii (parallel)
+        if let Ok(entries) = vfs.list_dir("def/company") {
+            let paths: Vec<String> = entries
+                .into_iter()
+                .filter(|e| !e.is_dir && (e.name.ends_with(".sui") || e.name.ends_with(".sii")))
+                .map(|e| format!("def/company/{}", e.name))
+                .collect();
+            let texts: Vec<String> = paths
+                .par_iter()
+                .filter_map(|p| vfs.read_file(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned()))
+                .collect();
+            for text in texts {
+                defs.parse_companies(&text);
+            }
+        }
+        if let Ok(bytes) = vfs.read_file("def/company.sii") {
+            let text = String::from_utf8_lossy(&bytes);
+            defs.parse_companies(&text);
         }
 
         // 4. def/country/*.sui + def/country.sii
@@ -203,34 +264,23 @@ impl SiiDefs {
         // Resolve Japanese city names using locale_ja
         let locale_snapshot = defs.locale_ja.clone();
         for city in defs.cities.values_mut() {
-            let lookup = city.name_ja.trim_matches('@').to_string();
+            let lookup = city.name_ja.trim_matches('@').to_lowercase();
+            let tok_lc = city.token.to_lowercase();
+            let en_lc = city.name_en.to_lowercase();
             if !lookup.is_empty() {
                 if let Some(ja) = locale_snapshot.get(&lookup) {
                     city.name_ja = ja.clone();
                 } else if city.name_ja.contains('@') {
                     city.name_ja = locale_snapshot
-                        .get(&city.token)
+                        .get(&tok_lc)
+                        .or_else(|| locale_snapshot.get(&en_lc))
                         .cloned()
                         .unwrap_or_else(|| city.name_en.clone());
                 }
-            } else if let Some(ja) = locale_snapshot.get(&city.token) {
+            } else if let Some(ja) = locale_snapshot.get(&tok_lc).or_else(|| locale_snapshot.get(&en_lc)) {
                 city.name_ja = ja.clone();
             } else {
                 city.name_ja = city.name_en.clone();
-            }
-        }
-
-        // Resolve optional copyright-safe PMG header BBoxes (60-byte header only!)
-        let pmg_paths: Vec<(String, String)> = defs
-            .model_pmg_paths
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (tok, pmg_path) in pmg_paths {
-            if let Ok(bytes) = vfs.read_file(&pmg_path) {
-                if let Ok(bbox) = read_pmg_bbox(&bytes) {
-                    defs.model_bboxes.insert(tok, bbox);
-                }
             }
         }
 
@@ -248,7 +298,9 @@ impl SiiDefs {
                 pending_key = extract_quoted(t);
             } else if t.starts_with("val[") {
                 if let (Some(k), Some(v)) = (pending_key.take(), extract_quoted(t)) {
-                    self.locale_ja.insert(k, v);
+                    let lc = k.to_lowercase();
+                    self.locale_ja.insert(k, v.clone());
+                    self.locale_ja.insert(lc, v);
                 }
             }
         }
@@ -453,6 +505,7 @@ impl SiiDefs {
     pub fn parse_prefabs(&mut self, text: &str) {
         let mut cur_tok: Option<String> = None;
         let mut desc_parts: Vec<String> = Vec::new();
+        let mut ppd_path: Option<String> = None;
         for raw_line in text.lines() {
             let t = strip_comment(raw_line);
             if t.is_empty() {
@@ -461,6 +514,7 @@ impl SiiDefs {
             if t.starts_with("prefab_model") && t.contains("prefab.") {
                 cur_tok = parse_unit_token(t, "prefab.");
                 desc_parts.clear();
+                ppd_path = None;
                 continue;
             }
             if cur_tok.is_some() {
@@ -471,17 +525,103 @@ impl SiiDefs {
                         } else {
                             desc_parts.join(" ").to_lowercase()
                         };
-                        self.prefab_descs.insert(tok, combined);
+                        self.prefab_descs.insert(tok.clone(), combined);
+                        if let Some(ppd) = ppd_path.take() {
+                            self.prefab_ppd_paths.insert(tok, ppd);
+                        }
                     }
-                } else if t.starts_with("model_desc:")
-                    || t.starts_with("prefab_desc:")
-                    || t.starts_with("name:")
-                {
+                } else if t.starts_with("prefab_desc:") {
+                    if let Some(v) = extract_quoted(t) {
+                        desc_parts.push(v.clone());
+                        let norm = v.trim_start_matches('/').to_string();
+                        if norm.ends_with(".ppd") {
+                            ppd_path = Some(norm);
+                        }
+                    }
+                } else if t.starts_with("model_desc:") || t.starts_with("name:") {
                     if let Some(v) = extract_quoted(t) {
                         desc_parts.push(v);
                     }
                 }
             }
+        }
+    }
+
+    pub fn parse_companies(&mut self, text: &str) {
+        let mut cur_tok: Option<String> = None;
+        let mut comp_name = String::new();
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("company_permanent") && t.contains("company.permanent.") {
+                cur_tok = parse_unit_token(t, "company.permanent.");
+                comp_name.clear();
+                continue;
+            }
+            if cur_tok.is_some() {
+                if t.starts_with('}') {
+                    if let Some(tok) = cur_tok.take() {
+                        if !comp_name.is_empty() {
+                            self.companies.insert(
+                                tok.clone(),
+                                CompanyDef {
+                                    token: tok,
+                                    name: comp_name.clone(),
+                                },
+                            );
+                        }
+                    }
+                } else if t.starts_with("name:") {
+                    if let Some(v) = extract_quoted(t) {
+                        comp_name = v;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_overlays(&mut self, text: &str) {
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.starts_with("road_names[") {
+                if let Some(v) = extract_quoted(t) {
+                    let lc = v.trim().to_lowercase();
+                    if !lc.is_empty() {
+                        self.overlay_road_shields.insert(lc.clone());
+                        self.overlay_road_shields.insert(format!("road_{lc}"));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_map_data(&mut self, text: &str) {
+        let mut center: Option<[f32; 2]> = None;
+        let mut size: Option<[f32; 2]> = None;
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            let parse_pair = |line: &str| -> Option<[f32; 2]> {
+                let open = line.find('(')?;
+                let close = line.find(')')?;
+                let inner = &line[open + 1..close];
+                let mut parts = inner.split(',');
+                let a = parts.next()?.trim().parse::<f32>().ok()?;
+                let b = parts.next()?.trim().parse::<f32>().ok()?;
+                Some([a, b])
+            };
+            if t.starts_with("ui_map_center:") {
+                center = parse_pair(t);
+            } else if t.starts_with("ui_map_size:") {
+                size = parse_pair(t);
+            }
+        }
+        if let (Some(c), Some(s)) = (center, size) {
+            self.map_data = Some(MapDataDef {
+                ui_map_center: c,
+                ui_map_size: s,
+            });
         }
     }
 
