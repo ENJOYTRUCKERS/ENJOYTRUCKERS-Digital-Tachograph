@@ -90,7 +90,7 @@ export function pickLatestMsix(files, preferredVersion = null) {
 export function buildSecurityManifest({
   version,
   generatedAt = new Date().toISOString(),
-  publicRepo = 'ENJOYTRUCKERS/ENJOYTRUCKERS-Desktop',
+  publicRepo = 'ENJOYTRUCKERS/ENJOYTRUCKERS-Digital-Tachograph',
   commitSha = null,
   workflowRunUrl = null,
   releaseUrl = null,
@@ -241,7 +241,7 @@ function parseCliArgs(argv) {
     version: null,
     output: null,
     checksums: null,
-    repo: 'ENJOYTRUCKERS/ENJOYTRUCKERS-Desktop',
+    repo: 'ENJOYTRUCKERS/ENJOYTRUCKERS-Digital-Tachograph',
     commit: process.env.GITHUB_SHA || null,
     workflowUrl: null,
     releaseUrl: null,

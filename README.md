@@ -18,8 +18,8 @@ ENJOYTRUCKERS Desktop is an open-source (**MIT License**) Tauri v2 desktop compa
 2. **Cryptographic Build Provenance (GitHub Artifact Attestations)**
    - Every release binary receives a SLSA/Sigstore build provenance attestation (`actions/attest-build-provenance`). You can verify locally with GitHub CLI:
      ```bash
-     gh attestation verify ENJOYTRUCKERS_<version>_x64-setup.exe --repo ENJOYTRUCKERS/ENJOYTRUCKERS-Desktop
-     gh attestation verify enjoy_telemetry.dll --repo ENJOYTRUCKERS/ENJOYTRUCKERS-Desktop
+     gh attestation verify ENJOYTRUCKERS_<version>_x64-setup.exe --repo ENJOYTRUCKERS/ENJOYTRUCKERS-Digital-Tachograph
+     gh attestation verify enjoy_telemetry.dll --repo ENJOYTRUCKERS/ENJOYTRUCKERS-Digital-Tachograph
      ```
 3. **SHA-256 Checksums & VirusTotal Inspection**
    - Every GitHub Release and [https://portal.truckers.jp/desktop](https://portal.truckers.jp/desktop) publishes `SHA256SUMS.txt` and `security-manifest.json` containing direct VirusTotal lookup links.
