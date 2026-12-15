@@ -737,7 +737,8 @@ impl HashFsV2Archive {
     }
 
     fn resolve_plain_meta(&self, entry: &V2Entry) -> Result<(bool, u8, u64, u64, u64), ArchiveError> {
-        let mut idx = entry.meta_idx as usize;
+        let base = entry.meta_idx as usize;
+        let mut idx = base;
         let max_records = entry.meta_count.max(1) as usize;
         for _ in 0..max_records {
             if idx >= self.meta_words.len() {
@@ -748,14 +749,20 @@ impl HashFsV2Archive {
             let m0 = self.meta_words[idx];
             let tag = (m0 >> 24) as u8;
             if tag == 0x80 || tag == 0x81 {
-                if idx + 5 > self.meta_words.len() {
+                let ptr = (m0 & 0x00FF_FFFF) as usize;
+                let pidx = if ptr > base && ptr + 4 <= self.meta_words.len() {
+                    ptr
+                } else {
+                    idx + 1
+                };
+                if pidx + 4 > self.meta_words.len() {
                     return Err(ArchiveError::Malformed(
                         "HashFS v2 plain meta truncated".into(),
                     ));
                 }
-                let m1 = self.meta_words[idx + 1];
-                let m2 = self.meta_words[idx + 2];
-                let m4 = self.meta_words[idx + 4];
+                let m1 = self.meta_words[pidx];
+                let m2 = self.meta_words[pidx + 1];
+                let m4 = self.meta_words[pidx + 3];
                 let csize = (m1 & 0x0FFF_FFFF) as u64;
                 let ctype = ((m1 >> 28) & 0x0F) as u8;
                 let usize_val = (m2 & 0x0FFF_FFFF) as u64;
@@ -765,10 +772,11 @@ impl HashFsV2Archive {
                 let is_dir = tag == 0x81 || (entry.flags & 0x01) != 0;
                 return Ok((is_dir, ctype, csize, usize_val, offset));
             } else if tag == 0x01 {
-                // Image metadata record (4 words); skip past it to reach plain payload if any
-                idx = idx.saturating_add(4);
+                // Inline image metadata record (4 words) when pointer bits are unset, else 1-word descriptor
+                let ptr = (m0 & 0x00FF_FFFF) as usize;
+                idx = idx.saturating_add(if ptr > base { 1 } else { 4 });
             } else {
-                break;
+                idx = idx.saturating_add(1);
             }
         }
         Err(ArchiveError::Unsupported(
@@ -1596,4 +1604,75 @@ pub fn write_synthetic_zip(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, Archive
             .map_err(|e| ArchiveError::Malformed(format!("zip finish error: {e}")))?;
     }
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashfs_v2_resolves_multi_descriptor_0x80_and_0x06_pointer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let scs_path = dir.path().join("multi_desc_v2.scs");
+
+        let payload = b"\x15gmP_synthetic_pmg_payload_bytes_0123456789";
+        let (blob, ctype) = compress_bytes(payload, CompressionKind::Zlib).unwrap();
+
+        let mut out = vec![0u8; 64];
+        let offset_blocks = (out.len() / 16) as u32;
+        out.extend_from_slice(&blob);
+        while out.len() % 16 != 0 {
+            out.push(0);
+        }
+
+        // Meta words simulating real ETS2 1.50+ PMG entry:
+        // [0] = padding word, [1] = 0x80 | pidx(3), [2] = 0x06 | 7,
+        // [3..7] = 4-word payload record (csize, usize, 0, offset/16)
+        let base_idx = 1u32;
+        let ptr_idx = 3u32;
+        let csize_word = ((ctype as u32) << 28) | (blob.len() as u32 & 0x0FFF_FFFF);
+        let meta_words: Vec<u32> = vec![
+            0,
+            0x8000_0000 | ptr_idx,
+            0x0600_0000 | (ptr_idx + 4),
+            csize_word,
+            payload.len() as u32,
+            0,
+            offset_blocks,
+        ];
+
+        let hash = cityhash64(b"prefab/test.pmg");
+        let mut raw_entry = Vec::new();
+        raw_entry.extend_from_slice(&hash.to_le_bytes());
+        raw_entry.extend_from_slice(&base_idx.to_le_bytes());
+        raw_entry.extend_from_slice(&2u16.to_le_bytes());
+        raw_entry.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut raw_meta = Vec::new();
+        for w in &meta_words {
+            raw_meta.extend_from_slice(&w.to_le_bytes());
+        }
+
+        let (enc_entries, _) = compress_bytes(&raw_entry, CompressionKind::Zlib).unwrap();
+        let (enc_meta, _) = compress_bytes(&raw_meta, CompressionKind::Zlib).unwrap();
+        let entry_start = out.len() as u64;
+        out.extend_from_slice(&enc_entries);
+        let meta_start = out.len() as u64;
+        out.extend_from_slice(&enc_meta);
+
+        out[0..4].copy_from_slice(b"SCS#");
+        out[4..6].copy_from_slice(&2u16.to_le_bytes());
+        out[6..8].copy_from_slice(&0u16.to_le_bytes());
+        out[8..12].copy_from_slice(b"CITY");
+        out[12..16].copy_from_slice(&1u32.to_le_bytes());
+        out[16..20].copy_from_slice(&(enc_entries.len() as u32).to_le_bytes());
+        out[20..24].copy_from_slice(&(meta_words.len() as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(enc_meta.len() as u32).to_le_bytes());
+        out[28..36].copy_from_slice(&entry_start.to_le_bytes());
+        out[36..44].copy_from_slice(&meta_start.to_le_bytes());
+
+        fs::write(&scs_path, &out).unwrap();
+        let arc = open_archive(&scs_path).unwrap();
+        assert_eq!(arc.read_file("prefab/test.pmg").unwrap(), payload);
+    }
 }

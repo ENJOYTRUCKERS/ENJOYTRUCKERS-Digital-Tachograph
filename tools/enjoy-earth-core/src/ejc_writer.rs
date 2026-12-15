@@ -1,8 +1,18 @@
+use std::collections::HashMap;
 use std::f32::consts::PI;
 
 use crate::sector::{ParsedArea, ParsedBuilding, ParsedPrefab, ParsedProp, ParsedRoad, ParsedSector};
 use crate::terrain::{downsample_terrain_grid, TerrainGrid, SECTOR_SIZE_M};
 use crate::CoreError;
+
+#[derive(Debug, Clone)]
+pub struct EjcModelInstance {
+    pub model_id: u32,
+    pub pos: [f32; 3],
+    pub yaw_rad: f32,
+    pub scale: f32,
+    pub flags: u16,
+}
 
 #[derive(Debug, Clone)]
 pub struct EjcChunk {
@@ -22,6 +32,7 @@ pub struct EjcChunk {
     pub buildings: Vec<ParsedBuilding>,
     pub props: Vec<ParsedProp>,
     pub water: Vec<ParsedArea>,
+    pub model_instances: Vec<EjcModelInstance>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +225,16 @@ pub fn build_ejc_chunk_for_lod(
     lod0_terrain: &TerrainGrid,
     lod: u8,
 ) -> EjcChunk {
+    build_ejc_chunk_for_lod_with_models(sector, lod0_terrain, lod, None)
+}
+
+/// Builds an `EjcChunk` with optional `.emg` model ID mappings for real 3D mesh instancing.
+pub fn build_ejc_chunk_for_lod_with_models(
+    sector: &ParsedSector,
+    lod0_terrain: &TerrainGrid,
+    lod: u8,
+    pmd_to_id: Option<&HashMap<String, u32>>,
+) -> EjcChunk {
     let target_gs = match lod {
         0 => 129u16,
         1 => 65u16,
@@ -224,14 +245,13 @@ pub fn build_ejc_chunk_for_lod(
     let origin_x = (sector.sx as f32 + 0.5) * SECTOR_SIZE_M;
     let origin_z = (sector.sz as f32 + 0.5) * SECTOR_SIZE_M;
 
-    // Filter & simplify features per LOD to keep chunk sizes compact (~150-500KB for LOD0)
+    // Keep major & regional roads across LOD2/LOD3 so highways never break up at 11-25km altitude
     let roads: Vec<ParsedRoad> = sector
         .roads
         .iter()
         .filter(|r| match lod {
             0 | 1 => true,
-            2 => r.road_class <= 3 || r.road_class == 6,
-            _ => r.road_class <= 2,
+            _ => r.road_class <= 3 || r.road_class == 6,
         })
         .map(|r| {
             let mut cloned = r.clone();
@@ -247,19 +267,22 @@ pub fn build_ejc_chunk_for_lod(
 
     let prefabs: Vec<ParsedPrefab> = match lod {
         0 => sector.prefabs.clone(),
-        1 => sector
-            .prefabs
-            .iter()
-            .map(|pf| {
-                let mut c = pf.clone();
-                c.curves = pf
-                    .curves
-                    .iter()
-                    .map(|cv| decimate_polyline_3d(cv, 2))
-                    .collect();
-                c
-            })
-            .collect(),
+        1 | 2 => {
+            let stride = if lod == 1 { 2 } else { 3 };
+            sector
+                .prefabs
+                .iter()
+                .map(|pf| {
+                    let mut c = pf.clone();
+                    c.curves = pf
+                        .curves
+                        .iter()
+                        .map(|cv| decimate_polyline_3d(cv, stride))
+                        .collect();
+                    c
+                })
+                .collect()
+        }
         _ => Vec::new(),
     };
 
@@ -304,6 +327,39 @@ pub fn build_ejc_chunk_for_lod(
             .collect(),
     };
 
+    let model_instances: Vec<EjcModelInstance> = match (lod, pmd_to_id) {
+        (0 | 1, Some(map)) => sector
+            .placed_models
+            .iter()
+            .filter_map(|pm| {
+                let mid = *map.get(&pm.pmd_path)?;
+                if lod == 1 && !pm.is_prefab {
+                    // Keep prefabs + landmarks/bridges in LOD1; dense small buildings live in LOD0
+                    let lc = pm.pmd_path.to_lowercase();
+                    if !(lc.contains("bridge")
+                        || lc.contains("viaduct")
+                        || lc.contains("landmark")
+                        || lc.contains("warehouse")
+                        || lc.contains("factory")
+                        || lc.contains("terminal")
+                        || lc.contains("port")
+                        || lc.contains("stadium"))
+                    {
+                        return None;
+                    }
+                }
+                Some(EjcModelInstance {
+                    model_id: mid,
+                    pos: pm.pos,
+                    yaw_rad: pm.yaw_rad,
+                    scale: pm.scale,
+                    flags: if pm.is_prefab { 1 } else { 0 },
+                })
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
     // Determine elevation range & scales
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
@@ -336,6 +392,13 @@ pub fn build_ejc_chunk_for_lod(
     for b in &buildings {
         min_y = min_y.min(b.cy);
         max_y = max_y.max(b.cy + b.height);
+    }
+    for m in &model_instances {
+        min_y = min_y.min(m.pos[1]);
+        max_y = max_y.max(m.pos[1]);
+        max_abs_xz = max_abs_xz
+            .max((m.pos[0] - origin_x).abs())
+            .max((m.pos[2] - origin_z).abs());
     }
 
     if !min_y.is_finite() || !max_y.is_finite() {
@@ -375,6 +438,7 @@ pub fn build_ejc_chunk_for_lod(
         buildings,
         props,
         water,
+        model_instances,
     }
 }
 
@@ -498,6 +562,29 @@ pub fn encode_ejc(chunk: &EjcChunk) -> Result<Vec<u8>, CoreError> {
         }
     }
 
+    // 7. Real 3D Model Instances section (16 bytes per instance; optional off_models in header 60..64)
+    let off_models = if chunk.model_instances.is_empty() {
+        0u32
+    } else {
+        let off = out.len() as u32;
+        out.extend_from_slice(&(chunk.model_instances.len() as u32).to_le_bytes());
+        for m in &chunk.model_instances {
+            let qx = quantize_i16(m.pos[0], chunk.origin_x, chunk.pos_scale);
+            let qy = quantize_i16(m.pos[1], chunk.elev_base, chunk.elev_scale);
+            let qz = quantize_i16(m.pos[2], chunk.origin_z, chunk.pos_scale);
+            let yaw_i16 = quantize_yaw_i16(m.yaw_rad);
+            let scale_u16 = (m.scale * 1000.0).round().clamp(1.0, u16::MAX as f32) as u16;
+            out.extend_from_slice(&m.model_id.to_le_bytes());
+            out.extend_from_slice(&qx.to_le_bytes());
+            out.extend_from_slice(&qy.to_le_bytes());
+            out.extend_from_slice(&qz.to_le_bytes());
+            out.extend_from_slice(&yaw_i16.to_le_bytes());
+            out.extend_from_slice(&scale_u16.to_le_bytes());
+            out.extend_from_slice(&m.flags.to_le_bytes());
+        }
+        off
+    };
+
     // Write 64-byte header
     out[0..4].copy_from_slice(b"EJC1");
     out[4..6].copy_from_slice(&chunk.version.to_le_bytes());
@@ -516,7 +603,7 @@ pub fn encode_ejc(chunk: &EjcChunk) -> Result<Vec<u8>, CoreError> {
     out[48..52].copy_from_slice(&off_buildings.to_le_bytes());
     out[52..56].copy_from_slice(&off_props.to_le_bytes());
     out[56..60].copy_from_slice(&off_water.to_le_bytes());
-    out[60..64].copy_from_slice(&0u32.to_le_bytes());
+    out[60..64].copy_from_slice(&off_models.to_le_bytes());
 
     Ok(out)
 }
@@ -549,7 +636,7 @@ pub fn decode_ejc(bytes: &[u8]) -> Result<EjcChunk, CoreError> {
     let off_buildings = cur.read_u32()? as usize;
     let off_props = cur.read_u32()? as usize;
     let off_water = cur.read_u32()? as usize;
-    let _reserved = cur.read_u32()?;
+    let off_models = cur.read_u32()? as usize;
 
     // Terrain
     cur.seek(off_terrain)?;
@@ -739,6 +826,30 @@ pub fn decode_ejc(bytes: &[u8]) -> Result<EjcChunk, CoreError> {
         water.push(ParsedArea { kind, elev, points });
     }
 
+    // Model Instances (optional section 7)
+    let mut model_instances = Vec::new();
+    if off_models > 0 && off_models < bytes.len() {
+        cur.seek(off_models)?;
+        let model_count = cur.read_checked_u32_count(16, "EJC1 models")?;
+        model_instances.reserve(model_count);
+        for _ in 0..model_count {
+            let model_id = cur.read_u32()?;
+            let px = dequantize_i16(cur.read_i16()?, origin_x, pos_scale);
+            let py = dequantize_i16(cur.read_i16()?, elev_base, elev_scale);
+            let pz = dequantize_i16(cur.read_i16()?, origin_z, pos_scale);
+            let yaw_rad = dequantize_yaw_i16(cur.read_i16()?);
+            let scale = cur.read_u16()? as f32 * 0.001;
+            let m_flags = cur.read_u16()?;
+            model_instances.push(EjcModelInstance {
+                model_id,
+                pos: [px, py, pz],
+                yaw_rad,
+                scale,
+                flags: m_flags,
+            });
+        }
+    }
+
     Ok(EjcChunk {
         version,
         lod,
@@ -756,6 +867,7 @@ pub fn decode_ejc(bytes: &[u8]) -> Result<EjcChunk, CoreError> {
         buildings,
         props,
         water,
+        model_instances,
     })
 }
 
@@ -968,7 +1080,7 @@ pub fn build_e2d_tiles(sectors: &[ParsedSector]) -> Vec<E2dTile> {
 
             for sec in group {
                 for r in &sec.roads {
-                    if zoom == 2 && r.road_class > 2 {
+                    if zoom == 2 && r.road_class > 3 && r.road_class != 6 {
                         continue;
                     }
                     if zoom == 3 && r.road_class > 3 && r.road_class != 6 {

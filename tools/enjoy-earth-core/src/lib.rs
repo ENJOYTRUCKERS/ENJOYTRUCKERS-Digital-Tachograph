@@ -6,6 +6,7 @@ pub mod hashfs;
 pub mod lan_sync;
 pub mod nav_graph;
 pub mod pmg_bbox;
+pub mod pmg_mesh;
 pub mod ppd;
 pub mod sector;
 pub mod sii;
@@ -24,13 +25,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ejc_writer::{
-    build_e2d_tiles, build_ejc_chunk_for_lod, decode_e2d, decode_ejc, encode_e2d, encode_ejc,
+    build_e2d_tiles, build_ejc_chunk_for_lod_with_models, decode_e2d, decode_ejc, encode_e2d,
+    encode_ejc,
 };
 use crate::game_assets::{extract_post_assets, extract_pre_assets};
 use crate::hashfs::VirtualFs;
 use crate::nav_graph::{
     build_nav_graph, decode_nav_graph, decode_pois, encode_nav_graph, encode_pois,
 };
+use crate::pmg_mesh::{decode_emg, extract_model_library};
 use crate::ppd::PpdCache;
 use crate::sector::{parse_sector_files_with_ppd, ParsedPoi, ParsedSector, ROAD_FLAG_BRIDGE, ROAD_FLAG_TUNNEL};
 use crate::sii::SiiDefs;
@@ -160,6 +163,10 @@ pub struct DatasetAssetsMetadata {
     pub map2d_bg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map_pois: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_manifest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub globe_roads: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +255,261 @@ impl LccProjection {
 
 fn is_uk_sector(sec_x: i32, sec_z: i32) -> bool {
     sec_x <= -8 && sec_z <= -2 && !(sec_x == -8 && sec_z == -2) && sec_z >= -15
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobeRoadLine {
+    pub road_class: u8,
+    pub points_wgs84: Vec<[f32; 2]>,
+}
+
+fn rdp_simplify_wgs84(pts: &[[f32; 2]], eps_deg: f64) -> Vec<[f32; 2]> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let a = pts[0];
+    let b = pts[pts.len() - 1];
+    let dx = (b[0] - a[0]) as f64;
+    let dy = (b[1] - a[1]) as f64;
+    let len = dx.hypot(dy);
+    let mut max_d = -1.0f64;
+    let mut split_idx = 0usize;
+    for (i, p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+        let d = if len < 1e-9 {
+            ((p[0] - a[0]) as f64).hypot((p[1] - a[1]) as f64)
+        } else {
+            ((dx * (a[1] - p[1]) as f64 - (a[0] - p[0]) as f64 * dy).abs()) / len
+        };
+        if d > max_d {
+            max_d = d;
+            split_idx = i;
+        }
+    }
+    if max_d > eps_deg {
+        let mut left = rdp_simplify_wgs84(&pts[..=split_idx], eps_deg);
+        let right = rdp_simplify_wgs84(&pts[split_idx..], eps_deg);
+        left.pop();
+        left.extend(right);
+        left
+    } else {
+        vec![a, b]
+    }
+}
+
+/// Builds continuous continental WGS84 highway/trunk polylines (`EGR1`) by stitching adjacent road segments.
+pub fn build_globe_roads(sectors: &[ParsedSector], dataset: &str) -> Vec<GlobeRoadLine> {
+    use std::collections::VecDeque;
+
+    let mut segs: Vec<(u8, Vec<[f32; 3]>)> = Vec::new();
+    for sec in sectors {
+        for r in &sec.roads {
+            if (r.road_class <= 2 || r.road_class == 6) && r.points.len() >= 2 {
+                segs.push((r.road_class, r.points.clone()));
+            }
+        }
+    }
+    if segs.is_empty() {
+        return Vec::new();
+    }
+
+    let quant = |p: &[f32; 3]| -> (i32, i32) {
+        ((p[0] / 6.0).round() as i32, (p[2] / 6.0).round() as i32)
+    };
+    let dist2 = |a: &[f32; 3], b: &[f32; 3]| -> f32 {
+        let dx = a[0] - b[0];
+        let dz = a[2] - b[2];
+        dx * dx + dz * dz
+    };
+
+    let mut adj: HashMap<(u8, i32, i32), Vec<usize>> = HashMap::with_capacity(segs.len() * 2);
+    for (idx, (rc, pts)) in segs.iter().enumerate() {
+        let q0 = quant(&pts[0]);
+        let q1 = quant(pts.last().unwrap());
+        adj.entry((*rc, q0.0, q0.1)).or_default().push(idx);
+        if q1 != q0 {
+            adj.entry((*rc, q1.0, q1.1)).or_default().push(idx);
+        }
+    }
+
+    let mut visited = vec![false; segs.len()];
+    let mut out = Vec::new();
+    const MAX_CHAIN_VERTS: usize = 512;
+    const MAX_SNAP_DIST2: f32 = 36.0;
+
+    let find_neighbor = |rc: u8,
+                         pt: &[f32; 3],
+                         visited: &[bool],
+                         adj: &HashMap<(u8, i32, i32), Vec<usize>>|
+     -> Option<(usize, bool)> {
+        let q = quant(pt);
+        let mut best: Option<(f32, usize, bool)> = None;
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                if let Some(list) = adj.get(&(rc, q.0 + dx, q.1 + dz)) {
+                    for &ni in list {
+                        if visited[ni] {
+                            continue;
+                        }
+                        let npts = &segs[ni].1;
+                        let d_start = dist2(pt, &npts[0]);
+                        let d_end = dist2(pt, npts.last().unwrap());
+                        let (d, use_start) = if d_start <= d_end {
+                            (d_start, true)
+                        } else {
+                            (d_end, false)
+                        };
+                        if d <= MAX_SNAP_DIST2 && best.is_none_or(|b| d < b.0) {
+                            best = Some((d, ni, use_start));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, ni, use_start)| (ni, use_start))
+    };
+
+    for start_idx in 0..segs.len() {
+        if visited[start_idx] {
+            continue;
+        }
+        visited[start_idx] = true;
+        let rc = segs[start_idx].0;
+        let mut chain: VecDeque<[f32; 3]> = segs[start_idx].1.iter().copied().collect();
+
+        // Extend tail
+        while chain.len() < MAX_CHAIN_VERTS {
+            let tail = *chain.back().unwrap();
+            let Some((ni, use_start)) = find_neighbor(rc, &tail, &visited, &adj) else {
+                break;
+            };
+            visited[ni] = true;
+            let npts = &segs[ni].1;
+            if use_start {
+                for &p in npts.iter().skip(1) {
+                    chain.push_back(p);
+                }
+            } else {
+                for &p in npts.iter().rev().skip(1) {
+                    chain.push_back(p);
+                }
+            }
+        }
+
+        // Extend head
+        while chain.len() < MAX_CHAIN_VERTS {
+            let head = *chain.front().unwrap();
+            let Some((ni, use_start)) = find_neighbor(rc, &head, &visited, &adj) else {
+                break;
+            };
+            visited[ni] = true;
+            let npts = &segs[ni].1;
+            if !use_start {
+                for &p in npts[..npts.len() - 1].iter().rev() {
+                    chain.push_front(p);
+                }
+            } else {
+                for &p in npts.iter().skip(1) {
+                    chain.push_front(p);
+                }
+            }
+        }
+
+        let raw: Vec<[f32; 2]> = chain
+            .iter()
+            .filter_map(|p| {
+                let (lng, lat) = game_to_lng_lat(p[0] as f64, p[2] as f64, dataset);
+                if lng.is_finite()
+                    && lat.is_finite()
+                    && (-180.0..=180.0).contains(&lng)
+                    && (-85.0..=85.0).contains(&lat)
+                {
+                    Some([lng as f32, lat as f32])
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if raw.len() < 2 {
+            continue;
+        }
+        let eps_deg = if rc <= 1 || rc == 6 { 0.005 } else { 0.008 };
+        let pts = rdp_simplify_wgs84(&raw, eps_deg);
+        if pts.len() < 2 {
+            continue;
+        }
+        if rc == 2 {
+            let len_deg: f64 = pts
+                .windows(2)
+                .map(|w| ((w[1][0] - w[0][0]) as f64).hypot((w[1][1] - w[0][1]) as f64))
+                .sum();
+            if len_deg < 0.012 {
+                continue;
+            }
+        }
+        out.push(GlobeRoadLine {
+            road_class: rc,
+            points_wgs84: pts,
+        });
+    }
+    out
+}
+
+pub fn encode_globe_roads(lines: &[GlobeRoadLine]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + lines.len() * 32);
+    out.extend_from_slice(b"EGR1");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+    for l in lines {
+        let cnt = l.points_wgs84.len().min(u16::MAX as usize) as u16;
+        out.push(l.road_class);
+        out.push(0u8);
+        out.extend_from_slice(&cnt.to_le_bytes());
+        for p in l.points_wgs84.iter().take(cnt as usize) {
+            out.extend_from_slice(&p[0].to_le_bytes());
+            out.extend_from_slice(&p[1].to_le_bytes());
+        }
+    }
+    out
+}
+
+pub fn decode_globe_roads(bytes: &[u8]) -> Result<Vec<GlobeRoadLine>, CoreError> {
+    if bytes.len() < 12 || &bytes[0..4] != b"EGR1" {
+        return Err(CoreError::Protocol("invalid EGR1 header".into()));
+    }
+    let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if ver != 1 {
+        return Err(CoreError::Protocol(format!("unsupported EGR1 version {ver}")));
+    }
+    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if count.saturating_mul(4) > bytes.len().saturating_sub(12) {
+        return Err(CoreError::Protocol("EGR1 line_count exceeds buffer".into()));
+    }
+    let mut pos = 12usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 4 > bytes.len() {
+            return Err(CoreError::Protocol("truncated EGR1 line header".into()));
+        }
+        let road_class = bytes[pos];
+        let pt_count = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+        pos += 4;
+        if pos + pt_count * 8 > bytes.len() {
+            return Err(CoreError::Protocol("truncated EGR1 line points".into()));
+        }
+        let mut pts = Vec::with_capacity(pt_count);
+        for _ in 0..pt_count {
+            let lng = f32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+            let lat = f32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
+            pts.push([lng, lat]);
+            pos += 8;
+        }
+        out.push(GlobeRoadLine {
+            road_class,
+            points_wgs84: pts,
+        });
+    }
+    Ok(out)
 }
 
 /// Transforms SCS game coordinates `(game_x, game_z)` into WGS84 `(lng_deg, lat_deg)`.
@@ -899,8 +1161,22 @@ where
     }
     fs::create_dir_all(cfg.out_dir.join("nav"))?;
 
-    // 4b. Extract real 2D background, LandMask for ocean carving, and 3D WebP textures
+    // 4b. Extract real 2D background, LandMask for ocean carving, 3D WebP textures, and real .emg 3D models
     let land_mask = extract_pre_assets(&vfs, &defs, &dataset, &cfg.out_dir, &mut warnings)?;
+    progress_cb(ExtractProgress {
+        phase: "models".to_string(),
+        current: 0,
+        total: 1,
+        message: "Extracting real 3D PMG meshes & textures into EMG1".to_string(),
+    });
+    let (pmd_to_id, exported_models, exported_textures) =
+        extract_model_library(&vfs, &parsed_sectors, &cfg.out_dir)?;
+    progress_cb(ExtractProgress {
+        phase: "models".to_string(),
+        current: 1,
+        total: 1,
+        message: format!("Exported {exported_models} EMG1 models & {exported_textures} textures"),
+    });
 
     // 5. Collect neighbor boundary elevation samples for seamless inter-sector stitching
     let border_margin = 260.0f32;
@@ -952,7 +1228,8 @@ where
             }
 
             for lod in 0..=3u8 {
-                let chunk = build_ejc_chunk_for_lod(sec, &lod0_terrain, lod);
+                let chunk =
+                    build_ejc_chunk_for_lod_with_models(sec, &lod0_terrain, lod, Some(&pmd_to_id));
                 let bytes = encode_ejc(&chunk)?;
                 let dst = cfg
                     .out_dir
@@ -1022,6 +1299,12 @@ where
     let poi_bytes = encode_pois(&all_pois)?;
     fs::write(cfg.out_dir.join("nav/pois.bin"), poi_bytes)?;
     extract_post_assets(&vfs, &all_pois, &cfg.out_dir)?;
+
+    let globe_lines = build_globe_roads(&parsed_sectors, &dataset);
+    if !globe_lines.is_empty() {
+        let globe_bytes = encode_globe_roads(&globe_lines);
+        fs::write(cfg.out_dir.join("assets/globe-roads.bin"), globe_bytes)?;
+    }
 
     let places_json: Vec<PlaceJsonEntry> = all_pois
         .iter()
@@ -1102,11 +1385,23 @@ where
             .join("assets/map-pois.json")
             .exists()
             .then(|| "assets/map-pois.json".to_string()),
+        models_manifest: cfg
+            .out_dir
+            .join("assets/models/manifest.json")
+            .exists()
+            .then(|| "assets/models/manifest.json".to_string()),
+        globe_roads: cfg
+            .out_dir
+            .join("assets/globe-roads.bin")
+            .exists()
+            .then(|| "assets/globe-roads.bin".to_string()),
     };
     let has_any_asset = assets_meta.icons_manifest.is_some()
         || assets_meta.textures_manifest.is_some()
         || assets_meta.map2d_bg.is_some()
-        || assets_meta.map_pois.is_some();
+        || assets_meta.map_pois.is_some()
+        || assets_meta.models_manifest.is_some()
+        || assets_meta.globe_roads.is_some();
 
     let dataset_meta = DatasetMetadata {
         id: dataset.clone(),
@@ -1277,6 +1572,14 @@ pub fn verify_manifest(staging_dir: &Path) -> Result<VerifyReport, CoreError> {
             decode_e2d(&bytes).map_err(|e| {
                 CoreError::Verify(format!("invalid E2D1 tile {}: {e}", entry.path))
             })?;
+        } else if entry.path.ends_with(".emg") {
+            decode_emg(&bytes).map_err(|e| {
+                CoreError::Verify(format!("invalid EMG1 model {}: {e}", entry.path))
+            })?;
+        } else if entry.path == "assets/globe-roads.bin" {
+            decode_globe_roads(&bytes).map_err(|e| {
+                CoreError::Verify(format!("invalid EGR1 globe roads: {e}"))
+            })?;
         } else if entry.path.ends_with(".webp") {
             if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
                 return Err(CoreError::Verify(format!(
@@ -1364,5 +1667,53 @@ mod tests {
             Some((1, -3))
         );
         assert_eq!(parse_sector_coords_from_filename("sec+0000+0000.aux"), None);
+    }
+
+    #[test]
+    fn egr1_globe_roads_encode_decode_round_trip() {
+        let lines = vec![GlobeRoadLine {
+            road_class: 0,
+            points_wgs84: vec![[1.85, 50.95], [2.10, 50.82], [2.35, 50.70]],
+        }];
+        let enc = encode_globe_roads(&lines);
+        let dec = decode_globe_roads(&enc).unwrap();
+        assert_eq!(dec, lines);
+    }
+
+    #[test]
+    fn build_globe_roads_stitches_adjacent_highway_segments() {
+        use sector::ParsedRoad;
+        let mut s0 = ParsedSector::default();
+        s0.roads.push(ParsedRoad {
+            uid: 1,
+            start_uid: 10,
+            end_uid: 11,
+            look_token: "hw".into(),
+            road_class: 0,
+            lanes_fwd: 2,
+            lanes_bwd: 2,
+            flags: 0,
+            width_m: 14.0,
+            speed_limit_kph: 90,
+            points: vec![[0.0, 0.0, 0.0], [5000.0, 0.0, 2000.0]],
+        });
+        let mut s1 = ParsedSector::default();
+        s1.roads.push(ParsedRoad {
+            uid: 2,
+            start_uid: 11,
+            end_uid: 12,
+            look_token: "hw".into(),
+            road_class: 0,
+            lanes_fwd: 2,
+            lanes_bwd: 2,
+            flags: 0,
+            width_m: 14.0,
+            speed_limit_kph: 90,
+            // Shares quantized endpoint (within <6m) with s0
+            points: vec![[5002.0, 0.0, 2001.0], [10000.0, 0.0, 0.0]],
+        });
+        let lines = build_globe_roads(&[s0, s1], "ets2");
+        assert_eq!(lines.len(), 1, "contiguous motorway segments should chain into 1 line");
+        assert!(lines[0].points_wgs84.len() >= 2);
     }
 }

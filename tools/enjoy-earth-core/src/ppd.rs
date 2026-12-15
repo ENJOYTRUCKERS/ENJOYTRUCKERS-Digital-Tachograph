@@ -31,7 +31,8 @@ pub struct PpdMapPoint {
     pub map_flags: u32,
     pub visual_flags: u32,
     pub pos: [f32; 3],
-    pub neighbours: [i32; 4],
+    pub neighbours: [i32; 6],
+    pub neighbour_count: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,7 +181,7 @@ pub fn parse_ppd(data: &[u8]) -> Option<ParsedPpd> {
         }
     }
 
-    // MapPoints (stride 48B)
+    // MapPoints (stride 48B: mf(4), vf(4), pos(12), neighbours[6](24), neighbour_count(4))
     if mp_cnt > 0 && mp_off < trig_off && trig_off <= data.len() {
         let stride = (trig_off - mp_off) / mp_cnt;
         if stride >= 44 {
@@ -197,17 +198,26 @@ pub fn parse_ppd(data: &[u8]) -> Option<ParsedPpd> {
                     r_f32(data, o + 16).unwrap_or(0.0),
                 ];
                 let neighbours = [
+                    r_i32(data, o + 20).unwrap_or(-1),
                     r_i32(data, o + 24).unwrap_or(-1),
                     r_i32(data, o + 28).unwrap_or(-1),
                     r_i32(data, o + 32).unwrap_or(-1),
                     r_i32(data, o + 36).unwrap_or(-1),
+                    r_i32(data, o + 40).unwrap_or(-1),
                 ];
+                let raw_ncnt = if stride >= 48 && o + 48 <= data.len() {
+                    r_u32(data, o + 44).unwrap_or(6) as usize
+                } else {
+                    6usize
+                };
+                let neighbour_count = raw_ncnt.min(6);
                 if pos.iter().all(|v| v.is_finite() && v.abs() < 5000.0) {
                     out.map_points.push(PpdMapPoint {
                         map_flags,
                         visual_flags,
                         pos,
                         neighbours,
+                        neighbour_count,
                     });
                 }
             }
@@ -265,15 +275,278 @@ fn quat_fwd_wxyz(q: [f32; 4]) -> [f32; 3] {
 }
 
 fn rot_y(p: [f32; 3], cos_a: f32, sin_a: f32) -> [f32; 3] {
+    // Right-handed +Y CCW rotation matching atan2(-x, -z) and Three.js Quaternion(0,1,0,yaw)
     [
-        p[0] * cos_a - p[2] * sin_a,
+        p[0] * cos_a + p[2] * sin_a,
         p[1],
-        p[0] * sin_a + p[2] * cos_a,
+        -p[0] * sin_a + p[2] * cos_a,
     ]
 }
 
-/// Aligns `ppd` to world port nodes `[(pos, fwd)]` using geometric distance matching across ports
-/// (falling back to node 0 when `< 2` world nodes match), returning `(curves, spawn_pois)`.
+#[derive(Debug, Clone)]
+pub struct PpdAlignResult {
+    pub curves: Vec<Vec<[f32; 3]>>,
+    pub spawn_pois: Vec<([f32; 3], u8, &'static str, &'static str, &'static str)>,
+    /// `(kind, avg_y, world_xz_ring)` where `kind`: `1=park/grass, 2=building_zone, 3=urban_yard, 4=farmland`.
+    pub map_polys: Vec<(u8, f32, Vec<[f32; 2]>)>,
+    pub world_model_origin: [f32; 3],
+    pub world_model_yaw_rad: f32,
+    pub max_port_err_m: f32,
+}
+
+fn solve_rigid_2d_for_origin(
+    ppd: &ParsedPpd,
+    world_nodes: &[([f32; 3], [f32; 3])],
+    origin_idx: usize,
+) -> (f32, f32, f32) {
+    let nc = ppd.nodes.len();
+    let local_orig = &ppd.nodes[origin_idx];
+    let (w0_pos, w0_fwd) = world_nodes[0];
+
+    if world_nodes.len() == nc && nc >= 2 {
+        let mut c_sum = 0.0f64;
+        let mut s_sum = 0.0f64;
+        for k in 1..nc {
+            let pk = (k + origin_idx) % nc;
+            let dp_x = (ppd.nodes[pk].pos[0] - local_orig.pos[0]) as f64;
+            let dp_z = (ppd.nodes[pk].pos[2] - local_orig.pos[2]) as f64;
+            let dw_x = (world_nodes[k].0[0] - w0_pos[0]) as f64;
+            let dw_z = (world_nodes[k].0[2] - w0_pos[2]) as f64;
+            c_sum += dp_x * dw_x + dp_z * dw_z;
+            s_sum += dp_z * dw_x - dp_x * dw_z;
+        }
+        let norm = c_sum.hypot(s_sum);
+        if norm > 1e-4 {
+            let cos_a = (c_sum / norm) as f32;
+            let sin_a = (s_sum / norm) as f32;
+            let mut max_err = 0.0f32;
+            for k in 1..nc {
+                let pk = (k + origin_idx) % nc;
+                let rel = [
+                    ppd.nodes[pk].pos[0] - local_orig.pos[0],
+                    0.0,
+                    ppd.nodes[pk].pos[2] - local_orig.pos[2],
+                ];
+                let r = rot_y(rel, cos_a, sin_a);
+                let ex = (w0_pos[0] + r[0]) - world_nodes[k].0[0];
+                let ez = (w0_pos[2] + r[2]) - world_nodes[k].0[2];
+                max_err = max_err.max(ex.hypot(ez));
+            }
+            return (cos_a, sin_a, max_err);
+        }
+    }
+
+    let world_yaw = (-w0_fwd[0]).atan2(-w0_fwd[2]);
+    let local_yaw = (-local_orig.dir[0]).atan2(-local_orig.dir[2]);
+    let d_yaw = world_yaw - local_yaw;
+    (d_yaw.cos(), d_yaw.sin(), 0.0)
+}
+
+fn convex_hull_xz(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let mut sorted: Vec<[f32; 2]> = pts.to_vec();
+    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    sorted.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3);
+    if sorted.len() < 3 {
+        return Vec::new();
+    }
+    let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| -> f32 {
+        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    };
+    let mut lower: Vec<[f32; 2]> = Vec::new();
+    for &p in &sorted {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f32; 2]> = Vec::new();
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn extract_map_point_polygons<F>(
+    ppd: &ParsedPpd,
+    to_world: &F,
+) -> Vec<(u8, f32, Vec<[f32; 2]>)>
+where
+    F: Fn([f32; 3]) -> [f32; 3],
+{
+    let n = ppd.map_points.len();
+    if n < 3 {
+        return Vec::new();
+    }
+
+    let poly_kind = |mp: &PpdMapPoint| -> Option<u8> {
+        // Road centerlines carry road bits in visual_flags (0x0100/0x0200/0x0300);
+        // filled yard / building / grass zones have visual_flags == 0 or zone nibble 0xD in map_flags.
+        let is_zone = mp.visual_flags == 0 || ((mp.map_flags & 0x0F00) == 0x0D00);
+        if !is_zone {
+            return None;
+        }
+        let color_byte = ((mp.map_flags >> 16) & 0xFF) as u8;
+        match color_byte {
+            0x05 | 0x15 | 0x10..=0x14 => Some(2), // building footprint
+            0x01 | 0x03 => Some(1),               // grass / park
+            0x04 => Some(4),                      // farmland / terrain patch
+            _ => Some(3),                         // driveable yard / urban plaza
+        }
+    };
+
+    // Build undirected adjacency only among vertices sharing the same polygon kind
+    let kinds: Vec<Option<u8>> = ppd.map_points.iter().map(poly_kind).collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, mp) in ppd.map_points.iter().enumerate() {
+        let Some(ki) = kinds[i] else { continue };
+        for &nb in mp.neighbours[..mp.neighbour_count].iter() {
+            if nb >= 0 && (nb as usize) < n && nb as usize != i {
+                let j = nb as usize;
+                if kinds[j] == Some(ki) {
+                    if !adj[i].contains(&j) {
+                        adj[i].push(j);
+                    }
+                    if !adj[j].contains(&i) {
+                        adj[j].push(i);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; n];
+    let mut polys = Vec::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        let Some(kind) = kinds[start] else {
+            visited[start] = true;
+            continue;
+        };
+        if adj[start].is_empty() {
+            visited[start] = true;
+            continue;
+        }
+
+        // BFS connected component
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(cur) = stack.pop() {
+            comp.push(cur);
+            for &nb in &adj[cur] {
+                if !visited[nb] {
+                    visited[nb] = true;
+                    stack.push(nb);
+                }
+            }
+        }
+        if comp.len() < 3 {
+            continue;
+        }
+
+        // Require closed/polygonal connectivity (every vertex degree >= 2), rejecting tree-like centerlines
+        if !comp.iter().all(|&u| adj[u].len() >= 2) {
+            continue;
+        }
+
+        let ordered_idx: Vec<usize> = if comp.iter().all(|&u| adj[u].len() == 2) && comp.len() <= 32 {
+            // Exact 2-regular cycle trace preserves concave shapes
+            let mut ring = Vec::with_capacity(comp.len());
+            let mut prev = usize::MAX;
+            let mut cur = comp[0];
+            for _ in 0..comp.len() {
+                ring.push(cur);
+                let next = adj[cur].iter().copied().find(|&x| x != prev);
+                match next {
+                    Some(nx) => {
+                        prev = cur;
+                        cur = nx;
+                    }
+                    None => break,
+                }
+            }
+            if ring.len() == comp.len() && adj[cur].contains(&ring[0]) {
+                ring
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut world_pts3 = Vec::with_capacity(comp.len());
+        if !ordered_idx.is_empty() {
+            for idx in ordered_idx {
+                world_pts3.push(to_world(ppd.map_points[idx].pos));
+            }
+            let avg_y = world_pts3.iter().map(|p| p[1]).sum::<f32>() / world_pts3.len() as f32;
+            let ring_xz: Vec<[f32; 2]> = world_pts3.iter().map(|p| [p[0], p[2]]).collect();
+            polys.push((kind, avg_y, ring_xz));
+        } else {
+            for &idx in &comp {
+                world_pts3.push(to_world(ppd.map_points[idx].pos));
+            }
+            let avg_y = world_pts3.iter().map(|p| p[1]).sum::<f32>() / world_pts3.len() as f32;
+            let raw_xz: Vec<[f32; 2]> = world_pts3.iter().map(|p| [p[0], p[2]]).collect();
+            let hull = convex_hull_xz(&raw_xz);
+            if hull.len() >= 3 {
+                polys.push((kind, avg_y, hull));
+            }
+        }
+    }
+
+    polys
+}
+
+/// Aligns `ppd` onto ordered `.base` prefab `world_nodes` using optional `origin_hint` and 2D Procrustes.
+pub fn align_ppd_ordered(
+    ppd: &ParsedPpd,
+    world_nodes: &[([f32; 3], [f32; 3])],
+    origin_hint: Option<usize>,
+) -> PpdAlignResult {
+    if ppd.nodes.is_empty() || world_nodes.is_empty() {
+        return PpdAlignResult {
+            curves: Vec::new(),
+            spawn_pois: Vec::new(),
+            map_polys: Vec::new(),
+            world_model_origin: world_nodes.first().map(|w| w.0).unwrap_or([0.0, 0.0, 0.0]),
+            world_model_yaw_rad: 0.0,
+            max_port_err_m: 0.0,
+        };
+    }
+
+    let nc = ppd.nodes.len();
+    let mut best_origin = origin_hint.filter(|&o| o < nc).unwrap_or(0);
+    let (mut best_cos, mut best_sin, mut best_err) =
+        solve_rigid_2d_for_origin(ppd, world_nodes, best_origin);
+
+    if world_nodes.len() == nc && nc >= 2 && best_err > 0.25 {
+        for cand in 0..nc {
+            if cand == best_origin {
+                continue;
+            }
+            let (ca, sa, err) = solve_rigid_2d_for_origin(ppd, world_nodes, cand);
+            if err < best_err {
+                best_err = err;
+                best_origin = cand;
+                best_cos = ca;
+                best_sin = sa;
+            }
+        }
+    }
+
+    transform_ppd_with_rot(ppd, best_origin, world_nodes[0].0, best_cos, best_sin, best_err)
+}
+
+/// Aligns `ppd` to world port nodes `[(pos, fwd)]` (compatibility helper).
 pub fn align_ppd_to_world_nodes(
     ppd: &ParsedPpd,
     world_nodes: &[([f32; 3], [f32; 3])],
@@ -281,43 +554,11 @@ pub fn align_ppd_to_world_nodes(
     Vec<Vec<[f32; 3]>>,
     Vec<([f32; 3], u8, &'static str, &'static str, &'static str)>,
 ) {
-    let mut best_origin_idx = 0usize;
-    if world_nodes.len() >= 2 && ppd.nodes.len() >= 2 {
-        let mut best_err = f32::INFINITY;
-        let w0 = world_nodes[0].0;
-        for i in 0..ppd.nodes.len() {
-            let mut sum_err = 0.0f32;
-            let mut matched = 0usize;
-            for &(wp, _) in world_nodes.iter().skip(1).take(4) {
-                let wd = ((wp[0] - w0[0]).powi(2) + (wp[2] - w0[2]).powi(2)).sqrt();
-                let mut min_d = f32::INFINITY;
-                for (j, pn) in ppd.nodes.iter().enumerate() {
-                    if j == i {
-                        continue;
-                    }
-                    let pd = ((pn.pos[0] - ppd.nodes[i].pos[0]).powi(2)
-                        + (pn.pos[2] - ppd.nodes[i].pos[2]).powi(2))
-                    .sqrt();
-                    min_d = min_d.min((wd - pd).abs());
-                }
-                sum_err += min_d;
-                matched += 1;
-            }
-            if matched > 0 && sum_err < best_err {
-                best_err = sum_err;
-                best_origin_idx = i;
-            }
-        }
-    }
-    let (wpos, wfwd) = world_nodes
-        .first()
-        .copied()
-        .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]));
-    transform_ppd_to_world(ppd, best_origin_idx, wpos, wfwd)
+    let res = align_ppd_ordered(ppd, world_nodes, None);
+    (res.curves, res.spawn_pois)
 }
 
 /// Transforms a `.ppd` prefab into world coordinates aligned to `world_origin_pos` / `world_origin_fwd`.
-/// Returns `(world_road_curves, world_spawn_pois)` where spawn POIs are `(world_pos, poi_kind, icon_key, en, ja)`.
 pub fn transform_ppd_to_world(
     ppd: &ParsedPpd,
     origin_idx: usize,
@@ -336,17 +577,37 @@ pub fn transform_ppd_to_world(
             pos: [0.0, 0.0, 0.0],
             dir: [0.0, 0.0, -1.0],
         });
-
     let world_yaw = (-world_origin_fwd[0]).atan2(-world_origin_fwd[2]);
     let local_yaw = (-local_node.dir[0]).atan2(-local_node.dir[2]);
-    // In SCS prefab alignment, node0 maps onto world origin with 180-deg flip or direct heading alignment:
-    // SCS stores node0 dir pointing *into* the prefab whereas world boundary node points *out* toward connector,
-    // wait: verify cos_a, sin_a rotating local_dir to (-world_dir) or world_dir!
-    // In dock_entrance.ppd, node[0] dir = (+1, 0, 0) pointing into prefab from left edge (-19, 0, 0).
-    // Aligning local_yaw to world_yaw rotates local space cleanly into world space!
     let d_yaw = world_yaw - local_yaw;
-    let cos_a = d_yaw.cos();
-    let sin_a = d_yaw.sin();
+    let res = transform_ppd_with_rot(
+        ppd,
+        origin_idx,
+        world_origin_pos,
+        d_yaw.cos(),
+        d_yaw.sin(),
+        0.0,
+    );
+    (res.curves, res.spawn_pois)
+}
+
+fn transform_ppd_with_rot(
+    ppd: &ParsedPpd,
+    origin_idx: usize,
+    world_origin_pos: [f32; 3],
+    cos_a: f32,
+    sin_a: f32,
+    max_port_err_m: f32,
+) -> PpdAlignResult {
+    let local_node = ppd
+        .nodes
+        .get(origin_idx)
+        .or_else(|| ppd.nodes.first())
+        .cloned()
+        .unwrap_or(PpdNode {
+            pos: [0.0, 0.0, 0.0],
+            dir: [0.0, 0.0, -1.0],
+        });
 
     let to_world = |lp: [f32; 3]| -> [f32; 3] {
         let rel = [
@@ -361,9 +622,10 @@ pub fn transform_ppd_to_world(
             world_origin_pos[2] + r[2],
         ]
     };
+    let world_model_origin = to_world([0.0, 0.0, 0.0]);
+    let world_model_yaw_rad = sin_a.atan2(cos_a);
 
     let mut curves: Vec<Vec<[f32; 3]>> = Vec::new();
-    // Deduplicate overlapping multi-lane parallel curves (keep distinct paths cleanly)
     let mut seen_endpoints: HashSet<(i32, i32, i32, i32)> = HashSet::new();
 
     for c in &ppd.nav_curves {
@@ -409,14 +671,12 @@ pub fn transform_ppd_to_world(
         curves.push(pts);
     }
 
-    // Supplement from visible MapPoints if NavCurves were empty
     if curves.is_empty() && !ppd.map_points.is_empty() {
         for (i, mp) in ppd.map_points.iter().enumerate() {
-            // Skip hidden map points (bit 0x100 in visual_flags or 0x100 in map_flags)
-            if (mp.map_flags & 0x100) != 0 && mp.neighbours.iter().all(|&n| n < 0) {
+            if (mp.map_flags & 0x100) != 0 && mp.neighbour_count == 0 {
                 continue;
             }
-            for &ni in &mp.neighbours {
+            for &ni in mp.neighbours[..mp.neighbour_count].iter() {
                 if ni > i as i32 {
                     if let Some(other) = ppd.map_points.get(ni as usize) {
                         curves.push(vec![to_world(mp.pos), to_world(other.pos)]);
@@ -425,6 +685,8 @@ pub fn transform_ppd_to_world(
             }
         }
     }
+
+    let map_polys = extract_map_point_polygons(ppd, &to_world);
 
     let mut spawn_pois = Vec::new();
     let mut seen_spawn_kinds: HashSet<u8> = HashSet::new();
@@ -445,5 +707,74 @@ pub fn transform_ppd_to_world(
         }
     }
 
-    (curves, spawn_pois)
+    PpdAlignResult {
+        curves,
+        spawn_pois,
+        map_polys,
+        world_model_origin,
+        world_model_yaw_rad,
+        max_port_err_m,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn procrustes_align_matches_all_ports_within_centimeter_with_origin_2() {
+        // Recreates Calais Prefab[0] (fr_r1_x_r1_t_narrow_tmpl) rotated/translated in world space
+        let ppd = ParsedPpd {
+            nodes: vec![
+                PpdNode { pos: [-18.0, 0.0, 0.0], dir: [1.0, 0.0, 0.0] },
+                PpdNode { pos: [0.0, 0.0, -18.0], dir: [0.0, 0.0, 1.0] },
+                PpdNode { pos: [0.0, 0.0, 18.0], dir: [0.0, 0.0, -1.0] },
+            ],
+            nav_curves: vec![],
+            spawn_points: vec![],
+            map_points: vec![
+                PpdMapPoint {
+                    map_flags: 0x0002_0DFF,
+                    visual_flags: 0,
+                    pos: [-10.0, 0.0, -10.0],
+                    neighbours: [1, 3, -1, -1, -1, -1],
+                    neighbour_count: 2,
+                },
+                PpdMapPoint {
+                    map_flags: 0x0002_0DFF,
+                    visual_flags: 0,
+                    pos: [10.0, 0.0, -10.0],
+                    neighbours: [0, 2, -1, -1, -1, -1],
+                    neighbour_count: 2,
+                },
+                PpdMapPoint {
+                    map_flags: 0x0002_0DFF,
+                    visual_flags: 0,
+                    pos: [10.0, 0.0, 10.0],
+                    neighbours: [1, 3, -1, -1, -1, -1],
+                    neighbour_count: 2,
+                },
+                PpdMapPoint {
+                    map_flags: 0x0002_0DFF,
+                    visual_flags: 0,
+                    pos: [-10.0, 0.0, 10.0],
+                    neighbours: [2, 0, -1, -1, -1, -1],
+                    neighbour_count: 2,
+                },
+            ],
+        };
+        let world_nodes = [
+            ([-30191.86, 11.29, -4805.27], [-1.0, 0.0, 0.0]),
+            ([-30209.86, 11.29, -4787.27], [0.0, 0.0, 1.0]),
+            ([-30227.86, 11.29, -4805.27], [-1.0, 0.0, 0.0]),
+        ];
+        let res = align_ppd_ordered(&ppd, &world_nodes, Some(2));
+        assert!(res.max_port_err_m < 0.05, "port error {}", res.max_port_err_m);
+        // World model origin should sit at the intersection center (-30209.86, 11.29, -4805.27)
+        assert!((res.world_model_origin[0] - (-30209.86)).abs() < 0.05);
+        assert!((res.world_model_origin[2] - (-4805.27)).abs() < 0.05);
+        assert_eq!(res.map_polys.len(), 1);
+        assert_eq!(res.map_polys[0].0, 3);
+        assert_eq!(res.map_polys[0].2.len(), 4);
+    }
 }

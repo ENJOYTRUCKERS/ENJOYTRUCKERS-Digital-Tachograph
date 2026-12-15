@@ -18,17 +18,40 @@ pub struct LandMask {
 
 impl LandMask {
     pub fn is_ocean(&self, wx: f32, wz: f32) -> bool {
+        self.ocean_fraction_3x3(wx, wz) >= 0.5
+    }
+
+    /// Samples a 3x3 pixel kernel around `(wx, wz)` returning ocean fraction in `0.0..=1.0`
+    /// so coastlines transition smoothly without jagged stair-stepping.
+    pub fn ocean_fraction_3x3(&self, wx: f32, wz: f32) -> f32 {
         if self.width == 0 || self.height == 0 || self.land_bits.is_empty() {
-            return false;
+            return 0.0;
         }
         let u = (wx - self.min_x) / (self.max_x - self.min_x);
         let v = (wz - self.min_z) / (self.max_z - self.min_z);
         if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-            return false;
+            return 0.0;
         }
-        let px = ((u * self.width as f32).floor() as u32).min(self.width - 1) as usize;
-        let py = ((v * self.height as f32).floor() as u32).min(self.height - 1) as usize;
-        self.land_bits.get(py * self.width as usize + px).copied().unwrap_or(1) == 0
+        let px = ((u * self.width as f32).floor() as i32).clamp(0, self.width as i32 - 1);
+        let py = ((v * self.height as f32).floor() as i32).clamp(0, self.height as i32 - 1);
+        let mut ocean = 0u32;
+        let mut total = 0u32;
+        for dy in -1..=1 {
+            let yy = (py + dy).clamp(0, self.height as i32 - 1) as usize;
+            for dx in -1..=1 {
+                let xx = (px + dx).clamp(0, self.width as i32 - 1) as usize;
+                let bit = self
+                    .land_bits
+                    .get(yy * self.width as usize + xx)
+                    .copied()
+                    .unwrap_or(1);
+                if bit == 0 {
+                    ocean += 1;
+                }
+                total += 1;
+            }
+        }
+        ocean as f32 / total.max(1) as f32
     }
 }
 
@@ -356,13 +379,19 @@ pub fn build_terrain_grid_with_mask(
                 }
             }
 
-            // Strict road & prefab carving pass: never allow terrain to poke through drivable roads!
+            // Strict road & prefab carving pass + smooth coastal ocean transition
             if let Some(min_road_y) = carve_spatial.min_elev_within(wx, wz, carve_radius) {
                 h = h.min(min_road_y - 0.5);
             } else if let Some(mask) = land_mask {
                 let near_dist = nearest.first().map(|n| n.0.sqrt()).unwrap_or(9999.0);
-                if near_dist > 55.0 && mask.is_ocean(wx, wz) {
-                    h = h.min(-5.0);
+                let road_dist = carve_spatial.min_dist_within(wx, wz, 220.0).unwrap_or(220.0);
+                if near_dist > 75.0 && road_dist > 90.0 {
+                    let frac = mask.ocean_fraction_3x3(wx, wz);
+                    if frac > 0.05 {
+                        let t_road = ((road_dist - 90.0) / 130.0).clamp(0.0, 1.0);
+                        let smooth_road = t_road * t_road * (3.0 - 2.0 * t_road);
+                        h = h.min(-3.5 * frac * smooth_road);
+                    }
                 }
             }
 
@@ -388,8 +417,9 @@ pub fn build_terrain_grid_with_mask(
             let slope = (dhdx * dhdx + dhdz * dhdz).sqrt();
 
             let rock = ((slope - 0.25) / 0.45).clamp(0.0, 1.0);
-            let urban = match urban_spatial.min_dist_within(wx, wz, 85.0) {
-                Some(d) => (1.0 - d / 85.0).clamp(0.0, 1.0) * 0.85,
+            // Tight 14m road shoulder blend (avoids ugly 85m grey halo across countryside)
+            let urban = match urban_spatial.min_dist_within(wx, wz, 14.0) {
+                Some(d) => (1.0 - d / 14.0).clamp(0.0, 1.0) * 0.55,
                 None => 0.0,
             };
             let forest = match forest_spatial.min_dist_within(wx, wz, 110.0) {
