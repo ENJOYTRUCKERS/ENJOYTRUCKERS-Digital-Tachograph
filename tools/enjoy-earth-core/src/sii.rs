@@ -8,6 +8,9 @@ use crate::pmg_bbox::PmgBBox;
 pub struct RoadLookDef {
     pub token: String,
     pub width_m: f32,
+    pub size_left: f32,
+    pub size_right: f32,
+    pub road_offset: f32,
     pub lanes_fwd: u8,
     pub lanes_bwd: u8,
     pub road_class: u8,
@@ -45,9 +48,11 @@ pub struct SiiDefs {
     pub road_looks: HashMap<String, RoadLookDef>,
     pub model_descs: HashMap<String, String>,
     pub model_pmg_paths: HashMap<String, String>,
+    pub model_pmd_paths: HashMap<String, String>,
     pub model_bboxes: HashMap<String, PmgBBox>,
     pub prefab_descs: HashMap<String, String>,
     pub prefab_ppd_paths: HashMap<String, String>,
+    pub prefab_pmd_paths: HashMap<String, String>,
     pub building_schemes: HashMap<String, String>,
     pub cities: HashMap<String, CityDef>,
     pub companies: HashMap<String, CompanyDef>,
@@ -112,30 +117,43 @@ fn classify_road_class(
     is_dirt: bool,
     lane_types: &[String],
 ) -> (u8, u8) {
-    let combined = format!("{token} {name} {}", lane_types.join(" ")).to_lowercase();
+    let lanes_str = lane_types.join(" ").to_lowercase();
+    let meta_str = format!("{token} {name}").to_lowercase();
+    let combined = format!("{meta_str} {lanes_str}");
+
     if is_dirt || combined.contains("dirt") || combined.contains("gravel") || combined.contains("unpaved") {
         return (5, 40);
     }
-    if combined.contains("ramp") || combined.contains("exit") || combined.contains("slip") {
+    if meta_str.contains("ramp") || meta_str.contains("exit") || meta_str.contains("slip") {
         return (6, 60);
     }
-    if combined.contains("motorway")
-        || combined.contains("highway")
-        || combined.contains("autobahn")
-        || combined.contains("freeway")
-        || combined.contains("hw")
-        || combined.contains("expressway")
-        || lanes_fwd >= 2 && lanes_bwd >= 2
+    // Check lane_types first so one-way motorways (lanes_bwd == 0) always stay motorway class 0
+    if lanes_str.contains("motorway") || lanes_str.contains("highway") || lanes_str.contains("freeway") {
+        return (0, 90);
+    }
+    if lanes_str.contains("expressway") || lanes_str.contains("dual") {
+        return (1, 85);
+    }
+    if meta_str.contains("motorway")
+        || meta_str.contains("highway")
+        || meta_str.contains("autobahn")
+        || meta_str.contains("freeway")
+        || meta_str.contains("hw")
+        || (lanes_fwd >= 2 && lanes_bwd >= 2)
     {
         return (0, 90);
     }
-    if combined.contains("trunk") || combined.contains("dual") || lanes_fwd + lanes_bwd >= 3 {
+    if combined.contains("trunk")
+        || combined.contains("expressway")
+        || combined.contains("dual")
+        || lanes_fwd + lanes_bwd >= 3
+    {
         return (1, 80);
     }
     if combined.contains("primary") || combined.contains("national") || combined.contains("main") {
         return (2, 70);
     }
-    if combined.contains("secondary") || combined.contains("regional") {
+    if combined.contains("local") || combined.contains("city") || combined.contains("secondary") || combined.contains("regional") {
         return (3, 60);
     }
     (4, 50)
@@ -311,6 +329,9 @@ impl SiiDefs {
         let mut name = String::new();
         let mut size_left = 4.0f32;
         let mut size_right = 4.0f32;
+        let mut has_size_left = false;
+        let mut has_size_right = false;
+        let mut road_offset = 0.0f32;
         let mut shoulder_left = 0.0f32;
         let mut shoulder_right = 0.0f32;
         let mut lanes_left: u8 = 0;
@@ -323,6 +344,9 @@ impl SiiDefs {
                      name: &str,
                      sl: f32,
                      sr: f32,
+                     has_sl: bool,
+                     has_sr: bool,
+                     r_off: f32,
                      shl: f32,
                      shr: f32,
                      ll: u8,
@@ -332,9 +356,26 @@ impl SiiDefs {
             let oneway = (ll == 0 && lr > 0) || (lr == 0 && ll > 0) || tok.contains("ow");
             let lanes_fwd = if lr > 0 { lr } else { 1 };
             let lanes_bwd = if oneway { 0 } else if ll > 0 { ll } else { 1 };
-            let width_m = (sl + sr).clamp(3.5, 40.0);
             let (road_class, speed_limit_kph) =
                 classify_road_class(&tok, name, lanes_fwd, lanes_bwd, dirt, ltypes);
+            let default_sh = if road_class <= 1 { 1.5 } else { 0.5 };
+            let eff_shl = if shl > 0.0 { shl } else { default_sh };
+            let eff_shr = if shr > 0.0 { shr } else { default_sh };
+            let eff_sl = if has_sl {
+                sl
+            } else if ll > 0 {
+                ll as f32 * 4.5 + eff_shl
+            } else {
+                0.0
+            };
+            let eff_sr = if has_sr {
+                sr
+            } else if lr > 0 {
+                lr as f32 * 4.5 + eff_shr
+            } else {
+                4.5 + eff_shr
+            };
+            let total_w = (eff_sl + eff_sr).clamp(3.5, 45.0);
             let combined = format!("{tok} {name}").to_lowercase();
             let is_bridge = combined.contains("bridge")
                 || combined.contains("viaduct")
@@ -345,11 +386,14 @@ impl SiiDefs {
                 tok.clone(),
                 RoadLookDef {
                     token: tok,
-                    width_m,
+                    width_m: total_w,
+                    size_left: eff_sl,
+                    size_right: eff_sr,
+                    road_offset: r_off.clamp(0.0, 20.0),
                     lanes_fwd,
                     lanes_bwd,
                     road_class,
-                    shoulder_paved: (shl + shr) >= 0.8,
+                    shoulder_paved: (eff_shl + eff_shr) >= 0.8,
                     oneway,
                     speed_limit_kph,
                     is_dirt: dirt,
@@ -373,6 +417,9 @@ impl SiiDefs {
                         &name,
                         size_left,
                         size_right,
+                        has_size_left,
+                        has_size_right,
+                        road_offset,
                         shoulder_left,
                         shoulder_right,
                         lanes_left,
@@ -385,6 +432,9 @@ impl SiiDefs {
                 name.clear();
                 size_left = 4.0;
                 size_right = 4.0;
+                has_size_left = false;
+                has_size_right = false;
+                road_offset = 0.0;
                 shoulder_left = 0.0;
                 shoulder_right = 0.0;
                 lanes_left = 0;
@@ -403,6 +453,9 @@ impl SiiDefs {
                             &name,
                             size_left,
                             size_right,
+                            has_size_left,
+                            has_size_right,
+                            road_offset,
                             shoulder_left,
                             shoulder_right,
                             lanes_left,
@@ -421,10 +474,16 @@ impl SiiDefs {
                 } else if t.starts_with("road_size_left:") {
                     if let Some(v) = parse_f32_prop(t) {
                         size_left = v.max(0.0);
+                        has_size_left = true;
                     }
                 } else if t.starts_with("road_size_right:") {
                     if let Some(v) = parse_f32_prop(t) {
                         size_right = v.max(0.0);
+                        has_size_right = true;
+                    }
+                } else if t.starts_with("road_offset:") {
+                    if let Some(v) = parse_f32_prop(t) {
+                        road_offset = v.max(0.0);
                     }
                 } else if t.starts_with("shoulder_size_left:") {
                     if let Some(v) = parse_f32_prop(t) {
@@ -453,6 +512,7 @@ impl SiiDefs {
         let mut cur_tok: Option<String> = None;
         let mut desc_parts: Vec<String> = Vec::new();
         let mut pmg_path: Option<String> = None;
+        let mut pmd_path: Option<String> = None;
 
         for raw_line in text.lines() {
             let t = strip_comment(raw_line);
@@ -464,6 +524,7 @@ impl SiiDefs {
                     cur_tok = Some(tok);
                     desc_parts.clear();
                     pmg_path = None;
+                    pmd_path = None;
                     continue;
                 }
             }
@@ -477,21 +538,25 @@ impl SiiDefs {
                         };
                         self.model_descs.insert(tok.clone(), combined);
                         if let Some(pp) = pmg_path.take() {
-                            self.model_pmg_paths.insert(tok, pp);
+                            self.model_pmg_paths.insert(tok.clone(), pp);
+                        }
+                        if let Some(dp) = pmd_path.take() {
+                            self.model_pmd_paths.insert(tok, dp);
                         }
                     }
                 } else if t.starts_with("model_desc:") {
                     if let Some(val) = extract_quoted(t) {
                         desc_parts.push(val.clone());
                         let norm = val.trim_start_matches('/');
-                        let pmg = if let Some(stem) = norm.strip_suffix(".pmd") {
-                            format!("{stem}.pmg")
-                        } else if norm.ends_with(".pmg") {
-                            norm.to_string()
+                        let (pmg, pmd) = if let Some(stem) = norm.strip_suffix(".pmd") {
+                            (format!("{stem}.pmg"), norm.to_string())
+                        } else if let Some(stem) = norm.strip_suffix(".pmg") {
+                            (norm.to_string(), format!("{stem}.pmd"))
                         } else {
-                            format!("{norm}.pmg")
+                            (format!("{norm}.pmg"), format!("{norm}.pmd"))
                         };
                         pmg_path = Some(pmg);
+                        pmd_path = Some(pmd);
                     }
                 } else if t.starts_with("name:") {
                     if let Some(val) = extract_quoted(t) {
@@ -506,6 +571,7 @@ impl SiiDefs {
         let mut cur_tok: Option<String> = None;
         let mut desc_parts: Vec<String> = Vec::new();
         let mut ppd_path: Option<String> = None;
+        let mut pmd_path: Option<String> = None;
         for raw_line in text.lines() {
             let t = strip_comment(raw_line);
             if t.is_empty() {
@@ -515,6 +581,7 @@ impl SiiDefs {
                 cur_tok = parse_unit_token(t, "prefab.");
                 desc_parts.clear();
                 ppd_path = None;
+                pmd_path = None;
                 continue;
             }
             if cur_tok.is_some() {
@@ -527,7 +594,10 @@ impl SiiDefs {
                         };
                         self.prefab_descs.insert(tok.clone(), combined);
                         if let Some(ppd) = ppd_path.take() {
-                            self.prefab_ppd_paths.insert(tok, ppd);
+                            self.prefab_ppd_paths.insert(tok.clone(), ppd);
+                        }
+                        if let Some(pmd) = pmd_path.take() {
+                            self.prefab_pmd_paths.insert(tok, pmd);
                         }
                     }
                 } else if t.starts_with("prefab_desc:") {
@@ -538,7 +608,20 @@ impl SiiDefs {
                             ppd_path = Some(norm);
                         }
                     }
-                } else if t.starts_with("model_desc:") || t.starts_with("name:") {
+                } else if t.starts_with("model_desc:") {
+                    if let Some(v) = extract_quoted(t) {
+                        desc_parts.push(v.clone());
+                        let norm = v.trim_start_matches('/');
+                        let pmd = if norm.ends_with(".pmd") {
+                            norm.to_string()
+                        } else if let Some(stem) = norm.strip_suffix(".pmg") {
+                            format!("{stem}.pmd")
+                        } else {
+                            format!("{norm}.pmd")
+                        };
+                        pmd_path = Some(pmd);
+                    }
+                } else if t.starts_with("name:") {
                     if let Some(v) = extract_quoted(t) {
                         desc_parts.push(v);
                     }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use crate::ppd::{align_ppd_to_world_nodes, PpdCache};
+use crate::ppd::{align_ppd_ordered, PpdCache};
 use crate::sii::SiiDefs;
 
 pub const ROAD_FLAG_BRIDGE: u8 = 1 << 0;
@@ -97,6 +97,15 @@ pub struct ParsedPoi {
     pub company_token: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlacedModel {
+    pub pmd_path: String,
+    pub pos: [f32; 3],
+    pub yaw_rad: f32,
+    pub scale: f32,
+    pub is_prefab: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedSector {
     pub sx: i32,
@@ -104,6 +113,7 @@ pub struct ParsedSector {
     pub roads: Vec<ParsedRoad>,
     pub prefabs: Vec<ParsedPrefab>,
     pub buildings: Vec<ParsedBuilding>,
+    pub placed_models: Vec<PlacedModel>,
     pub props: Vec<ParsedProp>,
     pub areas: Vec<ParsedArea>,
     pub terrain_samples: Vec<[f32; 3]>,
@@ -758,6 +768,49 @@ fn resolve_curve_pair<'a>(
     None
 }
 
+fn offset_polyline_xz(pts: &[[f32; 3]], lateral_shift: f32) -> Vec<[f32; 3]> {
+    let n = pts.len();
+    if n < 2 || lateral_shift.abs() < 0.01 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = pts[i.saturating_sub(1)];
+        let next = pts[(i + 1).min(n - 1)];
+        let tx = next[0] - prev[0];
+        let tz = next[2] - prev[2];
+        let tlen = tx.hypot(tz).max(1e-4);
+        let rx = -tz / tlen;
+        let rz = tx / tlen;
+        out.push([
+            pts[i][0] + rx * lateral_shift,
+            pts[i][1],
+            pts[i][2] + rz * lateral_shift,
+        ]);
+    }
+    out
+}
+
+fn is_real_3d_model(desc: &str, tok: &str) -> bool {
+    if classify_building(desc, tok).is_some() {
+        return true;
+    }
+    let s = format!("{tok} {desc}").to_lowercase();
+    const EXCLUDE: &[&str] = &[
+        "tree", "fir", "pine", "spruce", "maple", "birch", "oak", "shrub", "bush", "grass",
+        "decal", "dirt", "reed", "rock", "stone", "sediment", "parked_car", "traffic",
+    ];
+    if EXCLUDE.iter().any(|ex| s.contains(ex)) {
+        return false;
+    }
+    const STRUCTURE_KW: &[&str] = &[
+        "bridge", "viaduct", "overpass", "tunnel", "arch", "crane", "ship", "ferry", "port",
+        "toll", "gantry", "stadium", "monument", "silo", "harbor", "dock", "warehouse",
+        "industrial", "building", "landmark", "terminal", "hangar", "church", "cathedral",
+    ];
+    STRUCTURE_KW.iter().any(|kw| s.contains(kw))
+}
+
 fn infer_road_fallback(look: &str) -> (u8, u8, u8, f32, u8, u8) {
     let lc = look.to_lowercase();
     let oneway = lc.contains("ow") || lc.contains("ramp") || lc.contains("oneway");
@@ -864,56 +917,125 @@ pub fn parse_sector_files_with_ppd(
                     continue;
                 }
 
-                let (road_class, lanes_fwd, lanes_bwd, width_m, speed_limit_kph, flags) =
-                    if let Some(rdef) = defs.road_looks.get(&look) {
-                        let mut fl = 0u8;
-                        if rdef.oneway {
-                            fl |= ROAD_FLAG_ONEWAY;
-                        }
-                        if rdef.shoulder_paved {
-                            fl |= ROAD_FLAG_SHOULDER_PAVED;
-                        }
-                        if rdef.is_bridge {
-                            fl |= ROAD_FLAG_BRIDGE;
-                        }
-                        if rdef.is_tunnel {
-                            fl |= ROAD_FLAG_TUNNEL;
-                        }
-                        if rdef.is_toll {
-                            fl |= ROAD_FLAG_TOLL;
-                        }
-                        (
-                            rdef.road_class,
-                            rdef.lanes_fwd,
-                            rdef.lanes_bwd,
-                            rdef.width_m,
-                            rdef.speed_limit_kph,
-                            fl,
-                        )
+                if let Some(rdef) = defs.road_looks.get(&look) {
+                    let mut fl = 0u8;
+                    if rdef.oneway {
+                        fl |= ROAD_FLAG_ONEWAY;
+                    }
+                    if rdef.shoulder_paved {
+                        fl |= ROAD_FLAG_SHOULDER_PAVED;
+                    }
+                    if rdef.is_bridge {
+                        fl |= ROAD_FLAG_BRIDGE;
+                    }
+                    if rdef.is_tunnel {
+                        fl |= ROAD_FLAG_TUNNEL;
+                    }
+                    if rdef.is_toll {
+                        fl |= ROAD_FLAG_TOLL;
+                    }
+                    if rdef.road_offset > 0.1 && rdef.lanes_fwd > 0 && rdef.lanes_bwd > 0 {
+                        let right_w = rdef.size_right.max(4.0);
+                        let left_w = rdef.size_left.max(4.0);
+                        let right_pts =
+                            offset_polyline_xz(&pts, rdef.road_offset + right_w * 0.5);
+                        let left_pts =
+                            offset_polyline_xz(&pts, -(rdef.road_offset + left_w * 0.5));
+                        out.roads.push(ParsedRoad {
+                            uid: *uid,
+                            start_uid: n0.uid,
+                            end_uid: n1.uid,
+                            look_token: look.clone(),
+                            road_class: rdef.road_class,
+                            lanes_fwd: rdef.lanes_fwd,
+                            lanes_bwd: 0,
+                            flags: fl | ROAD_FLAG_ONEWAY,
+                            width_m: right_w,
+                            speed_limit_kph: rdef.speed_limit_kph,
+                            points: right_pts,
+                        });
+                        out.roads.push(ParsedRoad {
+                            uid: uid.wrapping_add(0x4000_0000),
+                            start_uid: n1.uid,
+                            end_uid: n0.uid,
+                            look_token: look,
+                            road_class: rdef.road_class,
+                            lanes_fwd: rdef.lanes_bwd,
+                            lanes_bwd: 0,
+                            flags: fl | ROAD_FLAG_ONEWAY,
+                            width_m: left_w,
+                            speed_limit_kph: rdef.speed_limit_kph,
+                            points: left_pts,
+                        });
                     } else {
-                        infer_road_fallback(&look)
-                    };
-
-                out.roads.push(ParsedRoad {
-                    uid: *uid,
-                    start_uid: n0.uid,
-                    end_uid: n1.uid,
-                    look_token: look,
-                    road_class,
-                    lanes_fwd,
-                    lanes_bwd,
-                    flags,
-                    width_m,
-                    speed_limit_kph,
-                    points: pts,
-                });
+                        out.roads.push(ParsedRoad {
+                            uid: *uid,
+                            start_uid: n0.uid,
+                            end_uid: n1.uid,
+                            look_token: look,
+                            road_class: rdef.road_class,
+                            lanes_fwd: rdef.lanes_fwd,
+                            lanes_bwd: rdef.lanes_bwd,
+                            flags: fl,
+                            width_m: rdef.width_m,
+                            speed_limit_kph: rdef.speed_limit_kph,
+                            points: pts,
+                        });
+                    }
+                } else {
+                    let (road_class, lanes_fwd, lanes_bwd, width_m, speed_limit_kph, flags) =
+                        infer_road_fallback(&look);
+                    out.roads.push(ParsedRoad {
+                        uid: *uid,
+                        start_uid: n0.uid,
+                        end_uid: n1.uid,
+                        look_token: look,
+                        road_class,
+                        lanes_fwd,
+                        lanes_bwd,
+                        flags,
+                        width_m,
+                        speed_limit_kph,
+                        points: pts,
+                    });
+                }
             }
             4 => {
-                // Prefab
-                let p_nodes: Vec<&RawNode> = nlist
-                    .iter()
-                    .filter_map(|(u, _)| base.nodes.get(u))
-                    .collect();
+                // Prefab — read exact ordered node_uids & origin index from .base chunk
+                let mut p_nodes: Vec<&RawNode> = Vec::new();
+                let mut origin_hint: Option<usize> = None;
+                if chunk.len() >= 81 {
+                    let add_cnt = read_u32_le(chunk, 73).unwrap_or(0) as usize;
+                    if add_cnt <= 64 {
+                        let nc_off = 77 + add_cnt * 8;
+                        if nc_off + 4 <= chunk.len() {
+                            let nc = read_u32_le(chunk, nc_off).unwrap_or(0) as usize;
+                            let uids_off = nc_off + 4;
+                            if (1..=32).contains(&nc) && uids_off + nc * 8 <= chunk.len() {
+                                let mut ordered = Vec::with_capacity(nc);
+                                for k in 0..nc {
+                                    if let Some(u) = read_u64_le(chunk, uids_off + k * 8) {
+                                        if let Some(n) = base.nodes.get(&u) {
+                                            ordered.push(n);
+                                        }
+                                    }
+                                }
+                                if ordered.len() == nc {
+                                    p_nodes = ordered;
+                                    origin_hint = chunk
+                                        .get(uids_off + nc * 8 + 12)
+                                        .map(|&b| b as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+                if p_nodes.is_empty() {
+                    p_nodes = nlist
+                        .iter()
+                        .filter_map(|(u, _)| base.nodes.get(u))
+                        .collect();
+                }
                 if p_nodes.is_empty() {
                     continue;
                 }
@@ -934,12 +1056,28 @@ pub fn parse_sector_files_with_ppd(
                             .iter()
                             .map(|n| ([n.x, n.y, n.z], quat_fwd(n)))
                             .collect();
-                        let (real_curves, spawn_pois) = align_ppd_to_world_nodes(ppd, &world_ports);
-                        if !real_curves.is_empty() {
-                            curves = real_curves;
+                        let aligned = align_ppd_ordered(ppd, &world_ports, origin_hint);
+                        if !aligned.curves.is_empty() {
+                            curves = aligned.curves;
                             used_real_ppd = true;
                         }
-                        for (sp_pos, sp_kind, sp_icon, sp_en, sp_ja) in spawn_pois {
+                        for (poly_kind, poly_y, poly_pts) in aligned.map_polys {
+                            out.areas.push(ParsedArea {
+                                kind: poly_kind,
+                                elev: poly_y,
+                                points: poly_pts,
+                            });
+                        }
+                        if let Some(pmd_path) = defs.prefab_pmd_paths.get(&tok) {
+                            out.placed_models.push(PlacedModel {
+                                pmd_path: pmd_path.clone(),
+                                pos: aligned.world_model_origin,
+                                yaw_rad: aligned.world_model_yaw_rad,
+                                scale: 1.0,
+                                is_prefab: true,
+                            });
+                        }
+                        for (sp_pos, sp_kind, sp_icon, sp_en, sp_ja) in aligned.spawn_pois {
                             out.pois.push(ParsedPoi {
                                 pos: sp_pos,
                                 kind: sp_kind,
@@ -1245,6 +1383,17 @@ pub fn parse_sector_files_with_ppd(
                                 (node.x, node.y, node.z)
                             };
 
+                            if is_real_3d_model(desc, &tok) {
+                                if let Some(pmd_path) = defs.model_pmd_paths.get(&tok) {
+                                    out.placed_models.push(PlacedModel {
+                                        pmd_path: pmd_path.clone(),
+                                        pos: [node.x, node.y, node.z],
+                                        yaw_rad: yaw,
+                                        scale: 1.0,
+                                        is_prefab: false,
+                                    });
+                                }
+                            }
                             if let Some(prop_kind) = classify_prop_model(desc, &tok) {
                                 let height_m = defs
                                     .model_bboxes
