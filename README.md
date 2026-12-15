@@ -28,6 +28,7 @@ ENJOYTRUCKERS Desktop is an open-source (**MIT License**) Tauri v2 desktop compa
      Get-FileHash "ENJOYTRUCKERS_<version>_x64-setup.exe" -Algorithm SHA256
      ```
 4. **Microsoft Store (MSIX)**
+   - Official Microsoft Store listing: [Microsoft Store (Product ID: 9PMBP4ZGQ3LS)](https://apps.microsoft.com/detail/9PMBP4ZGQ3LS) (`ms-windows-store://pdp/?productid=9PMBP4ZGQ3LS`)
    - Store builds are packaged with `--features store` (Tauri self-updater disabled; `enjoy_telemetry.dll` bundled inside the package without runtime executable downloads) as `.msix` for Microsoft Store certification and Microsoft-managed signing.
 
 ## Building from Source (Windows)
