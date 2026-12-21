@@ -27,6 +27,17 @@ use telemetry::{
     TelemetryData, WorkState, WorkStatus, WorkType, PORTAL_BASE_URL,
 };
 
+/// # ロック取得順序 (デッドロック防止)
+///
+/// 複数のミューテックスを同時に保持する場合は、必ず次の順序で取得すること:
+///
+/// `telemetry` -> `work_state` -> `safety` -> `recorder`
+///
+/// - `telemetry` は短期間のスナップショット取得専用。ガードは即座に解放し、
+///   他のロックを保持したまま取得しない。
+/// - 逆順（例: `recorder` を保持したまま `work_state` を取得）は禁止。
+/// - `academy_recorder` / `last_tick` / `prev_*` / `last_*` は他のロックと
+///   ネストして保持しない。
 pub struct AppState {
     pub telemetry: Arc<Mutex<TelemetryData>>,
     pub work_state: Arc<Mutex<WorkState>>,
@@ -99,16 +110,19 @@ fn apply_work_transition(
     state: &AppState,
     new_work_type: WorkType,
 ) -> Result<WorkState, String> {
-    let tel_snapshot = state
-        .telemetry
-        .lock()
-        .map(|t| t.clone())
-        .unwrap_or_default();
+    // ロック順序: telemetry -> work_state -> safety -> recorder (AppState 参照)
+    // 1) telemetry はスナップショットのみ取得し、ガードを即座に解放する
+    //    (以降のロックをネストして保持しない)。
+    let tel_snapshot = {
+        let tel = state.telemetry.lock();
+        tel.map(|t| t.clone()).unwrap_or_default()
+    };
     let cfg = read_app_config(app);
     let new_status = work_type_to_status(&new_work_type);
     let mut session_to_flush: Option<String> = None;
 
     {
+        // 2) work_state -> safety -> recorder の順で取得する。
         let mut ws = state.work_state.lock().map_err(|e| e.to_string())?;
         let mut safety = state.safety.lock().map_err(|e| e.to_string())?;
         let mut rec = state.recorder.lock().map_err(|e| e.to_string())?;
