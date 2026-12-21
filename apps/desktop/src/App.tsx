@@ -14,7 +14,13 @@ import { DtsShell } from "./components/shell/DtsShell";
 import { GreenModal } from "./components/shell/GreenModal";
 import { RightSidebar } from "./components/shell/RightSidebar";
 import { TopStatusBar } from "./components/shell/TopStatusBar";
-import { playDtsChime, speakJapanese } from "./lib/voiceEngine";
+import {
+  configureVoiceEngine,
+  playDtsChime,
+  playDtsPhrase,
+  speakJapanese,
+} from "./lib/voiceEngine";
+import { UNVERIFIED_LEGACY_PHRASES } from "./lib/dtsVoiceCatalog";
 import {
   DEFAULT_FEATURE_FLAGS,
   type AppConfig,
@@ -271,6 +277,7 @@ function App() {
     useState<string>("");
   const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C">("A");
   const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [voiceCabDsp, setVoiceCabDsp] = useState(true);
   const [featureFlags, setFeatureFlags] = useState<DesktopFeatureFlags>(
     DEFAULT_FEATURE_FLAGS
   );
@@ -354,6 +361,8 @@ function App() {
   const profileNameRef = useRef<string>("");
   const wsAuthTokenRef = useRef<string>("");
   const voiceEnabledRef = useRef<boolean>(true);
+  const hasSpokenBootPromptRef = useRef<boolean>(false);
+  const prevGuidingRef = useRef<boolean>(false);
   const featureFlagsRef = useRef<DesktopFeatureFlags>(DEFAULT_FEATURE_FLAGS);
   const alarmTargetMsRef = useRef<number | null>(null);
   const alerted430WarnRef = useRef(false);
@@ -389,6 +398,21 @@ function App() {
     featureFlagsRef.current = featureFlags;
   }, [voiceEnabled, featureFlags]);
 
+  useEffect(() => {
+    configureVoiceEngine({
+      portalUrl,
+      telemetryToken,
+      cabDspEnabled: voiceCabDsp,
+    });
+  }, [portalUrl, telemetryToken, voiceCabDsp]);
+
+  useEffect(() => {
+    if (currentView === "login" && !hasSpokenBootPromptRef.current) {
+      hasSpokenBootPromptRef.current = true;
+      playDtsPhrase("boot_prompt", voiceEnabledRef.current);
+    }
+  }, [currentView]);
+
   const navigateTo = useCallback((next: DtsViewId) => {
     const lockedToAcademy =
       isTraineeOnlyRef.current || isAcademyTestModeRef.current;
@@ -407,7 +431,7 @@ function App() {
       setIsFullScreenMap(false);
     }
     if (next === "return_garage") {
-      speakJapanese("確認してください。", voiceEnabledRef.current);
+      playDtsPhrase("return_confirm", voiceEnabledRef.current);
     }
   }, []);
 
@@ -674,11 +698,13 @@ function App() {
               (m) => m.direction === "to_vehicle" && !m.isRead
             );
             if (firstUnread) {
-              playDtsChime("confirm", voiceEnabledRef.current);
-              speakJapanese(
-                `事務所から連絡です。${firstUnread.content}`,
-                voiceEnabledRef.current
-              );
+              playDtsChime("message", voiceEnabledRef.current);
+              playDtsPhrase("msg_received", voiceEnabledRef.current);
+              if (firstUnread.content.trim()) {
+                speakJapanese(firstUnread.content, voiceEnabledRef.current, {
+                  interrupt: false,
+                });
+              }
             }
           }
         }
@@ -898,6 +924,7 @@ function App() {
           setDrivingPattern(cfg.driving_view_pattern);
         }
         setVoiceEnabled(cfg.voice_enabled ?? true);
+        setVoiceCabDsp(cfg.voice_cab_dsp ?? true);
         if (cfg.telemetry_token) {
           fetchProfileWithToken(cfg.telemetry_token, false);
         }
@@ -930,7 +957,7 @@ function App() {
         alerted430WarnRef.current = true;
         playDtsChime("warning", voiceEnabledRef.current);
         speakJapanese(
-          "連続運転時間が3時間30分を経過しました。早めの休憩をお願いします。",
+          UNVERIFIED_LEGACY_PHRASES.warn430,
           voiceEnabledRef.current
         );
       }
@@ -942,7 +969,7 @@ function App() {
         alerted430ViolRef.current = true;
         playDtsChime("critical", voiceEnabledRef.current);
         speakJapanese(
-          "連続運転時間が4時間を超過しました。430ルール違反となります。直ちに30分以上の休憩を取ってください。",
+          UNVERIFIED_LEGACY_PHRASES.violation430,
           voiceEnabledRef.current
         );
       }
@@ -989,7 +1016,7 @@ function App() {
         if (gev.kind === "impact") {
           playDtsChime("critical", voiceEnabledRef.current);
           speakJapanese(
-            "強い衝撃を検知しました。周囲の安全を確認してください。",
+            UNVERIFIED_LEGACY_PHRASES.impact,
             voiceEnabledRef.current
           );
           if (featureFlagsRef.current.feat_auto_dashcam && telemetryToken) {
@@ -1002,13 +1029,13 @@ function App() {
         } else if (gev.kind === "harsh_brake") {
           playDtsChime("warning", voiceEnabledRef.current);
           speakJapanese(
-            "急減速を検知しました。車間距離に注意してください。",
+            UNVERIFIED_LEGACY_PHRASES.harshBrake,
             voiceEnabledRef.current
           );
         } else if (gev.kind === "harsh_corner") {
           playDtsChime("warning", voiceEnabledRef.current);
           speakJapanese(
-            "急ハンドルを検知しました。",
+            UNVERIFIED_LEGACY_PHRASES.harshCorner,
             voiceEnabledRef.current
           );
         } else if (gev.kind === "harsh_accel") {
@@ -1118,8 +1145,7 @@ function App() {
           setAlarmTargetMs(null);
           setAlarmMinutesRemaining(null);
           setAlarmTriggeredModal(true);
-          playDtsChime("critical", voiceEnabledRef.current);
-          speakJapanese("設定した時間になりました。", voiceEnabledRef.current);
+          playDtsChime("alarm", voiceEnabledRef.current);
         } else {
           setAlarmMinutesRemaining(Math.max(1, Math.ceil(diffMs / 60000)));
         }
@@ -1227,6 +1253,15 @@ function App() {
             .then((updated) => {
               setWorkState(updated);
               setActiveWorkDisplayLabel("");
+              const isHw = updated.road_type === "highway";
+              const phraseId = isHw
+                ? updated.is_loaded
+                  ? "resume_highway_loaded"
+                  : "resume_highway_empty"
+                : updated.is_loaded
+                ? "resume_local_loaded"
+                : "resume_local_empty";
+              playDtsPhrase(phraseId, voiceEnabledRef.current);
               if (currentViewRef.current === "active_work") {
                 setCurrentView("driving");
               }
@@ -1260,7 +1295,7 @@ function App() {
             lastHazardAlertTimeRef.current = nowMs;
             playDtsChime("warning", voiceEnabledRef.current);
             speakJapanese(
-              "この先、急ブレーキ多発地点です。速度に注意してください。",
+              UNVERIFIED_LEGACY_PHRASES.hazardHotspot,
               voiceEnabledRef.current
             );
           }
@@ -1444,12 +1479,22 @@ function App() {
         return;
       }
       const p = msg.payload as {
+        isGuiding?: boolean;
         voiceTextJa?: string | null;
         is430Warning?: boolean;
         recommendedRestStop?: { nameJa?: string } | null;
       };
+      const nowGuiding = Boolean(p.isGuiding);
+      const justStartedGuiding = nowGuiding && !prevGuidingRef.current;
+      prevGuidingRef.current = nowGuiding;
+
+      if (justStartedGuiding) {
+        playDtsPhrase("nav_start", voiceEnabledRef.current);
+      }
       if (p.voiceTextJa) {
-        speakJapanese(p.voiceTextJa, voiceEnabledRef.current);
+        speakJapanese(p.voiceTextJa, voiceEnabledRef.current, {
+          interrupt: !justStartedGuiding,
+        });
       }
       if (p.is430Warning && p.recommendedRestStop?.nameJa) {
         if (lastSpoken430StopRef.current !== p.recommendedRestStop.nameJa) {
@@ -1578,15 +1623,11 @@ function App() {
       (loginName !== "乗務員不明" ? loginName : "認証ドライバー");
     setLoginId(expectedEmployeeId);
     setLoginName(resolvedName);
-    playDtsChime("confirm", voiceEnabledRef.current);
-    speakJapanese(
-      `IC免許証を確認しました。${resolvedName}さん、本日もご安全に。`,
-      voiceEnabledRef.current
-    );
+    playDtsChime("ic_card", voiceEnabledRef.current);
     setCurrentView(isTraineeOnlyRef.current ? "academy_exam" : "pre_departure");
   };
 
-  const handleDepart = async (twoManMode = false) => {
+  const handleDepart = async (_twoManMode = false) => {
     try {
       setLastFinishedSummary(null);
       setAiReviewText(null);
@@ -1595,13 +1636,8 @@ function App() {
         workType: "driving",
       });
       setWorkState(ws);
-      playDtsChime("departure", voiceEnabledRef.current);
-      speakJapanese(
-        `${
-          twoManMode ? "ツーマン運行で" : ""
-        }出庫します。安全運転でお願いします。`,
-        voiceEnabledRef.current
-      );
+      playDtsChime("beep", voiceEnabledRef.current);
+      playDtsPhrase("depart", voiceEnabledRef.current);
       const movingNow = Math.abs(telemetry.speed || 0) > 5;
       setCurrentView(movingNow ? "driving" : "work_menu");
     } catch (e) {
@@ -1620,8 +1656,23 @@ function App() {
         playDtsChime("confirm", voiceEnabledRef.current);
         setCurrentView("driving");
       } else {
-        playDtsChime("confirm", voiceEnabledRef.current);
-        speakJapanese(`${displayLabel}を開始します。`, voiceEnabledRef.current);
+        playDtsChime("beep", voiceEnabledRef.current);
+        if (wt === "loading") {
+          playDtsPhrase("work_loading", voiceEnabledRef.current);
+        } else if (wt === "unloading") {
+          playDtsPhrase("work_unloading", voiceEnabledRef.current);
+        } else if (wt === "refuel") {
+          playDtsPhrase("work_refuel", voiceEnabledRef.current);
+        } else if (wt === "rest") {
+          playDtsPhrase("work_rest", voiceEnabledRef.current);
+        } else if (wt === "wait" && displayLabel.includes("洗車")) {
+          playDtsPhrase("work_wash", voiceEnabledRef.current);
+        } else if (wt === "wait") {
+          playDtsPhrase("work_wait", voiceEnabledRef.current);
+        } else {
+          const baseLabel = displayLabel.replace(/中$/, "");
+          speakJapanese(`${baseLabel}を開始します。`, voiceEnabledRef.current);
+        }
         setCurrentView("active_work");
       }
     } catch (e) {
@@ -1655,6 +1706,11 @@ function App() {
       const ws = await invoke<WorkState>("set_road_type", { roadType });
       setWorkState(ws);
       playDtsChime("beep", voiceEnabledRef.current);
+      if (roadType === "highway") {
+        playDtsPhrase("road_highway", voiceEnabledRef.current);
+      } else if (roadType === "local" || roadType === "city") {
+        playDtsPhrase("road_local", voiceEnabledRef.current);
+      }
     } catch (e) {
       console.error(e);
     }
@@ -1673,6 +1729,10 @@ function App() {
       });
       setWorkState(ws);
       playDtsChime("beep", voiceEnabledRef.current);
+      playDtsPhrase(
+        ws.is_loaded ? "load_loaded" : "load_empty",
+        voiceEnabledRef.current
+      );
     } catch (e) {
       console.error(e);
     }
@@ -1736,6 +1796,18 @@ function App() {
     }
   };
 
+  const handleToggleVoiceCabDsp = async (enabled: boolean) => {
+    setVoiceCabDsp(enabled);
+    try {
+      const cfg = await invoke<AppConfig>("get_config");
+      await invoke("save_app_preferences", {
+        preferences: { ...cfg, voice_cab_dsp: enabled },
+      });
+    } catch {
+      // Ignore
+    }
+  };
+
   const handleToggleSos = async () => {
     const nextActive = !workState.is_sos;
     try {
@@ -1747,7 +1819,7 @@ function App() {
       if (nextActive) {
         playDtsChime("critical", voiceEnabledRef.current);
         speakJapanese(
-          "緊急SOSを発信しました。管制マップへ現在地を通知しています。",
+          UNVERIFIED_LEGACY_PHRASES.sosTriggered,
           voiceEnabledRef.current
         );
       }
@@ -1835,8 +1907,8 @@ function App() {
       const ws = await invoke<WorkState>("get_work_state");
       setWorkState(ws);
 
-      playDtsChime("return", voiceEnabledRef.current);
-      speakJapanese("お疲れ様でした。", voiceEnabledRef.current);
+      playDtsChime("beep", voiceEnabledRef.current);
+      playDtsPhrase("otsukare", voiceEnabledRef.current);
 
       if (featureFlags.feat_ai_review) {
         handleRequestAiReview(snapshot);
@@ -2188,6 +2260,8 @@ function App() {
             navigateTo("driving");
           }}
           onNavigate={navigateTo}
+          onSpeakPhrase={(id) => playDtsPhrase(id, voiceEnabledRef.current)}
+          onPlayBeep={() => playDtsChime("beep", voiceEnabledRef.current)}
         />
       )}
 
@@ -2271,6 +2345,7 @@ function App() {
         <SettingsView
           smartAutoMode={workState.is_smart_auto_mode}
           voiceEnabled={voiceEnabled}
+          voiceCabDspEnabled={voiceCabDsp}
           drivingPattern={drivingPattern}
           overlayState={overlayState}
           companionInfo={companionInfo}
@@ -2286,6 +2361,7 @@ function App() {
               .catch(() => {});
           }}
           onToggleVoice={handleToggleVoice}
+          onToggleVoiceCabDsp={handleToggleVoiceCabDsp}
           onChangeDrivingPattern={async (p) => {
             setDrivingPattern(p);
             try {

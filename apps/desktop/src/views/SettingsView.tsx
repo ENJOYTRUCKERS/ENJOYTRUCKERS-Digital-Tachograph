@@ -684,6 +684,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
 interface SettingsViewProps {
   smartAutoMode: boolean;
   voiceEnabled: boolean;
+  voiceCabDspEnabled?: boolean;
   drivingPattern: "A" | "B" | "C";
   overlayState: OverlayState;
   companionInfo: CompanionInfo | null;
@@ -695,6 +696,7 @@ interface SettingsViewProps {
   onEnterAcademyTestMode?: () => void;
   onToggleSmartAuto: (enabled: boolean) => void;
   onToggleVoice: (enabled: boolean) => void;
+  onToggleVoiceCabDsp?: (enabled: boolean) => void;
   onChangeDrivingPattern: (p: "A" | "B" | "C") => void;
   onUpdateOverlay: (
     enabled: boolean,
@@ -725,6 +727,7 @@ const FLAG_LABELS: { key: keyof DesktopFeatureFlags; label: string }[] = [
 export const SettingsView: React.FC<SettingsViewProps> = ({
   smartAutoMode,
   voiceEnabled,
+  voiceCabDspEnabled = true,
   drivingPattern,
   overlayState,
   companionInfo,
@@ -736,6 +739,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onEnterAcademyTestMode,
   onToggleSmartAuto,
   onToggleVoice,
+  onToggleVoiceCabDsp,
   onChangeDrivingPattern,
   onUpdateOverlay,
   onToggleCompanion,
@@ -781,6 +785,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }`}
               >
                 {voiceEnabled ? "ON" : "OFF"}
+              </button>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>車載スピーカー強調 EQ</span>
+              <button
+                type="button"
+                disabled={!onToggleVoiceCabDsp}
+                onClick={() => onToggleVoiceCabDsp?.(!voiceCabDspEnabled)}
+                className={`px-2.5 py-0.5 font-bold rounded-[2px] ${
+                  voiceCabDspEnabled
+                    ? "bg-[#3ca4d4] text-white"
+                    : "bg-[#2d2f45] text-zinc-300"
+                } ${!onToggleVoiceCabDsp ? "opacity-60 cursor-default" : ""}`}
+              >
+                {voiceCabDspEnabled ? "ON" : "OFF"}
               </button>
             </div>
             <div className="flex items-center justify-between">
