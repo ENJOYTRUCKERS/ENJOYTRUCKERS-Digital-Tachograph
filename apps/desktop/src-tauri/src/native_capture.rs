@@ -565,6 +565,12 @@ mod win_impl {
         pub active: Mutex<Option<ActiveNativeSession>>,
     }
 
+    impl NativeCaptureManager {
+        pub fn is_recording_active(&self) -> bool {
+            self.active.lock().map(|g| g.is_some()).unwrap_or(true)
+        }
+    }
+
     fn find_ets2_window() -> Option<(Window, u32, String, String, u32, u32)> {
         let (pid, proc_name) = game_audio::find_ets2_process()?;
         let windows = Window::enumerate().ok()?;
@@ -881,6 +887,12 @@ mod stub_impl {
 
     #[derive(Default)]
     pub struct NativeCaptureManager;
+
+    impl NativeCaptureManager {
+        pub fn is_recording_active(&self) -> bool {
+            false
+        }
+    }
 
     pub fn probe_ets2_window_impl() -> Ets2WindowProbe {
         Ets2WindowProbe {

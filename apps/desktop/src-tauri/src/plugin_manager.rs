@@ -130,7 +130,12 @@ pub struct SystemDiagnosticsReport {
     pub portal_reachable: bool,
     pub pending_queue_count: usize,
     pub local_telemetry_port: u16,
+    pub preferred_telemetry_port: u16,
+    pub telemetry_port_fallback_active: bool,
+    pub telemetry_listener_running: bool,
+    pub telemetry_bind_error: Option<String>,
     pub companion_port: u16,
+    pub companion_port_fallback_active: bool,
     pub distribution_channel: String,
     pub self_updater_enabled: bool,
     pub bundled_plugin_available: bool,
@@ -461,21 +466,22 @@ pub fn detect_installed_dlcs() -> DlcDetectionResult {
     result
 }
 
-pub fn write_plugin_ini_checked(plugin_dir: &Path, token: &str) -> Result<(), String> {
+pub fn write_plugin_ini_checked(plugin_dir: &Path, token: &str, port: u16) -> Result<(), String> {
     let ini_path = plugin_dir.join("enjoy_telemetry.ini");
+    let effective_port = if port >= 1024 { port } else { 3001 };
     let new_content = format!(
-        "[Settings]\nToken={}\nServerIP=127.0.0.1\nServerPort=3001\n",
-        token
+        "[Settings]\nToken={}\nServerIP=127.0.0.1\nServerPort={}\n",
+        token, effective_port
     );
     fs::write(&ini_path, new_content)
         .map_err(|e| format!("{} の書き込みに失敗しました: {}", ini_path.display(), e))
 }
 
-pub fn write_plugin_ini(plugin_dir: &Path, token: &str) {
-    let _ = write_plugin_ini_checked(plugin_dir, token);
+pub fn write_plugin_ini(plugin_dir: &Path, token: &str, port: u16) {
+    let _ = write_plugin_ini_checked(plugin_dir, token, port);
 }
 
-pub fn update_plugin_token(token: &str) {
+pub fn update_plugin_token(token: &str, port: u16) {
     if token.trim().is_empty() {
         return;
     }
@@ -485,7 +491,7 @@ pub fn update_plugin_token(token: &str) {
             let _ = fs::create_dir_all(&plugin_dir);
         }
         if plugin_dir.exists() {
-            write_plugin_ini(&plugin_dir, token);
+            write_plugin_ini(&plugin_dir, token, port);
         }
     }
 }
@@ -547,6 +553,7 @@ fn resolve_effective_ini_token(plugin_dir: &Path, token: &str) -> String {
 fn install_plugin_into_dir(
     plugin_dir: &Path,
     token: &str,
+    port: u16,
     dll_bytes: Option<&[u8]>,
 ) -> Result<(), String> {
     if !plugin_dir.exists() {
@@ -578,10 +585,10 @@ fn install_plugin_into_dir(
     }
 
     let current_token = resolve_effective_ini_token(plugin_dir, token);
-    write_plugin_ini_checked(plugin_dir, &current_token)
+    write_plugin_ini_checked(plugin_dir, &current_token, port)
 }
 
-pub fn fix_plugin_config(app: &tauri::AppHandle, token: &str) -> Option<String> {
+pub fn fix_plugin_config(app: &tauri::AppHandle, token: &str, port: u16) -> Option<String> {
     let (dll_bytes, fetch_err) = resolve_plugin_dll_bytes(app);
     let mut errors: Vec<String> = Vec::new();
     if let Some(err) = fetch_err {
@@ -591,7 +598,7 @@ pub fn fix_plugin_config(app: &tauri::AppHandle, token: &str) -> Option<String> 
     let game_dirs = find_installed_game_dirs();
     for game_dir in game_dirs {
         let plugin_dir = game_dir.join("bin").join("win_x64").join("plugins");
-        if let Err(err) = install_plugin_into_dir(&plugin_dir, token, dll_bytes.as_deref()) {
+        if let Err(err) = install_plugin_into_dir(&plugin_dir, token, port, dll_bytes.as_deref()) {
             errors.push(err);
         }
     }
@@ -642,10 +649,27 @@ fn build_diagnostics_report(
     app: &tauri::AppHandle,
     last_error: Option<String>,
 ) -> SystemDiagnosticsReport {
+    use std::sync::atomic::Ordering;
+
     let cfg = read_app_config(app);
     let token_configured = !cfg.telemetry_token.trim().is_empty();
     let pending_queue_count = count_pending_queue_files(app);
     let dist = get_distribution_info(app.clone());
+
+    let app_state = app.state::<crate::AppState>();
+    let active_tel_port = app_state.active_telemetry_port.load(Ordering::Relaxed);
+    let preferred_tel_port = app_state.preferred_telemetry_port.load(Ordering::Relaxed);
+    let tel_fallback = app_state.telemetry_port_fallback.load(Ordering::Relaxed);
+    let tel_running = app_state.telemetry_listener_running.load(Ordering::Relaxed);
+    let tel_bind_err = app_state
+        .telemetry_bind_error
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+
+    let comp_mgr = app.state::<crate::companion_server::CompanionServerManager>();
+    let active_comp_port = comp_mgr.active_port.load(Ordering::Relaxed);
+    let comp_fallback = comp_mgr.fallback_active.load(Ordering::Relaxed);
 
     let time_url = format!("{}/api/desktop/time", PORTAL_BASE_URL);
     let portal_reachable = reqwest::blocking::Client::builder()
@@ -656,6 +680,7 @@ fn build_diagnostics_report(
         .map(|r| r.status().is_success())
         .unwrap_or(false);
 
+    let expected_port_line = format!("ServerPort={}", active_tel_port);
     let mut games = Vec::new();
     for game_dir in find_installed_game_dirs() {
         let plugin_dir = game_dir.join("bin").join("win_x64").join("plugins");
@@ -665,7 +690,7 @@ fn build_diagnostics_report(
         let mut ini_token_ok = false;
         let mut ini_port_ok = false;
         if let Ok(ini_text) = fs::read_to_string(&ini_path) {
-            ini_port_ok = ini_text.contains("ServerPort=3001");
+            ini_port_ok = ini_text.lines().any(|l| l.trim() == expected_port_line);
             for line in ini_text.lines() {
                 if let Some(tok) = line.strip_prefix("Token=") {
                     let t = tok.trim();
@@ -695,8 +720,13 @@ fn build_diagnostics_report(
         token_configured,
         portal_reachable,
         pending_queue_count,
-        local_telemetry_port: 3001,
-        companion_port: 3002,
+        local_telemetry_port: active_tel_port,
+        preferred_telemetry_port: preferred_tel_port,
+        telemetry_port_fallback_active: tel_fallback,
+        telemetry_listener_running: tel_running,
+        telemetry_bind_error: tel_bind_err,
+        companion_port: active_comp_port,
+        companion_port_fallback_active: comp_fallback,
         distribution_channel: dist.channel,
         self_updater_enabled: dist.self_updater_enabled,
         bundled_plugin_available: dist.bundled_plugin_available,
@@ -714,7 +744,11 @@ pub fn run_system_diagnostics(app: tauri::AppHandle) -> SystemDiagnosticsReport 
 #[tauri::command]
 pub fn repair_plugin_installation(app: tauri::AppHandle) -> SystemDiagnosticsReport {
     let cfg = read_app_config(&app);
-    let err = fix_plugin_config(&app, &cfg.telemetry_token);
+    let port = app
+        .state::<crate::AppState>()
+        .active_telemetry_port
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let err = fix_plugin_config(&app, &cfg.telemetry_token, port);
     build_diagnostics_report(&app, err)
 }
 
@@ -737,6 +771,10 @@ pub fn install_plugin_to_directory(
     }
 
     let cfg = read_app_config(&app);
-    install_plugin_into_dir(&plugin_dir, &cfg.telemetry_token, dll_bytes.as_deref())?;
+    let port = app
+        .state::<crate::AppState>()
+        .active_telemetry_port
+        .load(std::sync::atomic::Ordering::Relaxed);
+    install_plugin_into_dir(&plugin_dir, &cfg.telemetry_token, port, dll_bytes.as_deref())?;
     Ok(build_diagnostics_report(&app, None))
 }

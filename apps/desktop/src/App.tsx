@@ -3,15 +3,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { enable, isEnabled } from "@tauri-apps/plugin-autostart";
-import { ask, message, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { message, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { relaunch } from "@tauri-apps/plugin-process";
-import { check } from "@tauri-apps/plugin-updater";
+import { Maximize2, MonitorSmartphone, Volume2, VolumeX, Wifi, WifiOff } from "lucide-react";
 
 import "./App.css";
 import { BottomTelemetryBar } from "./components/shell/BottomTelemetryBar";
 import { DtsShell } from "./components/shell/DtsShell";
 import { GreenModal } from "./components/shell/GreenModal";
+import { InCabPlacementOverlay } from "./components/shell/InCabPlacementOverlay";
 import { RightSidebar } from "./components/shell/RightSidebar";
 import { TopStatusBar } from "./components/shell/TopStatusBar";
 import {
@@ -22,16 +22,33 @@ import {
 } from "./lib/voiceEngine";
 import { UNVERIFIED_LEGACY_PHRASES } from "./lib/dtsVoiceCatalog";
 import {
+  createInitialPowerState,
+  stepPowerState,
+  type IgnitionOffBehavior,
+  type IgnitionPowerMode,
+  type PowerMachineState,
+} from "./lib/powerStateMachine";
+import {
+  isTauriRuntime,
+  postCompanionAction,
+  subscribeCompanionEvents,
+  verifyCompanionPin,
+} from "./lib/runtimeBridge";
+import {
   DEFAULT_FEATURE_FLAGS,
   type AppConfig,
+  type AutoUpdaterStatus,
   type CitySyncSummary,
   type CompanionInfo,
   type DesktopFeatureFlags,
   type DetectedGEvent,
   type DispatchEventItem,
   type DispatchOrderItem,
-  type DistributionInfo,
   type DtsViewId,
+  type InCabConfig,
+  type InCabProfile,
+  type InCabRuntimeState,
+  type MonitorInfo,
   type OverlayState,
   type RoadType,
   type SessionUploadSummary,
@@ -39,6 +56,8 @@ import {
   type SystemDiagnosticsReport,
   type TachographMessageItem,
   type TelemetryData,
+  type TelemetryPortStatus,
+  type WindowDisplayConfig,
   type WorkState,
   type WorkType,
 } from "./types/tachograph";
@@ -50,11 +69,48 @@ import { DispatchView } from "./views/DispatchView";
 import { DrivingView } from "./views/DrivingView";
 import { LoginView } from "./views/LoginView";
 import { NavView } from "./views/NavView";
+import { PowerOffView } from "./views/PowerOffView";
 import { PreDepartureView } from "./views/PreDepartureView";
 import { ReturnGarageView } from "./views/ReturnGarageView";
 import { SettingsView } from "./views/SettingsView";
 import { SplashView } from "./views/SplashView";
 import { WorkMenuView } from "./views/WorkMenuView";
+
+const DEFAULT_IN_CAB_PROFILE: InCabProfile = {
+  truck_id: "default",
+  x: 24,
+  y: 24,
+  width: 420,
+  height: 252,
+  tilt_x_deg: 0,
+  tilt_y_deg: 0,
+  rotate_z_deg: 0,
+  perspective_px: 900,
+  corner_offsets: null,
+  opacity: 0.94,
+  bezel_enabled: true,
+  dimmer_enabled: true,
+  cabin_shake_strength: 0.35,
+  hide_on_pause: true,
+};
+
+const DEFAULT_IN_CAB_CONFIG: InCabConfig = {
+  enabled: false,
+  toggle_visible_hotkey: "F8",
+  placement_mode_hotkey: "F9",
+  interact_hotkey: "Ctrl+1",
+  profiles: { default: DEFAULT_IN_CAB_PROFILE },
+};
+
+const DEFAULT_WINDOW_DISPLAY_CONFIG: WindowDisplayConfig = {
+  targetMonitorName: null,
+  alwaysFullscreen: false,
+  windowLocked: false,
+  borderlessFixed: false,
+  alwaysOnTop: false,
+  savedBounds: null,
+  layoutPresets: [],
+};
 
 interface DetectedDlc {
   id?: string | null;
@@ -247,12 +303,58 @@ function formatClockHm(ms: number): string {
 }
 
 function App() {
+  const isDesktopTauri = isTauriRuntime();
   const portalUrl =
     import.meta.env.VITE_PORTAL_URL || "https://portal.truckers.jp";
 
-  const [currentView, setCurrentView] = useState<DtsViewId>("splash");
+  const [currentView, setCurrentView] = useState<DtsViewId>(
+    isDesktopTauri ? "splash" : "driving"
+  );
   const [previousView, setPreviousView] = useState<DtsViewId>("work_menu");
   const [isFullScreenMap, setIsFullScreenMap] = useState(false);
+
+  const [portStatus, setPortStatus] = useState<TelemetryPortStatus | null>(null);
+  const [inCabConfig, setInCabConfig] = useState<InCabConfig>(DEFAULT_IN_CAB_CONFIG);
+  const [inCabRuntime, setInCabRuntime] = useState<InCabRuntimeState>({
+    visible: true,
+    placementMode: false,
+  });
+  const [draftInCabProfile, setDraftInCabProfile] = useState<InCabProfile | null>(null);
+  const prevTruckIdRef = useRef<string>("");
+
+  const [windowDisplayConfig, setWindowDisplayConfig] = useState<WindowDisplayConfig>(
+    DEFAULT_WINDOW_DISPLAY_CONFIG
+  );
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+
+  const [ignitionPowerMode, setIgnitionPowerMode] =
+    useState<IgnitionPowerMode>("always_on");
+  const [ignitionOffBehavior, setIgnitionOffBehavior] =
+    useState<IgnitionOffBehavior>("blackout");
+  const [ignitionShutdownDelaySec, setIgnitionShutdownDelaySec] = useState<number>(5);
+  const [manualPowerOverride, setManualPowerOverride] = useState<boolean>(false);
+  const [powerMachineState, setPowerMachineState] = useState<PowerMachineState>(() =>
+    createInitialPowerState("always_on")
+  );
+  const powerStateRef = useRef<PowerMachineState>(powerMachineState);
+  const ignitionRef = useRef({
+    mode: "always_on" as IgnitionPowerMode,
+    offBehavior: "blackout" as IgnitionOffBehavior,
+    shutdownDelaySec: 5,
+    manualOverride: false,
+  });
+
+  // LAN Companion Browser-only states
+  const [companionMirrorMode, setCompanionMirrorMode] = useState<boolean>(true);
+  const [companionAudioEnabled, setCompanionAudioEnabled] = useState<boolean>(false);
+  const [companionPinRequired, setCompanionPinRequired] = useState<boolean>(false);
+  const [companionPinInput, setCompanionPinInput] = useState<string>("");
+  const [companionPinError, setCompanionPinError] = useState<string>("");
+  const [companionConnected, setCompanionConnected] = useState<boolean>(false);
+  const [companionPowerState, setCompanionPowerState] = useState<
+    "off" | "booting" | "on" | "shutting_down"
+  >("on");
+  const companionMirrorRef = useRef<boolean>(true);
 
   const [loginId, setLoginId] = useState("");
   const [loginName, setLoginName] = useState("乗務員不明");
@@ -269,6 +371,9 @@ function App() {
 
   const [time, setTime] = useState<string>(() => formatClockHm(Date.now()));
   const [appVersion, setAppVersion] = useState("0.1.24");
+  const [updaterStatus, setUpdaterStatus] = useState<AutoUpdaterStatus | null>(
+    null
+  );
   const [isOnline, setIsOnline] = useState(false);
 
   const [telemetry, setTelemetry] = useState<TelemetryData>(INITIAL_TELEMETRY);
@@ -870,8 +975,106 @@ function App() {
     return () => clearTimeout(t);
   }, [currentView]);
 
-  // Initial Startup Effect
+  // Sync refs for power/mirror logic
   useEffect(() => {
+    powerStateRef.current = powerMachineState;
+  }, [powerMachineState]);
+
+  useEffect(() => {
+    ignitionRef.current = {
+      mode: ignitionPowerMode,
+      offBehavior: ignitionOffBehavior,
+      shutdownDelaySec: ignitionShutdownDelaySec,
+      manualOverride: manualPowerOverride,
+    };
+  }, [ignitionPowerMode, ignitionOffBehavior, ignitionShutdownDelaySec, manualPowerOverride]);
+
+  useEffect(() => {
+    companionMirrorRef.current = companionMirrorMode;
+  }, [companionMirrorMode]);
+
+  // Clear draft in-cab profile whenever truck_id changes so truck-specific layout loads automatically
+  useEffect(() => {
+    const tid = (telemetry.truck_id || "").trim();
+    if (tid && tid !== prevTruckIdRef.current) {
+      prevTruckIdRef.current = tid;
+      setDraftInCabProfile(null);
+    }
+  }, [telemetry.truck_id]);
+
+  // LAN Companion Browser Mode: SSE subscription + Screen Wake Lock
+  useEffect(() => {
+    if (isDesktopTauri) return;
+
+    let wakeLock: { release?: () => Promise<void> } | null = null;
+    const reqWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock) {
+          wakeLock = await nav.wakeLock.request("screen");
+        }
+      } catch {
+        // Ignore unsupported or denied wake lock
+      }
+    };
+    reqWakeLock();
+
+    const unsub = subscribeCompanionEvents({
+      onState: (data) => {
+        setCompanionPinRequired(false);
+        setCompanionPinError("");
+        if (data.telemetry) setTelemetry(data.telemetry);
+        if (data.workState) setWorkState(data.workState);
+        if (data.uiState) {
+          setIsOnline(Boolean(data.uiState.isOnline));
+          if (data.uiState.driverDisplayName) {
+            setLoginName(data.uiState.driverDisplayName);
+          }
+          if (data.uiState.powerState) {
+            setCompanionPowerState(data.uiState.powerState);
+          }
+          if (data.uiState.alarmMinutesRemaining !== undefined) {
+            setAlarmMinutesRemaining(data.uiState.alarmMinutesRemaining);
+          }
+          if (data.uiState.featureFlags) {
+            setFeatureFlags((prev) => ({ ...prev, ...data.uiState.featureFlags }));
+          }
+          if (Array.isArray(data.uiState.dispatchOrders)) {
+            setDispatchOrders(data.uiState.dispatchOrders);
+          }
+          if (Array.isArray(data.uiState.officeMessages)) {
+            setOfficeMessages(data.uiState.officeMessages);
+          }
+          if (companionMirrorRef.current) {
+            if (data.uiState.currentView && data.uiState.currentView !== "splash") {
+              setCurrentView(data.uiState.currentView);
+            }
+            if (data.uiState.drivingPattern) {
+              setDrivingPattern(data.uiState.drivingPattern);
+            }
+          }
+        }
+      },
+      onPinRequired: () => {
+        setCompanionPinRequired(true);
+      },
+      onConnectionChange: (connected) => {
+        setCompanionConnected(connected);
+      },
+    });
+
+    return () => {
+      unsub();
+      wakeLock?.release?.().catch(() => {});
+    };
+  }, [isDesktopTauri]);
+
+  // Initial Startup Effect (Tauri Desktop only)
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+
     getVersion().then(setAppVersion).catch(() => {});
 
     isEnabled()
@@ -880,44 +1083,6 @@ function App() {
       })
       .catch(() => {});
 
-    let disposed = false;
-    let updateInterval: ReturnType<typeof setInterval> | null = null;
-
-    const checkForAppUpdates = async () => {
-      try {
-        const update = await check();
-        if (update?.available) {
-          const yes = await ask(
-            `新しいバージョン (${update.version}) が利用可能です。\n今すぐアップデートして再起動しますか？`,
-            {
-              title: "アップデートのお知らせ",
-              kind: "info",
-              okLabel: "アップデートして再起動",
-              cancelLabel: "後で",
-            }
-          );
-          if (yes) {
-            await update.downloadAndInstall();
-            await relaunch();
-          }
-        }
-      } catch {
-        // Ignore updater errors on dev machines
-      }
-    };
-
-    invoke<DistributionInfo>("get_distribution_info")
-      .then((info) => {
-        if (disposed || info.selfUpdaterEnabled === false) return;
-        checkForAppUpdates();
-        updateInterval = setInterval(checkForAppUpdates, 15 * 60 * 1000);
-      })
-      .catch(() => {
-        if (disposed) return;
-        checkForAppUpdates();
-        updateInterval = setInterval(checkForAppUpdates, 15 * 60 * 1000);
-      });
-
     invoke<AppConfig>("get_config")
       .then((cfg) => {
         if (cfg.driving_view_pattern) {
@@ -925,10 +1090,39 @@ function App() {
         }
         setVoiceEnabled(cfg.voice_enabled ?? true);
         setVoiceCabDsp(cfg.voice_cab_dsp ?? true);
+        if (cfg.in_cab) {
+          setInCabConfig(cfg.in_cab);
+        }
+        if (cfg.window_display) {
+          setWindowDisplayConfig(cfg.window_display);
+        }
+        const mode = (cfg.ignition_power_mode as IgnitionPowerMode) || "always_on";
+        setIgnitionPowerMode(mode);
+        setIgnitionOffBehavior(
+          (cfg.ignition_off_behavior as IgnitionOffBehavior) || "blackout"
+        );
+        setIgnitionShutdownDelaySec(cfg.ignition_shutdown_delay_sec ?? 5);
+        setPowerMachineState(createInitialPowerState(mode));
         if (cfg.telemetry_token) {
           fetchProfileWithToken(cfg.telemetry_token, false);
         }
       })
+      .catch(() => {});
+
+    invoke<TelemetryPortStatus>("get_telemetry_port_status")
+      .then((st) => setPortStatus(st))
+      .catch(() => {});
+
+    invoke<InCabConfig>("get_in_cab_config")
+      .then((ic) => setInCabConfig(ic))
+      .catch(() => {});
+
+    invoke<WindowDisplayConfig>("get_window_display_config")
+      .then((wd) => setWindowDisplayConfig(wd))
+      .catch(() => {});
+
+    invoke<MonitorInfo[]>("list_monitors")
+      .then((ms) => setMonitors(ms))
       .catch(() => {});
 
     invoke<WorkState>("get_work_state")
@@ -942,6 +1136,156 @@ function App() {
     invoke<CompanionInfo>("get_companion_info")
       .then((ci) => setCompanionInfo(ci))
       .catch(() => {});
+
+    const unlistenPortStatus = listen<TelemetryPortStatus>(
+      "telemetry_port_status",
+      (event) => {
+        setPortStatus(event.payload);
+      }
+    );
+
+    const unlistenInCabCfg = listen<InCabConfig>(
+      "in_cab_config_changed",
+      (event) => {
+        setInCabConfig(event.payload);
+      }
+    );
+
+    const unlistenInCabRt = listen<InCabRuntimeState>(
+      "in_cab_runtime_changed",
+      (event) => {
+        setInCabRuntime(event.payload);
+      }
+    );
+
+    const unlistenWindowDisplay = listen<WindowDisplayConfig>(
+      "window_display_changed",
+      (event) => {
+        setWindowDisplayConfig(event.payload);
+      }
+    );
+
+    const unlistenManualPower = listen<boolean>(
+      "manual_power_override",
+      () => {
+        setManualPowerOverride(true);
+        setPowerMachineState({
+          state: "on",
+          shutdownRemainingSec: null,
+          bootRemainingMs: 0,
+        });
+        setCurrentView("settings");
+      }
+    );
+
+    const unlistenCompanionAction = listen<{
+      action: string;
+      payload: Record<string, unknown>;
+    }>("companion_action", (event) => {
+      const { action, payload } = event.payload || { action: "", payload: {} };
+      switch (action) {
+        case "set_detailed_work_type": {
+          const wt = String(payload.workType || payload.work_type || "driving") as WorkType;
+          invoke<WorkState>("set_detailed_work_type", { workType: wt })
+            .then((ws) => {
+              setWorkState(ws);
+              setActiveWorkDisplayLabel(ws.work_status_label || "");
+              setCurrentView(wt === "driving" ? "driving" : "active_work");
+            })
+            .catch(() => {});
+          break;
+        }
+        case "set_road_type": {
+          const rt = String(payload.roadType || payload.road_type || "local") as RoadType;
+          invoke<WorkState>("set_road_type", { roadType: rt })
+            .then((ws) => setWorkState(ws))
+            .catch(() => {});
+          break;
+        }
+        case "set_loaded_state": {
+          const loaded = Boolean(payload.isLoaded ?? payload.is_loaded);
+          invoke<WorkState>("set_loaded_state", { isLoaded: loaded })
+            .then((ws) => setWorkState(ws))
+            .catch(() => {});
+          break;
+        }
+        case "set_smart_auto_mode": {
+          invoke<WorkState>("set_smart_auto_mode", { enabled: Boolean(payload.enabled) })
+            .then((ws) => setWorkState(ws))
+            .catch(() => {});
+          break;
+        }
+        case "trigger_sos": {
+          const nextSos =
+            typeof payload.active === "boolean"
+              ? payload.active
+              : !workStateRef.current.is_sos;
+          invoke<WorkState>("trigger_sos", {
+            active: nextSos,
+            reason: String(payload.reason || "LANコンパニオンからのSOS操作"),
+          })
+            .then((ws) => setWorkState(ws))
+            .catch(() => {});
+          break;
+        }
+        case "send_scs_input_command": {
+          invoke("send_scs_input_command", {
+            command: String(payload.command || ""),
+          }).catch(() => {});
+          break;
+        }
+        case "capture_dashcam": {
+          if (telemetryToken) {
+            invoke("capture_dashcam_screenshot", {
+              token: telemetryToken,
+              reason: "LANコンパニオン遠隔撮影",
+              eventId: null,
+            }).catch(() => {});
+          }
+          break;
+        }
+        case "set_ui_view": {
+          const view = String(payload.view || "") as DtsViewId;
+          if (view && view !== "splash") {
+            setCurrentView(view);
+          }
+          break;
+        }
+        case "set_driving_pattern": {
+          const p = String(payload.pattern || "");
+          if (p === "A" || p === "B" || p === "C") {
+            setDrivingPattern(p);
+          }
+          break;
+        }
+        case "set_alarm_minutes": {
+          const m = payload.minutes;
+          if (m === null) {
+            setAlarmTargetMs(null);
+            setAlarmMinutesRemaining(null);
+          } else if (Number.isFinite(Number(m))) {
+            const mins = Number(m);
+            setAlarmTargetMs(Date.now() + mins * 60 * 1000);
+            setAlarmMinutesRemaining(mins);
+          }
+          break;
+        }
+        case "set_manual_power_override": {
+          const en = Boolean(payload.enabled ?? true);
+          setManualPowerOverride(en);
+          if (en) {
+            setPowerMachineState({
+              state: "on",
+              shutdownRemainingSec: null,
+              bootRemainingMs: 0,
+            });
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    });
 
     const unlistenAuth = listen<string>("auth_success", (event) => {
       if (event.payload) {
@@ -1091,8 +1435,12 @@ function App() {
     });
 
     return () => {
-      disposed = true;
-      if (updateInterval) clearInterval(updateInterval);
+      unlistenPortStatus.then((f) => f());
+      unlistenInCabCfg.then((f) => f());
+      unlistenInCabRt.then((f) => f());
+      unlistenWindowDisplay.then((f) => f());
+      unlistenManualPower.then((f) => f());
+      unlistenCompanionAction.then((f) => f());
       unlistenAuth.then((f) => f());
       unlistenWork.then((f) => f());
       unlistenOverlay.then((f) => f());
@@ -1103,7 +1451,147 @@ function App() {
       unlistenUploaded.then((f) => f());
       unlistenReset.then((f) => f());
     };
-  }, [fetchProfileWithToken, telemetryToken]);
+  }, [isDesktopTauri, fetchProfileWithToken, telemetryToken]);
+
+  // Single-mount auto-updater status subscription & throttled user-activity reporting
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    let cancelled = false;
+    invoke<AutoUpdaterStatus>("get_auto_updater_status")
+      .then((status) => {
+        if (!cancelled) setUpdaterStatus(status);
+      })
+      .catch(() => {});
+
+    const unlistenUpdater = listen<AutoUpdaterStatus>(
+      "auto_updater_status",
+      (event) => {
+        setUpdaterStatus(event.payload);
+      }
+    );
+
+    let lastSentMs = 0;
+    const handleActivity = () => {
+      const now = Date.now();
+      if (now - lastSentMs < 30_000) return;
+      lastSentMs = now;
+      invoke("notify_user_activity").catch(() => {});
+    };
+
+    window.addEventListener("pointerdown", handleActivity, { passive: true });
+    window.addEventListener("keydown", handleActivity, { passive: true });
+    window.addEventListener("wheel", handleActivity, { passive: true });
+
+    return () => {
+      cancelled = true;
+      unlistenUpdater.then((f) => f());
+      window.removeEventListener("pointerdown", handleActivity);
+      window.removeEventListener("keydown", handleActivity);
+      window.removeEventListener("wheel", handleActivity);
+    };
+  }, [isDesktopTauri]);
+
+  // Sync PC UI state to LAN Companion SSE stream (zero secrets)
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    invoke("sync_companion_ui_state", {
+      uiState: {
+        currentView,
+        drivingPattern,
+        driverDisplayName:
+          loginName !== "乗務員不明"
+            ? loginName
+            : profileNameRef.current || "乗務員",
+        isOnline,
+        powerState: powerMachineState.state,
+        shutdownCountdownSec: powerMachineState.shutdownRemainingSec,
+        alarmMinutesRemaining,
+        featureFlags,
+        dispatchOrders,
+        officeMessages,
+        version: 0,
+      },
+    }).catch(() => {});
+  }, [
+    isDesktopTauri,
+    currentView,
+    drivingPattern,
+    loginName,
+    isOnline,
+    powerMachineState,
+    alarmMinutesRemaining,
+    featureFlags,
+    dispatchOrders,
+    officeMessages,
+  ]);
+
+  // Phase 6: 1Hz Ignition Power State Machine
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    const timer = setInterval(() => {
+      const cfg = ignitionRef.current;
+      const connected =
+        telemetry.timestamp > 0 &&
+        Math.floor(Date.now() / 1000) - telemetry.timestamp <= 3;
+      const res = stepPowerState(powerStateRef.current, {
+        mode: cfg.mode,
+        offBehavior: cfg.offBehavior,
+        shutdownDelaySec: cfg.shutdownDelaySec,
+        hasTelemetryToken: Boolean(telemetryToken),
+        isTraineeOrTestMode:
+          isTraineeOnlyRef.current || isAcademyTestModeRef.current,
+        manualOverride: cfg.manualOverride,
+        isGameConnected: connected,
+        electricEnabled: Boolean(telemetry.electric_enabled),
+        engineEnabled: Boolean(telemetry.engine_enabled),
+        elapsedSec: 1,
+      });
+
+      if (
+        res.next.state !== powerStateRef.current.state ||
+        res.next.shutdownRemainingSec !==
+          powerStateRef.current.shutdownRemainingSec ||
+        res.next.bootRemainingMs !== powerStateRef.current.bootRemainingMs
+      ) {
+        powerStateRef.current = res.next;
+        setPowerMachineState(res.next);
+      }
+
+      if (res.shouldShowWindow) {
+        invoke("set_window_power_visibility", { visible: true }).catch(() => {});
+      }
+      if (res.shouldHideWindow) {
+        invoke("set_window_power_visibility", { visible: false }).catch(() => {});
+      }
+      if (res.shouldPlayBootChime) {
+        playDtsChime("confirm", voiceEnabledRef.current);
+      }
+      if (res.shouldShowSplash && currentViewRef.current !== "splash") {
+        setCurrentView("splash");
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isDesktopTauri, telemetry, telemetryToken]);
+
+  // Phase 5: Escape & Kiosk hotkeys (F11 fullscreen, Ctrl+Shift+L lock toggle)
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F11") {
+        e.preventDefault();
+        invoke<WindowDisplayConfig>("toggle_fullscreen")
+          .then((wd) => setWindowDisplayConfig(wd))
+          .catch(() => {});
+      } else if (e.ctrlKey && e.shiftKey && e.key.toUpperCase() === "L") {
+        e.preventDefault();
+        invoke<WindowDisplayConfig>("toggle_window_lock")
+          .then((wd) => setWindowDisplayConfig(wd))
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isDesktopTauri]);
 
   // Clock Sync (/api/desktop/time returns { serverTime }) & Wait/Rest Alarm Ticker
   useEffect(() => {
@@ -1577,8 +2065,21 @@ function App() {
     Math.floor(Date.now() / 1000) - telemetry.timestamp <= 3;
 
   const openLoginBrowser = async () => {
+    if (!isDesktopTauri) return;
     try {
-      await openUrl(`${portalUrl}/auth/desktop`);
+      let port = portStatus?.activePort || 3001;
+      try {
+        const latest = await invoke<TelemetryPortStatus>(
+          "get_telemetry_port_status"
+        );
+        setPortStatus(latest);
+        if (latest.activePort >= 1024) {
+          port = latest.activePort;
+        }
+      } catch {
+        // Fallback to cached port
+      }
+      await openUrl(`${portalUrl}/auth/desktop?port=${port}`);
     } catch (e) {
       console.error(e);
     }
@@ -1757,11 +2258,206 @@ function App() {
   };
 
   const handleToggleOverlay = async () => {
+    if (!isDesktopTauri) return;
     try {
       const next = await invoke<OverlayState>("toggle_overlay_click_through");
       setOverlayState(next);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleToggleOverlayMode = async () => {
+    if (!isDesktopTauri) return;
+    try {
+      const next = await invoke<OverlayState>("toggle_overlay_mode");
+      setOverlayState(next);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleRebindTelemetryPort = async (port: number) => {
+    if (!isDesktopTauri) return;
+    try {
+      const st = await invoke<TelemetryPortStatus>("rebind_telemetry_port", {
+        port,
+      });
+      setPortStatus(st);
+      playDtsChime("confirm", voiceEnabledRef.current);
+    } catch (e) {
+      await message(String(e), {
+        title: "ポート変更エラー",
+        kind: "error",
+      });
+    }
+  };
+
+  const handleUpdateInCabConfig = async (next: InCabConfig) => {
+    setInCabConfig(next);
+    if (!isDesktopTauri) return;
+    try {
+      const saved = await invoke<InCabConfig>("set_in_cab_config", {
+        config: next,
+      });
+      setInCabConfig(saved);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSaveInCabProfile = async (truckId: string, profile: InCabProfile) => {
+    if (!isDesktopTauri) return;
+    try {
+      const saved = await invoke<InCabConfig>("save_in_cab_profile", {
+        truckId,
+        profile,
+      });
+      setInCabConfig(saved);
+      setDraftInCabProfile(null);
+      playDtsChime("confirm", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSetInCabPlacementMode = async (placementMode: boolean) => {
+    if (!isDesktopTauri) return;
+    try {
+      const rt = await invoke<InCabRuntimeState>("set_in_cab_runtime_state", {
+        visible: true,
+        placementMode,
+      });
+      setInCabRuntime(rt);
+      if (!placementMode) {
+        setDraftInCabProfile(null);
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleRefreshMonitors = async () => {
+    if (!isDesktopTauri) return;
+    try {
+      const ms = await invoke<MonitorInfo[]>("list_monitors");
+      setMonitors(ms);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleUpdateWindowDisplay = async (next: WindowDisplayConfig) => {
+    setWindowDisplayConfig(next);
+    if (!isDesktopTauri) return;
+    try {
+      const saved = await invoke<WindowDisplayConfig>("set_window_display_config", {
+        config: next,
+      });
+      setWindowDisplayConfig(saved);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSaveWindowPreset = async (name: string) => {
+    if (!isDesktopTauri) return;
+    try {
+      const saved = await invoke<WindowDisplayConfig>("save_window_layout_preset", {
+        name,
+      });
+      setWindowDisplayConfig(saved);
+      playDtsChime("confirm", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleApplyWindowPreset = async (presetId: string) => {
+    if (!isDesktopTauri) return;
+    try {
+      const saved = await invoke<WindowDisplayConfig>("apply_window_layout_preset", {
+        presetId,
+      });
+      setWindowDisplayConfig(saved);
+      playDtsChime("confirm", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleDeleteWindowPreset = async (presetId: string) => {
+    if (!isDesktopTauri) return;
+    try {
+      const saved = await invoke<WindowDisplayConfig>("delete_window_layout_preset", {
+        presetId,
+      });
+      setWindowDisplayConfig(saved);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleResetWindowNormal = async () => {
+    if (!isDesktopTauri) return;
+    try {
+      await invoke("reset_window_to_normal");
+      setDraftInCabProfile(null);
+      playDtsChime("confirm", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleChangeIgnitionSettings = async (settings: {
+    mode: IgnitionPowerMode;
+    offBehavior: IgnitionOffBehavior;
+    shutdownDelaySec: number;
+  }) => {
+    setIgnitionPowerMode(settings.mode);
+    setIgnitionOffBehavior(settings.offBehavior);
+    setIgnitionShutdownDelaySec(settings.shutdownDelaySec);
+    setManualPowerOverride(false);
+    setPowerMachineState(createInitialPowerState(settings.mode));
+    if (!isDesktopTauri) return;
+    try {
+      const cfg = await invoke<AppConfig>("get_config");
+      await invoke("save_app_preferences", {
+        preferences: {
+          ...cfg,
+          ignition_power_mode: settings.mode,
+          ignition_off_behavior: settings.offBehavior,
+          ignition_shutdown_delay_sec: settings.shutdownDelaySec,
+        },
+      });
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleToggleCompanionPin = async (enabled: boolean) => {
+    if (!isDesktopTauri) return;
+    try {
+      const ci = await invoke<CompanionInfo>("set_companion_pin_config", {
+        enabled,
+        pinCode: null,
+      });
+      setCompanionInfo(ci);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleCompanionPinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const ok = await verifyCompanionPin(companionPinInput.trim());
+    if (ok) {
+      setCompanionPinRequired(false);
+      setCompanionPinError("");
+      setCompanionPinInput("");
+      window.location.reload();
+    } else {
+      setCompanionPinError("PINコードが正しくありません。");
     }
   };
 
@@ -2098,6 +2794,20 @@ function App() {
     setCurrentView("settings");
   }, []);
 
+  const activeTruckKey = (telemetry.truck_id || "").trim() || "default";
+  const resolvedInCabProfile: InCabProfile =
+    draftInCabProfile ??
+    inCabConfig.profiles[activeTruckKey] ??
+    inCabConfig.profiles["default"] ??
+    DEFAULT_IN_CAB_PROFILE;
+
+  const effectivePowerState = isDesktopTauri
+    ? powerMachineState.state
+    : companionPowerState;
+  const effectiveShutdownCountdown = isDesktopTauri
+    ? powerMachineState.shutdownRemainingSec
+    : null;
+
   const showChrome =
     currentView !== "splash" &&
     !isFullScreenMap &&
@@ -2114,10 +2824,139 @@ function App() {
     }
   };
 
+  if (!isDesktopTauri && companionPinRequired) {
+    return (
+      <div className="h-screen w-screen bg-[#09090b] text-white flex items-center justify-center p-4">
+        <form
+          onSubmit={handleCompanionPinSubmit}
+          className="w-full max-w-xs rounded-2xl bg-[#18181f] border border-white/10 p-5 space-y-3"
+        >
+          <h1 className="text-base font-bold text-center text-white">
+            ENJOYTRUCKERS デジタコ 副端末認証
+          </h1>
+          <p className="text-xs text-zinc-400 text-center">
+            PC版設定画面に表示されている4桁のPINコードを入力してください。
+          </p>
+          <input
+            type="password"
+            inputMode="numeric"
+            maxLength={4}
+            value={companionPinInput}
+            onChange={(e) => setCompanionPinInput(e.target.value)}
+            placeholder="0000"
+            className="w-full text-center text-2xl tracking-[0.4em] font-mono bg-[#0e0e12] border border-white/15 rounded-lg py-2 text-white"
+          />
+          {companionPinError && (
+            <p className="text-xs text-red-400 text-center">{companionPinError}</p>
+          )}
+          <button
+            type="submit"
+            className="w-full py-2.5 rounded-lg bg-[#ff1155] hover:bg-[#e00e4b] font-bold text-sm"
+          >
+            接続する
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
+    <>
+      {!isDesktopTauri && (
+        <div className="fixed top-1 left-1 z-50 flex items-center gap-1 bg-black/70 backdrop-blur border border-white/10 rounded-full px-2 py-0.5 text-[10px] text-zinc-200 select-none">
+          {companionConnected ? (
+            <Wifi className="w-3 h-3 text-emerald-400" />
+          ) : (
+            <WifiOff className="w-3 h-3 text-amber-400" />
+          )}
+          <button
+            type="button"
+            onClick={() => setCompanionMirrorMode((v) => !v)}
+            className="inline-flex items-center gap-1 px-1 hover:text-white font-bold"
+            title="PCと画面を完全同期するか、別画面を独立表示するか切替"
+          >
+            <MonitorSmartphone className="w-3 h-3" />
+            <span>{companionMirrorMode ? "ミラー同期" : "独立表示"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !companionAudioEnabled;
+              setCompanionAudioEnabled(next);
+              setVoiceEnabled(next);
+            }}
+            className="p-0.5 hover:text-white"
+            title={companionAudioEnabled ? "スマホ側音声ON" : "スマホ側音声ミュート"}
+          >
+            {companionAudioEnabled ? (
+              <Volume2 className="w-3 h-3 text-[#3ca4d4]" />
+            ) : (
+              <VolumeX className="w-3 h-3 text-zinc-400" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen?.().catch(() => {});
+              } else {
+                document.exitFullscreen?.().catch(() => {});
+              }
+            }}
+            className="p-0.5 hover:text-white"
+            title="全画面表示切替"
+          >
+            <Maximize2 className="w-3 h-3" />
+          </button>
+        </div>
+      )}
+
+      {effectivePowerState === "off" && (
+        <PowerOffView
+          ignitionMode={ignitionPowerMode === "electric" ? "electric" : "engine"}
+          onManualPowerOn={() => {
+            if (isDesktopTauri) {
+              setManualPowerOverride(true);
+              setPowerMachineState({
+                state: "on",
+                shutdownRemainingSec: null,
+                bootRemainingMs: 0,
+              });
+              setCurrentView("settings");
+            } else {
+              postCompanionAction("set_manual_power_override", { enabled: true }).catch(
+                () => {}
+              );
+            }
+          }}
+        />
+      )}
+
+      {isDesktopTauri && inCabConfig.enabled && inCabRuntime.placementMode && (
+        <InCabPlacementOverlay
+          profile={resolvedInCabProfile}
+          truckId={telemetry.truck_id || "default"}
+          onChangeProfile={(next) => setDraftInCabProfile(next)}
+          onSaveProfile={handleSaveInCabProfile}
+          onResetProfile={() =>
+            setDraftInCabProfile({
+              ...DEFAULT_IN_CAB_PROFILE,
+              truck_id: activeTruckKey,
+            })
+          }
+          onClose={() => handleSetInCabPlacementMode(false)}
+        />
+      )}
+
     <DtsShell
       overlayState={overlayState}
       isSos={workState.is_sos}
+      inCabEnabled={isDesktopTauri && inCabConfig.enabled}
+      inCabVisible={inCabRuntime.visible}
+      inCabPlacementMode={inCabRuntime.placementMode}
+      inCabProfile={resolvedInCabProfile}
+      telemetry={telemetry}
+      shutdownCountdownSec={effectiveShutdownCountdown}
       topBar={
         showChrome ? (
           <TopStatusBar
@@ -2127,9 +2966,13 @@ function App() {
             telemetry={telemetry}
             workState={workState}
             overlayState={overlayState}
+            portStatus={portStatus}
+            windowLocked={windowDisplayConfig.windowLocked}
             currentView={currentView}
             onToggleOverlay={handleToggleOverlay}
+            onExitOverlay={handleToggleOverlayMode}
             onToggleSos={handleToggleSos}
+            onOpenDiagnostics={() => navigateTo("diagnostics")}
           />
         ) : null
       }
@@ -2233,7 +3076,7 @@ function App() {
             setDrivingPattern(p);
             navigateTo("driving");
           }}
-          onToggleOverlay={handleToggleOverlay}
+          onToggleOverlay={handleToggleOverlayMode}
           onToggleVoice={() => handleToggleVoice(!voiceEnabled)}
           onSyncDlc={() => syncInstalledDlcs(undefined, true)}
           onSyncCities={() => handleSyncCities(true, false)}
@@ -2325,6 +3168,7 @@ function App() {
       {currentView === "diagnostics" && (
         <DiagnosticsView
           report={diagnosticsReport}
+          updaterStatus={updaterStatus}
           isRunning={isRunningDiagnostics}
           isRepairing={isRepairingPlugin}
           canSyncCities={canSyncCities}
@@ -2354,6 +3198,13 @@ function App() {
           canExtractEarthMap={canExtractEarthMap}
           telemetryToken={telemetryToken}
           portalUrl={portalUrl}
+          portStatus={portStatus}
+          inCabConfig={inCabConfig}
+          windowDisplayConfig={windowDisplayConfig}
+          monitors={monitors}
+          ignitionPowerMode={ignitionPowerMode}
+          ignitionOffBehavior={ignitionOffBehavior}
+          ignitionShutdownDelaySec={ignitionShutdownDelaySec}
           onEnterAcademyTestMode={handleEnterAcademyTestMode}
           onToggleSmartAuto={(enabled) => {
             invoke<WorkState>("set_smart_auto_mode", { enabled })
@@ -2389,6 +3240,17 @@ function App() {
               console.error(e);
             }
           }}
+          onToggleCompanionPin={handleToggleCompanionPin}
+          onRebindTelemetryPort={handleRebindTelemetryPort}
+          onUpdateInCabConfig={handleUpdateInCabConfig}
+          onOpenInCabPlacement={() => handleSetInCabPlacementMode(true)}
+          onRefreshMonitors={handleRefreshMonitors}
+          onUpdateWindowDisplay={handleUpdateWindowDisplay}
+          onSaveWindowPreset={handleSaveWindowPreset}
+          onApplyWindowPreset={handleApplyWindowPreset}
+          onDeleteWindowPreset={handleDeleteWindowPreset}
+          onResetWindowNormal={handleResetWindowNormal}
+          onChangeIgnitionSettings={handleChangeIgnitionSettings}
           onToggleFeatureFlag={handleToggleFeatureFlag}
           onBack={navigateBack}
         />
@@ -2467,6 +3329,7 @@ function App() {
         onCancel={() => setAlarmTriggeredModal(false)}
       />
     </DtsShell>
+    </>
   );
 }
 

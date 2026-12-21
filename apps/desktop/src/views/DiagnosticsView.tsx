@@ -1,12 +1,14 @@
 import React from "react";
 import { RefreshCw, Stethoscope } from "lucide-react";
 import type {
+  AutoUpdaterStatus,
   CitySyncSummary,
   SystemDiagnosticsReport,
 } from "../types/tachograph";
 
 interface DiagnosticsViewProps {
   report: SystemDiagnosticsReport | null;
+  updaterStatus?: AutoUpdaterStatus | null;
   isRunning: boolean;
   isRepairing: boolean;
   canSyncCities: boolean;
@@ -24,6 +26,7 @@ interface DiagnosticsViewProps {
 
 export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
   report,
+  updaterStatus = null,
   isRunning,
   isRepairing,
   canSyncCities,
@@ -89,12 +92,58 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             </div>
 
             <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                <span className="text-zinc-400">テレメトリ受信ポート</span>
+                <span
+                  className={`font-mono font-bold ${
+                    report.telemetryListenerRunning === false
+                      ? "text-red-400"
+                      : report.telemetryPortFallbackActive
+                      ? "text-amber-300"
+                      : "text-[#4ee05c]"
+                  }`}
+                >
+                  {report.telemetryListenerRunning === false
+                    ? "停止"
+                    : `127.0.0.1:${report.localTelemetryPort}${
+                        report.telemetryPortFallbackActive ? " (自動回避)" : ""
+                      }`}
+                </span>
+              </div>
+              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                <span className="text-zinc-400">LANコンパニオンポート</span>
+                <span
+                  className={`font-mono font-bold ${
+                    report.companionPortFallbackActive
+                      ? "text-amber-300"
+                      : "text-white"
+                  }`}
+                >
+                  :{report.companionPort}
+                  {report.companionPortFallbackActive ? " (自動回避)" : ""}
+                </span>
+              </div>
+            </div>
+
+            {report.telemetryBindError && (
+              <div className="bg-red-950/60 border border-red-500/60 p-2 text-[11px] text-red-200 leading-relaxed">
+                ポートバインドエラー: {report.telemetryBindError}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
               <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between">
                 <span className="text-zinc-400">配布チャネル / 更新</span>
                 <span className="font-bold text-white">
                   {report.distributionChannel === "microsoft_store"
                     ? "Microsoft Store (MSIX・Store管理)"
-                    : "通常インストーラー版 (自動更新)"}
+                    : updaterStatus?.phase === "downloading"
+                      ? `v${updaterStatus.availableVersion || ""} ダウンロード中`
+                      : updaterStatus?.phase === "waiting_for_idle"
+                        ? `v${updaterStatus.availableVersion || ""} 待機中 (アイドル時に自動適用)`
+                        : updaterStatus?.phase === "installing"
+                          ? `v${updaterStatus.availableVersion || ""} 自動適用中`
+                          : "通常インストーラー版 (アイドル時自動更新)"}
                 </span>
               </div>
               <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">

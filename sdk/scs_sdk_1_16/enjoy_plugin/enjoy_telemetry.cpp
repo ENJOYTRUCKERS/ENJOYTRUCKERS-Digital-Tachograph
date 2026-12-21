@@ -285,6 +285,11 @@ int desktop_port = 3001;
 char portal_host[128] = "portal.truckers.jp";
 int portal_port = 443;
 char game_id[32] = "unknown";
+#ifdef _WIN32
+char ini_file_path[MAX_PATH] = {};
+FILETIME ini_last_write_time = {};
+bool ini_mtime_valid = false;
+#endif
 
 uint64_t NowMs() {
     return static_cast<uint64_t>(
@@ -494,6 +499,14 @@ void LoadConfig() {
         if (ext) {
             std::strcpy(ext, ".ini");
         }
+        CopySafeStr(ini_file_path, sizeof(ini_file_path), ini_path);
+
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetFileAttributesExA(ini_path, GetFileExInfoStandard, &fad)) {
+            ini_last_write_time = fad.ftLastWriteTime;
+            ini_mtime_valid = true;
+        }
+
         GetPrivateProfileStringA("Settings", "Token", "UnknownToken", token, sizeof(token), ini_path);
         GetPrivateProfileStringA("Settings", "ServerIP", "127.0.0.1", desktop_ip, sizeof(desktop_ip), ini_path);
         desktop_port = GetPrivateProfileIntA("Settings", "ServerPort", 3001, ini_path);
@@ -515,6 +528,27 @@ void LoadConfig() {
             portal_port = explicit_portal_port;
         }
     }
+#endif
+}
+
+bool CheckAndReloadConfigIfModified() {
+#ifdef _WIN32
+    if (ini_file_path[0] == '\0') {
+        return false;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExA(ini_file_path, GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    if (ini_mtime_valid && CompareFileTime(&fad.ftLastWriteTime, &ini_last_write_time) == 0) {
+        return false;
+    }
+    const std::string prev_ip = desktop_ip;
+    const int prev_port = desktop_port;
+    LoadConfig();
+    return (prev_port != desktop_port) || (prev_ip != desktop_ip);
+#else
+    return false;
 #endif
 }
 
@@ -813,6 +847,8 @@ void DesktopSenderLoop() {
 
     const DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
     const char* headers = "Content-Type: application/json\r\nConnection: keep-alive\r\n";
+    uint64_t first_fail_ms = 0;
+    uint64_t last_ini_check_ms = 0;
 
     while (thread_running.load()) {
         TelemetryState copy;
@@ -876,12 +912,27 @@ void DesktopSenderLoop() {
         }
 
         if (deliveredOk) {
+            first_fail_ms = 0;
             last_desktop_ok_ms.store(NowMs());
             if (!pendingEvents.empty()) {
                 const uint64_t maxAckSeq = pendingEvents.back().seq;
                 std::lock_guard<std::mutex> elock(event_mutex);
                 while (!event_queue.empty() && event_queue.front().seq <= maxAckSeq) {
                     event_queue.pop_front();
+                }
+            }
+        } else {
+            const uint64_t failNow = NowMs();
+            if (first_fail_ms == 0) {
+                first_fail_ms = failNow;
+            } else if ((failNow - first_fail_ms) >= 3000 && (failNow - last_ini_check_ms) >= 1000) {
+                last_ini_check_ms = failNow;
+                if (CheckAndReloadConfigIfModified()) {
+                    if (hConnectDesktop) {
+                        InternetCloseHandle(hConnectDesktop);
+                        hConnectDesktop = NULL;
+                    }
+                    first_fail_ms = 0;
                 }
             }
         }

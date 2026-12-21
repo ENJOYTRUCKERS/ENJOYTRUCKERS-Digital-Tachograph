@@ -25,6 +25,165 @@ fn default_overlay_opacity() -> f64 {
     0.92
 }
 
+fn default_telemetry_port() -> u16 {
+    3001
+}
+
+fn default_companion_port() -> u16 {
+    3002
+}
+
+fn default_in_cab_toggle_hotkey() -> String {
+    "F8".to_string()
+}
+
+fn default_in_cab_placement_hotkey() -> String {
+    "F9".to_string()
+}
+
+fn default_in_cab_interact_hotkey() -> String {
+    "Ctrl+1".to_string()
+}
+
+fn default_in_cab_width() -> f64 {
+    420.0
+}
+
+fn default_in_cab_height() -> f64 {
+    252.0
+}
+
+fn default_perspective_px() -> f64 {
+    900.0
+}
+
+fn default_cabin_shake_strength() -> f64 {
+    0.35
+}
+
+fn default_ignition_power_mode() -> String {
+    "always_on".to_string()
+}
+
+fn default_ignition_off_behavior() -> String {
+    "blackout".to_string()
+}
+
+fn default_ignition_shutdown_delay_sec() -> u16 {
+    5
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(default)]
+pub struct InCabProfile {
+    pub truck_id: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default = "default_in_cab_width")]
+    pub width: f64,
+    #[serde(default = "default_in_cab_height")]
+    pub height: f64,
+    pub tilt_x_deg: f64,
+    pub tilt_y_deg: f64,
+    pub rotate_z_deg: f64,
+    #[serde(default = "default_perspective_px")]
+    pub perspective_px: f64,
+    pub corner_offsets: Option<[[f64; 2]; 4]>,
+    #[serde(default = "default_overlay_opacity")]
+    pub opacity: f64,
+    #[serde(default = "default_true")]
+    pub bezel_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dimmer_enabled: bool,
+    #[serde(default = "default_cabin_shake_strength")]
+    pub cabin_shake_strength: f64,
+    #[serde(default = "default_true")]
+    pub hide_on_pause: bool,
+}
+
+impl Default for InCabProfile {
+    fn default() -> Self {
+        Self {
+            truck_id: "default".to_string(),
+            x: 24.0,
+            y: 24.0,
+            width: 420.0,
+            height: 252.0,
+            tilt_x_deg: 0.0,
+            tilt_y_deg: 0.0,
+            rotate_z_deg: 0.0,
+            perspective_px: 900.0,
+            corner_offsets: None,
+            opacity: 0.94,
+            bezel_enabled: true,
+            dimmer_enabled: true,
+            cabin_shake_strength: 0.35,
+            hide_on_pause: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct InCabConfig {
+    pub enabled: bool,
+    #[serde(default = "default_in_cab_toggle_hotkey")]
+    pub toggle_visible_hotkey: String,
+    #[serde(default = "default_in_cab_placement_hotkey")]
+    pub placement_mode_hotkey: String,
+    #[serde(default = "default_in_cab_interact_hotkey")]
+    pub interact_hotkey: String,
+    pub profiles: HashMap<String, InCabProfile>,
+}
+
+impl Default for InCabConfig {
+    fn default() -> Self {
+        let mut profiles = HashMap::new();
+        profiles.insert("default".to_string(), InCabProfile::default());
+        Self {
+            enabled: false,
+            toggle_visible_hotkey: default_in_cab_toggle_hotkey(),
+            placement_mode_hotkey: default_in_cab_placement_hotkey(),
+            interact_hotkey: default_in_cab_interact_hotkey(),
+            profiles,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowLayoutPreset {
+    pub id: String,
+    pub name: String,
+    pub target_monitor_name: Option<String>,
+    pub always_fullscreen: bool,
+    pub window_locked: bool,
+    pub borderless_fixed: bool,
+    pub always_on_top: bool,
+    pub bounds: Option<WindowBounds>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WindowDisplayConfig {
+    pub target_monitor_name: Option<String>,
+    pub always_fullscreen: bool,
+    pub window_locked: bool,
+    pub borderless_fixed: bool,
+    pub always_on_top: bool,
+    pub saved_bounds: Option<WindowBounds>,
+    pub layout_presets: Vec<WindowLayoutPreset>,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct WheelConfigData {
@@ -104,6 +263,11 @@ pub struct TelemetryData {
     pub g_vertical: f64,
     pub g_longitudinal: f64,
     pub g_jerk: f64,
+
+    // Cabin offset (meters) for optional in-cab shake linkage
+    pub cabin_offset_x: f64,
+    pub cabin_offset_y: f64,
+    pub cabin_offset_z: f64,
 
     pub speed: f64,
     pub engine_rpm: f64,
@@ -421,6 +585,24 @@ pub struct AppConfig {
     pub voice_cab_dsp: bool,
     #[serde(default)]
     pub lan_companion_enabled: bool,
+    #[serde(default = "default_telemetry_port")]
+    pub preferred_telemetry_port: u16,
+    #[serde(default = "default_companion_port")]
+    pub preferred_companion_port: u16,
+    #[serde(default)]
+    pub companion_pin_enabled: bool,
+    #[serde(default)]
+    pub companion_pin_code: String,
+    #[serde(default)]
+    pub in_cab: InCabConfig,
+    #[serde(default)]
+    pub window_display: WindowDisplayConfig,
+    #[serde(default = "default_ignition_power_mode")]
+    pub ignition_power_mode: String,
+    #[serde(default = "default_ignition_off_behavior")]
+    pub ignition_off_behavior: String,
+    #[serde(default = "default_ignition_shutdown_delay_sec")]
+    pub ignition_shutdown_delay_sec: u16,
     #[serde(default)]
     pub feature_flags: HashMap<String, bool>,
 }
@@ -435,6 +617,15 @@ impl Default for AppConfig {
             voice_enabled: true,
             voice_cab_dsp: true,
             lan_companion_enabled: false,
+            preferred_telemetry_port: default_telemetry_port(),
+            preferred_companion_port: default_companion_port(),
+            companion_pin_enabled: false,
+            companion_pin_code: String::new(),
+            in_cab: InCabConfig::default(),
+            window_display: WindowDisplayConfig::default(),
+            ignition_power_mode: default_ignition_power_mode(),
+            ignition_off_behavior: default_ignition_off_behavior(),
+            ignition_shutdown_delay_sec: default_ignition_shutdown_delay_sec(),
             feature_flags: HashMap::new(),
         }
     }
@@ -554,6 +745,26 @@ pub fn unix_secs_to_iso8601(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_config_legacy_json_defaults_safely() {
+        let legacy = r#"{"telemetry_token":"abc","smart_auto_mode":false,"driving_view_pattern":"B"}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).expect("deserialize legacy AppConfig");
+        assert_eq!(cfg.telemetry_token, "abc");
+        assert!(!cfg.smart_auto_mode);
+        assert_eq!(cfg.driving_view_pattern, "B");
+        assert_eq!(cfg.preferred_telemetry_port, 3001);
+        assert_eq!(cfg.preferred_companion_port, 3002);
+        assert!(!cfg.companion_pin_enabled);
+        assert_eq!(cfg.in_cab.toggle_visible_hotkey, "F8");
+        assert_eq!(cfg.in_cab.placement_mode_hotkey, "F9");
+        assert_eq!(cfg.in_cab.interact_hotkey, "Ctrl+1");
+        assert_eq!(cfg.ignition_power_mode, "always_on");
+        assert_eq!(cfg.ignition_off_behavior, "blackout");
+        assert_eq!(cfg.ignition_shutdown_delay_sec, 5);
+        assert!(!cfg.window_display.always_fullscreen);
+        assert!(!cfg.window_display.window_locked);
+    }
 
     #[test]
     fn encrypt_decrypt_roundtrip_and_random_nonce() {
