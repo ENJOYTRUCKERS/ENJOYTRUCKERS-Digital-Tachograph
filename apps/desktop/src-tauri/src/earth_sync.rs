@@ -212,6 +212,8 @@ pub fn prepare_clean_staging_dir(
     build_id: &str,
 ) -> Result<PathBuf, String> {
     let staging_root = base_dir.join("earth-staging");
+    // 今回の呼び出しで staging_root を新規作成したかどうか（失敗時の巻き戻し判定に使用）。
+    let mut created_root = false;
     match fs::symlink_metadata(&staging_root) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -228,6 +230,7 @@ pub fn prepare_clean_staging_dir(
             fs::create_dir_all(&staging_root).map_err(|err| {
                 format!("ステージング親フォルダの作成に失敗しました: {err}")
             })?;
+            created_root = true;
         }
         Err(e) => {
             return Err(format!("ステージング親フォルダの確認に失敗しました: {e}"));
@@ -260,16 +263,25 @@ pub fn prepare_clean_staging_dir(
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => {
+            cleanup_failed_staging(&staging_root, None, created_root);
             return Err(format!("ステージングフォルダの確認に失敗しました: {e}"));
         }
     }
 
-    fs::create_dir_all(&staging_dir)
-        .map_err(|err| format!("ステージングフォルダの作成に失敗しました: {err}"))?;
+    if let Err(err) = fs::create_dir_all(&staging_dir) {
+        cleanup_failed_staging(&staging_root, Some(&staging_dir), created_root);
+        return Err(format!("ステージングフォルダの作成に失敗しました: {err}"));
+    }
 
-    let created_meta = fs::symlink_metadata(&staging_dir)
-        .map_err(|err| format!("作成後ステージングフォルダの検証に失敗しました: {err}"))?;
+    let created_meta = match fs::symlink_metadata(&staging_dir) {
+        Ok(meta) => meta,
+        Err(err) => {
+            cleanup_failed_staging(&staging_root, Some(&staging_dir), created_root);
+            return Err(format!("作成後ステージングフォルダの検証に失敗しました: {err}"));
+        }
+    };
     if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+        cleanup_failed_staging(&staging_root, Some(&staging_dir), created_root);
         return Err(
             "ステージングフォルダの安全性検証に失敗しました（シンボリックリンク不可）。"
                 .to_string(),
@@ -277,6 +289,33 @@ pub fn prepare_clean_staging_dir(
     }
 
     Ok(staging_dir)
+}
+
+/// `prepare_clean_staging_dir` の失敗時に、この呼び出しで作成した中途半端な成果物を巻き戻す
+/// ベストエフォートのクリーンアップ。
+///
+/// - `staging_dir` が部分作成されている場合のみ削除する（シンボリックリンクは追跡せずリンク自体のみ削除）。
+/// - `staging_root` は他データセット／ビルドのステージングを保持し得る共有親フォルダのため、
+///   `remove_dir_all` は使わない。今回新規作成した場合に限り、空であれば `remove_dir` で削除する
+///   （非空なら `remove_dir` が失敗するだけで、既存データは保護される）。
+fn cleanup_failed_staging(staging_root: &Path, staging_dir: Option<&Path>, created_root: bool) {
+    if let Some(dir) = staging_dir {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let _ = fs::remove_file(dir);
+            }
+            Ok(meta) if meta.is_dir() => {
+                let _ = fs::remove_dir_all(dir);
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(dir);
+            }
+            Err(_) => {}
+        }
+    }
+    if created_root {
+        let _ = fs::remove_dir(staging_root);
+    }
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -1284,6 +1323,60 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_failed_staging_removes_partial_dir_and_only_empty_new_root() {
+        let unique = format!(
+            "enjoy-earth-staging-cleanup-test-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        );
+        let base = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&base);
+
+        // 新規作成した root + 部分作成された staging_dir → どちらも削除される。
+        let root_new = base.join("new").join("earth-staging");
+        let partial = root_new.join("ets2-1");
+        fs::create_dir_all(partial.join("chunks")).unwrap();
+        fs::write(partial.join("chunks").join("a.ejc1"), b"x").unwrap();
+        cleanup_failed_staging(&root_new, Some(&partial), true);
+        assert!(!partial.exists());
+        assert!(!root_new.exists());
+
+        // 既存 root（created_root=false）は他ビルドのステージングごと保持される。
+        let root_old = base.join("old").join("earth-staging");
+        let other = root_old.join("ats-2");
+        let partial2 = root_old.join("ets2-3");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("keep.bin"), b"keep").unwrap();
+        fs::create_dir_all(&partial2).unwrap();
+        cleanup_failed_staging(&root_old, Some(&partial2), false);
+        assert!(!partial2.exists());
+        assert!(other.join("keep.bin").exists());
+        assert!(root_old.exists());
+
+        // created_root=true でも非空なら root は削除されない。
+        cleanup_failed_staging(&root_old, None, true);
+        assert!(other.join("keep.bin").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = base.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("precious.txt"), b"p").unwrap();
+            let link = root_old.join("link-3");
+            symlink(&outside, &link).unwrap();
+            cleanup_failed_staging(&root_old, Some(&link), false);
+            assert!(fs::symlink_metadata(&link).is_err(), "symlink itself removed");
+            assert!(
+                outside.join("precious.txt").exists(),
+                "symlink target must NEVER be deleted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
