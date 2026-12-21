@@ -353,7 +353,7 @@ pub fn request_founder_grant(
     }
     let client = client_builder.build().map_err(|e| {
         sanitize_error_message(
-            &format!("HTTPクライアントの初期化に失敗しました: {e}"),
+            &format!("HTTPクライアントの初期化に失敗しました: {}", e.without_url()),
             &[trimmed_token],
         )
     })?;
@@ -368,7 +368,7 @@ pub fn request_founder_grant(
         .send()
         .map_err(|e| {
             sanitize_error_message(
-                &format!("Founder認可サーバーへの接続に失敗しました: {e}"),
+                &format!("Founder認可サーバーへの接続に失敗しました: {}", e.without_url()),
                 &[trimmed_token],
             )
         })?;
@@ -407,12 +407,11 @@ pub fn request_founder_grant(
         ));
     }
 
-    let grant: FounderGrantResponse = response.json().map_err(|e| {
-        sanitize_error_message(
-            &format!("Founder認可レスポンスの解析に失敗しました: {e}"),
-            &[trimmed_token],
-        )
-    })?;
+    // レスポンス本文（grantToken を含み得る）が serde のエラー文言に混入しないよう、
+    // 詳細は一切含めない固定メッセージを返す。
+    let grant: FounderGrantResponse = response
+        .json()
+        .map_err(|_| "Founder認可レスポンスの解析に失敗しました。".to_string())?;
 
     if grant.grant_token.trim().is_empty() || grant.ingest_lan_url.trim().is_empty() {
         return Err("Founder認可レスポンスに必要な情報が含まれていません。".to_string());
@@ -1052,6 +1051,21 @@ mod tests {
             "Debug output must never leak grant_token: {dbg}"
         );
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn request_founder_grant_malformed_200_does_not_leak_tokens() {
+        let secret_token = "tok_malformed_secret_555";
+        let (base_url, handle) = spawn_mock_portal(
+            200,
+            r#"{"grantToken":"grant_leak_deadbeef","expiresAt":"grant_leak_deadbeef","ingestLanUrl":"http://10.0.0.103:9443","datasetsAllowed":[]}"#,
+        );
+
+        let err = request_founder_grant(&base_url, secret_token)
+            .expect_err("malformed grant body must be rejected");
+        let _ = handle.join().expect("server thread");
+        assert!(!err.contains(secret_token), "token leaked: {err}");
+        assert!(!err.contains("grant_leak_deadbeef"), "grant token leaked: {err}");
     }
 
     #[test]
