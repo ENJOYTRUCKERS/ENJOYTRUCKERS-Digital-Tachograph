@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { GreenModal } from "../components/shell/GreenModal";
 import { NumericKeypad } from "../components/shell/NumericKeypad";
+import type { DtsPhraseId } from "../lib/dtsVoiceCatalog";
 import type { DtsViewId, TelemetryData, WorkState } from "../types/tachograph";
 
 type WorkSubScreen = "main" | "fuel" | "alarm" | "product" | "quantity";
@@ -26,6 +27,8 @@ interface ActiveWorkViewProps {
   onFinishWork: () => void;
   onOpenDrivingStatus: () => void;
   onNavigate: (view: DtsViewId) => void;
+  onSpeakPhrase?: (id: DtsPhraseId) => void;
+  onPlayBeep?: () => void;
 }
 
 const FUEL_TYPE_OPTIONS = ["ウィング", "宇佐美", "エネフリ", "その他"];
@@ -46,6 +49,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   onFinishWork,
   onOpenDrivingStatus,
   onNavigate,
+  onSpeakPhrase,
+  onPlayBeep,
 }) => {
   const [subScreen, setSubScreen] = useState<WorkSubScreen>("main");
   const [showKeypad, setShowKeypad] = useState(false);
@@ -144,8 +149,10 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onPlayBeep?.();
                 setShowKeypad(false);
                 setShowFuelTypeModal(true);
+                onSpeakPhrase?.("prompt_select");
               }}
               className="flex-1 bg-white text-black h-10 px-3 flex items-center justify-between text-base font-medium"
             >
@@ -195,9 +202,11 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onPlayBeep?.();
                 if (fuelLiters) {
                   setSavedFuelNote(`${fuelType} ${fuelLiters} L`);
                 }
+                onSpeakPhrase?.("setting_saved");
                 showQuickToast("登録しました", () => setSubScreen("main"));
               }}
               className={cyanFinishBtn}
@@ -279,9 +288,11 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onPlayBeep?.();
                 const parsed = Number.parseInt(alarmInput, 10);
                 if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 120) {
                   onSetAlarmMinutes(parsed);
+                  onSpeakPhrase?.("setting_saved");
                 }
                 setSubScreen("main");
               }}
@@ -361,7 +372,9 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onPlayBeep?.();
                 setShowKeypad(false);
+                onSpeakPhrase?.("setting_saved_input");
                 setSubScreen("quantity");
               }}
               className={cyanFinishBtn}
@@ -456,9 +469,11 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                onPlayBeep?.();
                 setSavedCargoNote(
                   `コード${paddedCode} (${cargoCount || "0"}個 / ${cargoTons || "0"}t)`
                 );
+                onSpeakPhrase?.("setting_saved");
                 showQuickToast("登録しました", () => setSubScreen("main"));
               }}
               className={cyanFinishBtn}
@@ -538,7 +553,11 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => setSubScreen("fuel")}
+                onClick={() => {
+                  onPlayBeep?.();
+                  setSubScreen("fuel");
+                  onSpeakPhrase?.("prompt_input");
+                }}
                 className={`${slateBtn} w-28`}
               >
                 燃料
@@ -589,7 +608,11 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setSubScreen("product")}
+                onClick={() => {
+                  onPlayBeep?.();
+                  setSubScreen("product");
+                  onSpeakPhrase?.("prompt_select");
+                }}
                 className={`${slateBtn} w-28`}
               >
                 {workState.work_type === "loading" ? "積選択" : "卸選択"}
@@ -647,7 +670,11 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             <div className="flex items-center justify-between gap-1.5">
               <button
                 type="button"
-                onClick={() => setSubScreen("alarm")}
+                onClick={() => {
+                  onPlayBeep?.();
+                  setSubScreen("alarm");
+                  onSpeakPhrase?.("prompt_input");
+                }}
                 className={`${slateBtn} w-28`}
               >
                 アラーム

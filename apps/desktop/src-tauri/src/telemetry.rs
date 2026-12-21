@@ -417,6 +417,8 @@ pub struct AppConfig {
     pub overlay_opacity: f64,
     #[serde(default = "default_true")]
     pub voice_enabled: bool,
+    #[serde(default = "default_true")]
+    pub voice_cab_dsp: bool,
     #[serde(default)]
     pub lan_companion_enabled: bool,
     #[serde(default)]
@@ -431,6 +433,7 @@ impl Default for AppConfig {
             driving_view_pattern: "A".to_string(),
             overlay_opacity: 0.92,
             voice_enabled: true,
+            voice_cab_dsp: true,
             lan_companion_enabled: false,
             feature_flags: HashMap::new(),
         }

@@ -249,6 +249,7 @@ export interface AppConfig {
   driving_view_pattern: "A" | "B" | "C";
   overlay_opacity: number;
   voice_enabled: boolean;
+  voice_cab_dsp?: boolean;
   lan_companion_enabled: boolean;
   feature_flags: Record<string, boolean>;
 }
