@@ -25,6 +25,10 @@ pub const GRANT_REFRESH_LEEWAY_SECS: u64 = 300;
 
 static EARTH_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+pub fn is_earth_sync_in_flight() -> bool {
+    EARTH_SYNC_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FounderGrantResponse {

@@ -50,6 +50,10 @@ export interface TelemetryData {
   g_longitudinal: number;
   g_jerk: number;
 
+  cabin_offset_x?: number;
+  cabin_offset_y?: number;
+  cabin_offset_z?: number;
+
   speed: number;
   engine_rpm: number;
   rpm_limit: number;
@@ -243,6 +247,83 @@ export const DEFAULT_FEATURE_FLAGS: DesktopFeatureFlags = {
   feat_overlay_mode: true,
 };
 
+export interface InCabProfile {
+  truck_id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  tilt_x_deg: number;
+  tilt_y_deg: number;
+  rotate_z_deg: number;
+  perspective_px: number;
+  corner_offsets?: [[number, number], [number, number], [number, number], [number, number]] | null;
+  opacity: number;
+  bezel_enabled: boolean;
+  dimmer_enabled: boolean;
+  cabin_shake_strength: number;
+  hide_on_pause: boolean;
+}
+
+export interface InCabConfig {
+  enabled: boolean;
+  toggle_visible_hotkey: string;
+  placement_mode_hotkey: string;
+  interact_hotkey: string;
+  profiles: Record<string, InCabProfile>;
+}
+
+export interface InCabRuntimeState {
+  visible: boolean;
+  placementMode: boolean;
+}
+
+export interface WindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface WindowLayoutPreset {
+  id: string;
+  name: string;
+  targetMonitorName: string | null;
+  alwaysFullscreen: boolean;
+  windowLocked: boolean;
+  borderlessFixed: boolean;
+  alwaysOnTop: boolean;
+  bounds: WindowBounds | null;
+}
+
+export interface WindowDisplayConfig {
+  targetMonitorName: string | null;
+  alwaysFullscreen: boolean;
+  windowLocked: boolean;
+  borderlessFixed: boolean;
+  alwaysOnTop: boolean;
+  savedBounds: WindowBounds | null;
+  layoutPresets: WindowLayoutPreset[];
+}
+
+export interface MonitorInfo {
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+export interface TelemetryPortStatus {
+  activePort: number;
+  preferredPort: number;
+  fallbackActive: boolean;
+  running: boolean;
+  bindError: string | null;
+}
+
 export interface AppConfig {
   telemetry_token: string;
   smart_auto_mode: boolean;
@@ -251,6 +332,15 @@ export interface AppConfig {
   voice_enabled: boolean;
   voice_cab_dsp?: boolean;
   lan_companion_enabled: boolean;
+  preferred_telemetry_port?: number;
+  preferred_companion_port?: number;
+  companion_pin_enabled?: boolean;
+  companion_pin_code?: string;
+  in_cab?: InCabConfig;
+  window_display?: WindowDisplayConfig;
+  ignition_power_mode?: "always_on" | "electric" | "engine";
+  ignition_off_behavior?: "blackout" | "hide_window";
+  ignition_shutdown_delay_sec?: number;
   feature_flags: Record<string, boolean>;
 }
 
@@ -300,12 +390,27 @@ export interface DistributionInfo {
   appVersion: string;
 }
 
+export interface AutoUpdaterStatus {
+  enabled: boolean;
+  phase: string;
+  currentVersion: string;
+  availableVersion: string | null;
+  lastCheckedUnix: number | null;
+  blockedReason: string | null;
+  lastError: string | null;
+}
+
 export interface SystemDiagnosticsReport {
   tokenConfigured: boolean;
   portalReachable: boolean;
   pendingQueueCount: number;
   localTelemetryPort: number;
+  preferredTelemetryPort?: number;
+  telemetryPortFallbackActive?: boolean;
+  telemetryListenerRunning?: boolean;
+  telemetryBindError?: string | null;
   companionPort: number;
+  companionPortFallbackActive?: boolean;
   distributionChannel?: string;
   selfUpdaterEnabled?: boolean;
   bundledPluginAvailable?: boolean;
@@ -325,8 +430,13 @@ export interface CitySyncSummary {
 export interface CompanionInfo {
   running: boolean;
   port: number;
+  preferredPort?: number;
+  fallbackActive?: boolean;
   url: string | null;
   lanIp: string | null;
+  connectedClients?: number;
+  pinEnabled?: boolean;
+  pinCode?: string | null;
 }
 
 export interface DispatchOrderItem {

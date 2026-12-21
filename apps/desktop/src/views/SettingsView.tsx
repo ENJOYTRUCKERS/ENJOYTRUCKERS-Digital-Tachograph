@@ -5,18 +5,26 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
+  Copy,
   FlaskConical,
   FolderOpen,
   FolderOutput,
   Globe,
   GraduationCap,
   HardDriveUpload,
+  Lock,
+  Monitor,
   PackagePlus,
+  Power,
   RefreshCw,
+  RotateCcw,
   Settings,
   ShieldCheck,
+  Smartphone,
+  Trash2,
   X,
 } from "lucide-react";
+import { QrCodeSvg } from "../components/QrCodeSvg";
 import type {
   CompanionInfo,
   DesktopFeatureFlags,
@@ -25,7 +33,11 @@ import type {
   EarthExtractProgressEvent,
   EarthSyncProgressEvent,
   EarthSyncReport,
+  InCabConfig,
+  MonitorInfo,
   OverlayState,
+  TelemetryPortStatus,
+  WindowDisplayConfig,
 } from "../types/tachograph";
 
 export const DEFAULT_EARTH_LAN_URL = "";
@@ -693,6 +705,13 @@ interface SettingsViewProps {
   canExtractEarthMap?: boolean;
   telemetryToken?: string;
   portalUrl?: string;
+  portStatus?: TelemetryPortStatus | null;
+  inCabConfig?: InCabConfig | null;
+  windowDisplayConfig?: WindowDisplayConfig | null;
+  monitors?: MonitorInfo[];
+  ignitionPowerMode?: "always_on" | "electric" | "engine";
+  ignitionOffBehavior?: "blackout" | "hide_window";
+  ignitionShutdownDelaySec?: number;
   onEnterAcademyTestMode?: () => void;
   onToggleSmartAuto: (enabled: boolean) => void;
   onToggleVoice: (enabled: boolean) => void;
@@ -705,6 +724,21 @@ interface SettingsViewProps {
     opacity: number
   ) => void;
   onToggleCompanion: (enabled: boolean) => void;
+  onToggleCompanionPin?: (enabled: boolean) => void;
+  onRebindTelemetryPort?: (port: number) => void;
+  onUpdateInCabConfig?: (next: InCabConfig) => void;
+  onOpenInCabPlacement?: () => void;
+  onRefreshMonitors?: () => void;
+  onUpdateWindowDisplay?: (next: WindowDisplayConfig) => void;
+  onSaveWindowPreset?: (name: string) => void;
+  onApplyWindowPreset?: (presetId: string) => void;
+  onDeleteWindowPreset?: (presetId: string) => void;
+  onResetWindowNormal?: () => void;
+  onChangeIgnitionSettings?: (settings: {
+    mode: "always_on" | "electric" | "engine";
+    offBehavior: "blackout" | "hide_window";
+    shutdownDelaySec: number;
+  }) => void;
   onToggleFeatureFlag: (key: keyof DesktopFeatureFlags) => void;
   onBack: () => void;
 }
@@ -736,6 +770,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   canExtractEarthMap = false,
   telemetryToken = "",
   portalUrl = "https://portal.truckers.jp",
+  portStatus = null,
+  inCabConfig = null,
+  windowDisplayConfig = null,
+  monitors = [],
+  ignitionPowerMode = "always_on",
+  ignitionOffBehavior = "blackout",
+  ignitionShutdownDelaySec = 5,
   onEnterAcademyTestMode,
   onToggleSmartAuto,
   onToggleVoice,
@@ -743,9 +784,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeDrivingPattern,
   onUpdateOverlay,
   onToggleCompanion,
+  onToggleCompanionPin,
+  onRebindTelemetryPort,
+  onUpdateInCabConfig,
+  onOpenInCabPlacement,
+  onRefreshMonitors,
+  onUpdateWindowDisplay,
+  onSaveWindowPreset,
+  onApplyWindowPreset,
+  onDeleteWindowPreset,
+  onResetWindowNormal,
+  onChangeIgnitionSettings,
   onToggleFeatureFlag,
   onBack,
 }) => {
+  const [portInput, setPortInput] = useState<string>(
+    String(portStatus?.preferredPort ?? portStatus?.activePort ?? 3001)
+  );
+  const [presetName, setPresetName] = useState<string>("");
+  const [copiedUrl, setCopiedUrl] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (portStatus?.preferredPort) {
+      setPortInput(String(portStatus.preferredPort));
+    }
+  }, [portStatus?.preferredPort]);
+
+  const handleCopyCompanionUrl = async () => {
+    if (!companionInfo?.url) return;
+    try {
+      await navigator.clipboard.writeText(companionInfo.url);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleApplyPort = () => {
+    const parsed = Number.parseInt(portInput, 10);
+    if (Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65535) {
+      onRebindTelemetryPort?.(parsed);
+    }
+  };
+
   return (
     <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between overflow-hidden min-h-0">
       <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center text-white font-bold text-lg shrink-0">
@@ -895,6 +977,473 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
         </div>
+
+        {/* Advanced: Port / In-Cab 3D / Dedicated Display / Ignition Power */}
+        {(onRebindTelemetryPort || onUpdateInCabConfig || onUpdateWindowDisplay || onChangeIgnitionSettings) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {onRebindTelemetryPort && (
+              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
+                <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+                  <span className="font-bold text-[#64c4ed]">
+                    ローカル受信ポート設定
+                  </span>
+                  {portStatus && (
+                    <span
+                      className={`text-[10px] font-mono font-bold ${
+                        portStatus.fallbackActive
+                          ? "text-amber-300"
+                          : portStatus.running
+                          ? "text-[#4ee05c]"
+                          : "text-red-400"
+                      }`}
+                    >
+                      使用中: {portStatus.activePort}
+                      {portStatus.fallbackActive ? " (自動回避)" : ""}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={portInput}
+                    onChange={(e) => setPortInput(e.target.value)}
+                    aria-label="優先テレメトリ受信ポート"
+                    className="w-24 bg-[#0e101c] border border-[#2a2e45] px-2 py-1 font-mono text-white rounded-[2px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleApplyPort}
+                    className="px-2.5 py-1 bg-[#3ca4d4] hover:bg-[#4eb4e4] text-white font-bold rounded-[2px]"
+                  >
+                    再バインド適用
+                  </button>
+                </div>
+                <p className="text-[10px] text-zinc-400 leading-snug">
+                  3001 が他ツールで使用中の場合は 39101〜39120 へ自動で切り替わり、ゲーム内プラグイン INI も自動更新されます。
+                </p>
+              </div>
+            )}
+
+            {onChangeIgnitionSettings && (
+              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
+                <div className="flex items-center gap-1.5 font-bold text-[#64c4ed] border-b border-[#2a2e45] pb-1">
+                  <Power className="w-3.5 h-3.5" />
+                  <span>エンジン始動（電源投入）連動</span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {(
+                    [
+                      { id: "always_on", label: "常時起動" },
+                      { id: "electric", label: "ACC電源連動" },
+                      { id: "engine", label: "エンジン連動" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onChangeIgnitionSettings({
+                          mode: opt.id,
+                          offBehavior: ignitionOffBehavior,
+                          shutdownDelaySec: ignitionShutdownDelaySec,
+                        })
+                      }
+                      className={`px-2 py-1 text-[10px] font-bold rounded-[2px] border ${
+                        ignitionPowerMode === opt.id
+                          ? "bg-[#ff1155] border-[#ff1155] text-white"
+                          : "bg-[#0e101c] border-[#2a2e45] text-zinc-300"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {ignitionPowerMode !== "always_on" && (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-zinc-300">OFF時動作</span>
+                      <div className="flex gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeIgnitionSettings({
+                              mode: ignitionPowerMode,
+                              offBehavior: "blackout",
+                              shutdownDelaySec: ignitionShutdownDelaySec,
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded-[2px] font-bold ${
+                            ignitionOffBehavior === "blackout"
+                              ? "bg-[#3ca4d4] text-white"
+                              : "bg-[#2d2f45] text-zinc-300"
+                          }`}
+                        >
+                          画面消灯
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeIgnitionSettings({
+                              mode: ignitionPowerMode,
+                              offBehavior: "hide_window",
+                              shutdownDelaySec: ignitionShutdownDelaySec,
+                            })
+                          }
+                          className={`px-2 py-0.5 rounded-[2px] font-bold ${
+                            ignitionOffBehavior === "hide_window"
+                              ? "bg-[#3ca4d4] text-white"
+                              : "bg-[#2d2f45] text-zinc-300"
+                          }`}
+                        >
+                          非表示
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 text-[10px]">
+                      <span className="text-zinc-300 shrink-0">停止猶予</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={30}
+                        value={ignitionShutdownDelaySec}
+                        onChange={(e) =>
+                          onChangeIgnitionSettings({
+                            mode: ignitionPowerMode,
+                            offBehavior: ignitionOffBehavior,
+                            shutdownDelaySec: Number(e.target.value),
+                          })
+                        }
+                        className="flex-1 accent-[#ff1155]"
+                      />
+                      <span className="font-mono tabular-nums w-8 text-right">
+                        {ignitionShutdownDelaySec}秒
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {onUpdateInCabConfig && inCabConfig && (
+          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
+            <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+              <span className="font-bold text-[#64c4ed]">
+                インキャブ 3D 直接表示・操作モード（追加ソフト不要）
+              </span>
+              <div className="flex items-center gap-1.5">
+                {inCabConfig.enabled && onOpenInCabPlacement && (
+                  <button
+                    type="button"
+                    onClick={onOpenInCabPlacement}
+                    className="px-2 py-0.5 bg-[#ff1155] hover:bg-[#e00e4b] text-white text-[10px] font-bold rounded-[2px]"
+                  >
+                    配置調整を開く ({inCabConfig.placement_mode_hotkey || "F9"})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateInCabConfig({
+                      ...inCabConfig,
+                      enabled: !inCabConfig.enabled,
+                    })
+                  }
+                  className={`px-2.5 py-0.5 font-bold rounded-[2px] ${
+                    inCabConfig.enabled
+                      ? "bg-[#3ca4d4] text-white"
+                      : "bg-[#2d2f45] text-zinc-300"
+                  }`}
+                >
+                  {inCabConfig.enabled ? "有効" : "無効"}
+                </button>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2 text-[10px]">
+              <label className="space-y-0.5">
+                <span className="text-zinc-400">表示切替キー</span>
+                <input
+                  type="text"
+                  value={inCabConfig.toggle_visible_hotkey}
+                  onChange={(e) =>
+                    onUpdateInCabConfig({
+                      ...inCabConfig,
+                      toggle_visible_hotkey: e.target.value,
+                    })
+                  }
+                  placeholder="F8 / none"
+                  className="w-full bg-[#0e101c] border border-[#2a2e45] px-1.5 py-1 font-mono text-white rounded-[2px]"
+                />
+              </label>
+              <label className="space-y-0.5">
+                <span className="text-zinc-400">配置調整キー</span>
+                <input
+                  type="text"
+                  value={inCabConfig.placement_mode_hotkey}
+                  onChange={(e) =>
+                    onUpdateInCabConfig({
+                      ...inCabConfig,
+                      placement_mode_hotkey: e.target.value,
+                    })
+                  }
+                  placeholder="F9 / none"
+                  className="w-full bg-[#0e101c] border border-[#2a2e45] px-1.5 py-1 font-mono text-white rounded-[2px]"
+                />
+              </label>
+              <label className="space-y-0.5">
+                <span className="text-zinc-400">タッチ操作切替キー</span>
+                <input
+                  type="text"
+                  value={inCabConfig.interact_hotkey}
+                  onChange={(e) =>
+                    onUpdateInCabConfig({
+                      ...inCabConfig,
+                      interact_hotkey: e.target.value,
+                    })
+                  }
+                  placeholder="Ctrl+1 / none"
+                  className="w-full bg-[#0e101c] border border-[#2a2e45] px-1.5 py-1 font-mono text-white rounded-[2px]"
+                />
+              </label>
+            </div>
+            <p className="text-[10px] text-zinc-400 leading-snug">
+              枠なし全画面 ETS2/ATS の純正ナビ位置へ立体配置し、車種ごとに自動記憶します。キーを none にすると無効化できます。
+            </p>
+          </div>
+        )}
+
+        {onUpdateWindowDisplay && windowDisplayConfig && (
+          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
+            <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+              <span className="font-bold text-[#64c4ed] inline-flex items-center gap-1.5">
+                <Monitor className="w-3.5 h-3.5" />
+                <span>専用ディスプレイ・ウィンドウ固定（実機ナビ向け）</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                {onRefreshMonitors && (
+                  <button
+                    type="button"
+                    onClick={onRefreshMonitors}
+                    className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-200 text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>再取得</span>
+                  </button>
+                )}
+                {onResetWindowNormal && (
+                  <button
+                    type="button"
+                    onClick={onResetWindowNormal}
+                    className="px-2 py-0.5 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>通常復帰</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <label className="flex items-center gap-1.5">
+                <span className="text-zinc-300">表示モニター</span>
+                <select
+                  value={windowDisplayConfig.targetMonitorName ?? ""}
+                  onChange={(e) =>
+                    onUpdateWindowDisplay({
+                      ...windowDisplayConfig,
+                      targetMonitorName: e.target.value || null,
+                    })
+                  }
+                  className="bg-[#0e101c] border border-[#2a2e45] px-2 py-1 text-white rounded-[2px]"
+                >
+                  <option value="">プライマリモニター</option>
+                  {monitors.map((m) => (
+                    <option key={`${m.name}-${m.x}-${m.y}`} value={m.name}>
+                      {m.name} ({m.width}x{m.height}){m.isPrimary ? " [主]" : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateWindowDisplay({
+                    ...windowDisplayConfig,
+                    alwaysFullscreen: !windowDisplayConfig.alwaysFullscreen,
+                  })
+                }
+                className={`px-2 py-1 border font-bold rounded-[2px] ${
+                  windowDisplayConfig.alwaysFullscreen
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                常時フルスクリーン {windowDisplayConfig.alwaysFullscreen ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateWindowDisplay({
+                    ...windowDisplayConfig,
+                    windowLocked: !windowDisplayConfig.windowLocked,
+                  })
+                }
+                className={`px-2 py-1 border font-bold rounded-[2px] inline-flex items-center justify-center gap-1 ${
+                  windowDisplayConfig.windowLocked
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                <Lock className="w-3 h-3" />
+                <span>位置固定 {windowDisplayConfig.windowLocked ? "ON" : "OFF"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateWindowDisplay({
+                    ...windowDisplayConfig,
+                    borderlessFixed: !windowDisplayConfig.borderlessFixed,
+                  })
+                }
+                className={`px-2 py-1 border font-bold rounded-[2px] ${
+                  windowDisplayConfig.borderlessFixed
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                枠なし固定 {windowDisplayConfig.borderlessFixed ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateWindowDisplay({
+                    ...windowDisplayConfig,
+                    alwaysOnTop: !windowDisplayConfig.alwaysOnTop,
+                  })
+                }
+                className={`px-2 py-1 border font-bold rounded-[2px] ${
+                  windowDisplayConfig.alwaysOnTop
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                最前面固定 {windowDisplayConfig.alwaysOnTop ? "ON" : "OFF"}
+              </button>
+            </div>
+
+            {onSaveWindowPreset && (
+              <div className="space-y-1.5 pt-1 border-t border-[#2a2e45]">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={presetName}
+                    onChange={(e) => setPresetName(e.target.value)}
+                    placeholder="プリセット名（例: 実機ナビ全画面）"
+                    className="flex-1 bg-[#0e101c] border border-[#2a2e45] px-2 py-1 text-[11px] text-white rounded-[2px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (presetName.trim()) {
+                        onSaveWindowPreset(presetName.trim());
+                        setPresetName("");
+                      }
+                    }}
+                    className="px-2.5 py-1 bg-[#3ca4d4] hover:bg-[#4eb4e4] text-white text-[10px] font-bold rounded-[2px]"
+                  >
+                    現在配置を保存
+                  </button>
+                </div>
+                {windowDisplayConfig.layoutPresets.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {windowDisplayConfig.layoutPresets.map((p) => (
+                      <div
+                        key={p.id}
+                        className="inline-flex items-center gap-1 bg-[#0e101c] border border-[#2a2e45] px-2 py-0.5 rounded-[2px] text-[10px]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onApplyWindowPreset?.(p.id)}
+                          className="text-sky-300 hover:text-white font-bold"
+                        >
+                          {p.name}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`${p.name}を削除`}
+                          onClick={() => onDeleteWindowPreset?.(p.id)}
+                          className="text-zinc-500 hover:text-red-400"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <p className="text-[10px] text-zinc-400">
+              脱出キー: <span className="font-mono text-zinc-200">F11</span> フルスクリーン切替 /{" "}
+              <span className="font-mono text-zinc-200">Ctrl+Shift+L</span> 固定解除 / トレイ「通常ウィンドウに戻す」
+            </p>
+          </div>
+        )}
+
+        {featureFlags.feat_lan_companion && companionInfo?.running && companionInfo.url && (
+          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 flex items-center gap-3">
+            <QrCodeSvg value={companionInfo.url} size={96} />
+            <div className="flex-1 min-w-0 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-[#64c4ed] inline-flex items-center gap-1.5">
+                  <Smartphone className="w-3.5 h-3.5" />
+                  <span>スマホ・タブレット完全ミラー配信中</span>
+                </span>
+                <span className="text-[10px] font-mono text-emerald-300">
+                  接続中: {companionInfo.connectedClients ?? 0}/8台
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <code className="px-2 py-0.5 bg-[#0e101c] border border-[#2a2e45] text-[11px] text-white truncate">
+                  {companionInfo.url}
+                </code>
+                <button
+                  type="button"
+                  onClick={handleCopyCompanionUrl}
+                  className="px-2 py-0.5 bg-[#3ca4d4] hover:bg-[#4eb4e4] text-white text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1 shrink-0"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedUrl ? "コピー済" : "コピー"}</span>
+                </button>
+              </div>
+              {onToggleCompanionPin && (
+                <div className="flex items-center gap-2 text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => onToggleCompanionPin(!companionInfo.pinEnabled)}
+                    className={`px-2 py-0.5 rounded-[2px] font-bold ${
+                      companionInfo.pinEnabled
+                        ? "bg-[#ff1155] text-white"
+                        : "bg-[#2d2f45] text-zinc-300"
+                    }`}
+                  >
+                    4桁PIN保護 {companionInfo.pinEnabled ? "ON" : "OFF"}
+                  </button>
+                  {companionInfo.pinEnabled && companionInfo.pinCode && (
+                    <span className="font-mono text-amber-300 font-bold tracking-widest">
+                      PIN: {companionInfo.pinCode}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         <div className="bg-[#151828] border border-[#2a2e45] p-2.5">
           <div className="font-bold text-[#64c4ed] mb-2">

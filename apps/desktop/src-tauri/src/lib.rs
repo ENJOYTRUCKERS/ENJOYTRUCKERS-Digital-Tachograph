@@ -1,4 +1,5 @@
 pub mod academy_exam;
+pub mod auto_updater;
 pub mod city_extractor;
 pub mod companion_server;
 pub mod dashcam;
@@ -10,7 +11,9 @@ pub mod plugin_manager;
 pub mod recorder;
 pub mod safety_analyzer;
 pub mod telemetry;
+pub mod window_mode;
 
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +29,45 @@ use telemetry::{
     now_unix_secs, read_app_config, unix_secs_to_iso8601, write_app_config, AppConfig, RoadType,
     TelemetryData, WorkState, WorkStatus, WorkType, PORTAL_BASE_URL,
 };
+
+pub const DEFAULT_TELEMETRY_PORT: u16 = 3001;
+pub const TELEMETRY_FALLBACK_START: u16 = 39101;
+pub const TELEMETRY_FALLBACK_END: u16 = 39120;
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryPortStatus {
+    pub active_port: u16,
+    pub preferred_port: u16,
+    pub fallback_active: bool,
+    pub running: bool,
+    pub bind_error: Option<String>,
+}
+
+pub fn bind_telemetry_server(preferred: u16) -> Result<(tiny_http::Server, u16, bool), String> {
+    let primary = if preferred >= 1024 {
+        preferred
+    } else {
+        DEFAULT_TELEMETRY_PORT
+    };
+    if let Ok(srv) = tiny_http::Server::http(format!("127.0.0.1:{}", primary)) {
+        return Ok((srv, primary, false));
+    }
+    let mut last_err = String::new();
+    for port in TELEMETRY_FALLBACK_START..=TELEMETRY_FALLBACK_END {
+        if port == primary {
+            continue;
+        }
+        match tiny_http::Server::http(format!("127.0.0.1:{}", port)) {
+            Ok(srv) => return Ok((srv, port, true)),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!(
+        "ローカルテレメトリポート ({} および {}..={}) の確保に失敗しました: {}",
+        primary, TELEMETRY_FALLBACK_START, TELEMETRY_FALLBACK_END, last_err
+    ))
+}
 
 /// # ロック取得順序 (デッドロック防止)
 ///
@@ -49,6 +91,12 @@ pub struct AppState {
     pub prev_sim_time: Mutex<f64>,
     pub last_gameplay_seq: Mutex<u64>,
     pub last_smart_proposal_unix: Mutex<u64>,
+    pub active_telemetry_port: Arc<AtomicU16>,
+    pub preferred_telemetry_port: Arc<AtomicU16>,
+    pub telemetry_port_fallback: Arc<AtomicBool>,
+    pub telemetry_listener_running: Arc<AtomicBool>,
+    pub telemetry_bind_error: Arc<Mutex<Option<String>>>,
+    pub telemetry_listener_stop: Arc<AtomicBool>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -411,14 +459,123 @@ fn get_config(app: AppHandle) -> AppConfig {
     read_app_config(&app)
 }
 
+fn build_telemetry_port_status(state: &AppState) -> TelemetryPortStatus {
+    TelemetryPortStatus {
+        active_port: state.active_telemetry_port.load(Ordering::Relaxed),
+        preferred_port: state.preferred_telemetry_port.load(Ordering::Relaxed),
+        fallback_active: state.telemetry_port_fallback.load(Ordering::Relaxed),
+        running: state.telemetry_listener_running.load(Ordering::Relaxed),
+        bind_error: state
+            .telemetry_bind_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+    }
+}
+
 #[tauri::command]
-fn set_config(token: String, app: AppHandle) -> Result<(), String> {
+fn get_telemetry_port_status(state: State<'_, AppState>) -> TelemetryPortStatus {
+    build_telemetry_port_status(&state)
+}
+
+#[tauri::command]
+fn rebind_telemetry_port(
+    port: u16,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<TelemetryPortStatus, String> {
+    if port < 1024 {
+        return Err("ポート番号は 1024〜65535 の範囲で指定してください。".to_string());
+    }
+
+    // Stop the previous listener cleanly before binding the new port
+    state.telemetry_listener_stop.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(300));
+
+    let next_stop = Arc::new(AtomicBool::new(false));
+    let (server, bound_port, fallback_used) = match bind_telemetry_server(port) {
+        Ok(v) => v,
+        Err(e) => {
+            state.telemetry_listener_running.store(false, Ordering::SeqCst);
+            if let Ok(mut g) = state.telemetry_bind_error.lock() {
+                *g = Some(e.clone());
+            }
+            let status = build_telemetry_port_status(&state);
+            let _ = app.emit("telemetry_port_status", &status);
+            return Err(e);
+        }
+    };
+
+    let mut cfg = read_app_config(&app);
+    cfg.preferred_telemetry_port = port;
+    write_app_config(&app, &cfg)?;
+
+    state.preferred_telemetry_port.store(port, Ordering::Relaxed);
+    state.active_telemetry_port.store(bound_port, Ordering::Relaxed);
+    state.telemetry_port_fallback.store(fallback_used, Ordering::Relaxed);
+    state.telemetry_listener_running.store(true, Ordering::SeqCst);
+    if let Ok(mut g) = state.telemetry_bind_error.lock() {
+        *g = None;
+    }
+
+    // Replace stop signal flag by resetting the shared flag for the new listener
+    state.telemetry_listener_stop.store(false, Ordering::SeqCst);
+    let _ = next_stop;
+
+    let status = build_telemetry_port_status(&state);
+    spawn_telemetry_listener(
+        app.clone(),
+        server,
+        Arc::clone(&state.telemetry),
+        Arc::clone(&state.work_state),
+        Arc::clone(&state.safety),
+        Arc::clone(&state.recorder),
+        Arc::clone(&state.academy_recorder),
+        Arc::clone(&state.active_telemetry_port),
+        Arc::clone(&state.telemetry_listener_running),
+        Arc::clone(&state.telemetry_listener_stop),
+    );
+
+    let tok = cfg.telemetry_token.clone();
+    let app_clone = app.clone();
+    thread::spawn(move || {
+        let _ = fix_plugin_config(&app_clone, &tok, bound_port);
+    });
+
+    let _ = app.emit("telemetry_port_status", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+fn set_window_power_visibility(app: AppHandle, visible: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+    if visible {
+        let wcfg = app
+            .state::<window_mode::WindowModeManager>()
+            .config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let _ = window.show();
+        let _ = window_mode::apply_window_display_config(&app, &wcfg);
+        let _ = app.emit("window_shown", ());
+    } else {
+        let _ = window.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_config(token: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut config = read_app_config(&app);
     config.telemetry_token = token.clone();
     write_app_config(&app, &config)?;
 
+    let port = state.active_telemetry_port.load(Ordering::Relaxed);
     thread::spawn(move || {
-        update_plugin_token(&token);
+        update_plugin_token(&token, port);
     });
 
     Ok(())
@@ -497,6 +654,276 @@ fn g_event_to_recorder_entry(ev: &DetectedGEvent, data: &TelemetryData) -> Tacho
     }
 }
 
+fn spawn_telemetry_listener(
+    app_handle: AppHandle,
+    server: tiny_http::Server,
+    server_telemetry: Arc<Mutex<TelemetryData>>,
+    server_work_state: Arc<Mutex<WorkState>>,
+    server_safety: Arc<Mutex<SafetyAnalyzer>>,
+    server_recorder: Arc<Mutex<SessionRecorder>>,
+    server_academy_recorder: Arc<Mutex<AcademyExamRecorder>>,
+    active_port_arc: Arc<AtomicU16>,
+    running_arc: Arc<AtomicBool>,
+    stop_arc: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        running_arc.store(true, Ordering::SeqCst);
+        loop {
+            if stop_arc.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut request = match server.recv_timeout(Duration::from_millis(250)) {
+                Ok(Some(req)) => req,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("Telemetry listener error: {}", e);
+                    if stop_arc.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+
+            let url = request.url().to_string();
+
+            if url.starts_with("/auth/callback") {
+                let mut found_token: Option<String> = None;
+                if let Some(query) = url.split('?').nth(1) {
+                    for pair in query.split('&') {
+                        let mut kv = pair.split('=');
+                        if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
+                            if k == "token" && !v.is_empty() {
+                                found_token = Some(v.to_string());
+                            }
+                        }
+                    }
+                }
+
+                if let Some(token) = found_token {
+                    let mut cfg = read_app_config(&app_handle);
+                    cfg.telemetry_token = token.clone();
+                    let _ = write_app_config(&app_handle, &cfg);
+
+                    let token_clone = token.clone();
+                    let bound_port = active_port_arc.load(Ordering::Relaxed);
+                    thread::spawn(move || {
+                        update_plugin_token(&token_clone, bound_port);
+                    });
+
+                    let _ = app_handle.emit("auth_success", token);
+
+                    if let Some(window) = app_handle.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+
+                    let html = "<html><head><meta charset='utf-8'><title>認証完了</title></head><body style='background:#09090b;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'><div style='text-align:center;'><h2 style='color:#10b981;'>ENJOYTRUCKERS デジタコ連携が完了しました</h2><p style='color:#a1a1aa;'>このタブを閉じてアプリにお戻りください。</p><script>setTimeout(()=>window.close(), 1500);</script></div></body></html>";
+                    let header = tiny_http::Header::from_bytes(
+                        &b"Content-Type"[..],
+                        &b"text/html; charset=utf-8"[..],
+                    )
+                    .unwrap();
+                    let response = tiny_http::Response::from_string(html).with_header(header);
+                    let _ = request.respond(response);
+                    continue;
+                }
+            }
+
+            let mut content = String::new();
+            if request.as_reader().read_to_string(&mut content).is_ok() {
+                if let Ok(mut parsed) = serde_json::from_str::<TelemetryData>(&content) {
+                    let now_secs = now_unix_secs();
+                    parsed.timestamp = now_secs;
+
+                    let state = app_handle.state::<AppState>();
+
+                    let (jump_or_pause, new_gameplay_events) = {
+                        let mut prev_paused = state
+                            .prev_paused
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or(false);
+                        let mut prev_sim = state
+                            .prev_sim_time
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or(0.0);
+                        let mut last_seq = state
+                            .last_gameplay_seq
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or(0);
+
+                        let sim_jump =
+                            prev_sim > 0.0 && (parsed.simulation_time - prev_sim).abs() > 3.5;
+                        let pause_transition = parsed.paused != prev_paused;
+                        let has_ferry_or_load_ev = parsed.events.iter().any(|ev| {
+                            ev.seq > last_seq
+                                && (ev.id.contains("ferry")
+                                    || ev.id.contains("train")
+                                    || ev.id.contains("job"))
+                        });
+
+                        let mut fresh_events = Vec::new();
+                        for ev in &parsed.events {
+                            if ev.seq > last_seq {
+                                fresh_events.push(ev.clone());
+                                if ev.seq > last_seq {
+                                    last_seq = ev.seq;
+                                }
+                            }
+                        }
+
+                        prev_paused = parsed.paused;
+                        prev_sim = parsed.simulation_time;
+
+                        if let Ok(mut g) = state.prev_paused.lock() {
+                            *g = prev_paused;
+                        }
+                        if let Ok(mut g) = state.prev_sim_time.lock() {
+                            *g = prev_sim;
+                        }
+                        if let Ok(mut g) = state.last_gameplay_seq.lock() {
+                            *g = last_seq;
+                        }
+
+                        (
+                            sim_jump || pause_transition || has_ferry_or_load_ev,
+                            fresh_events,
+                        )
+                    };
+
+                    if let Ok(mut lock) = server_telemetry.lock() {
+                        *lock = parsed.clone();
+                    }
+
+                    if let Ok(mut ac_rec) = server_academy_recorder.lock() {
+                        if ac_rec.active {
+                            ac_rec.on_telemetry_sample(&parsed);
+                        }
+                    }
+
+                    let mut detected_g_events: Vec<DetectedGEvent> = Vec::new();
+                    let mut recorder_g_entries: Vec<TachographEventEntry> = Vec::new();
+                    let mut ws_updated: Option<WorkState> = None;
+                    let mut smart_proposal: Option<SmartWorkProposal> = None;
+
+                    {
+                        let mut ws = match server_work_state.lock() {
+                            Ok(g) => g,
+                            Err(_) => continue,
+                        };
+
+                        if parsed.cargo_loaded && !ws.is_loaded {
+                            ws.is_loaded = true;
+                        }
+
+                        if ws.status != WorkStatus::Idle {
+                            if ws.start_odometer == 0.0 && parsed.odometer > 0.0 {
+                                ws.start_odometer = parsed.odometer;
+                            }
+                            if parsed.speed > ws.max_speed {
+                                ws.max_speed = parsed.speed;
+                            }
+
+                            if let Ok(mut safety) = server_safety.lock() {
+                                if jump_or_pause {
+                                    safety.notify_teleported_or_paused(parsed.simulation_time);
+                                }
+                                let gevs = safety.on_20hz_sample(
+                                    parsed.simulation_time,
+                                    parsed.paused,
+                                    parsed.speed,
+                                    parsed.speed_limit,
+                                    parsed.x,
+                                    parsed.z,
+                                    parsed.g_lateral,
+                                    parsed.g_vertical,
+                                    parsed.g_longitudinal,
+                                );
+                                for gev in gevs {
+                                    recorder_g_entries
+                                        .push(g_event_to_recorder_entry(&gev, &parsed));
+                                    detected_g_events.push(gev);
+                                }
+                                sync_work_state_from_safety(&mut ws, &safety, parsed.odometer);
+                            }
+
+                            if !recorder_g_entries.is_empty() {
+                                if let Ok(mut rec) = server_recorder.lock() {
+                                    if rec.active {
+                                        for entry in &recorder_g_entries {
+                                            rec.push_event(&app_handle, entry.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            ws_updated = Some(ws.clone());
+                        }
+
+                        for gev in &new_gameplay_events {
+                            if gev.id.contains("ferry") {
+                                smart_proposal = Some(SmartWorkProposal {
+                                    suggested_work_type: "ferry".to_string(),
+                                    reason: "フェリー乗船を検知しました".to_string(),
+                                    auto_applied: ws.is_smart_auto_mode,
+                                });
+                            } else if gev.id.contains("train") {
+                                smart_proposal = Some(SmartWorkProposal {
+                                    suggested_work_type: "train".to_string(),
+                                    reason: "ユーロトンネル・鉄道乗車を検知しました".to_string(),
+                                    auto_applied: ws.is_smart_auto_mode,
+                                });
+                            } else if gev.id.contains("job.delivered") {
+                                smart_proposal = Some(SmartWorkProposal {
+                                    suggested_work_type: "unloading".to_string(),
+                                    reason: "配送完了（荷卸）を検知しました".to_string(),
+                                    auto_applied: ws.is_smart_auto_mode,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(ref prop) = smart_proposal {
+                        let should_emit = {
+                            if let Ok(mut last_p) = state.last_smart_proposal_unix.lock() {
+                                if now_secs.saturating_sub(*last_p) >= 10 {
+                                    *last_p = now_secs;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if should_emit {
+                            if prop.auto_applied {
+                                let wt = WorkType::from_str_lossy(&prop.suggested_work_type);
+                                let _ = apply_work_transition(&app_handle, &state, wt);
+                            }
+                            let _ = app_handle.emit("smart_work_proposal", prop);
+                        }
+                    }
+
+                    let _ = app_handle.emit("telemetry_update", &parsed);
+                    for gev in &detected_g_events {
+                        let _ = app_handle.emit("tachograph_g_event", gev);
+                    }
+                    if let Some(ref ws_snap) = ws_updated {
+                        let _ = app_handle.emit("work_state_update", ws_snap);
+                    }
+                }
+            }
+
+            let response = tiny_http::Response::from_string("OK");
+            let _ = request.respond(response);
+        }
+        running_arc.store(false, Ordering::SeqCst);
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let telemetry_data = Arc::new(Mutex::new(TelemetryData::default()));
@@ -521,11 +948,30 @@ pub fn run() {
         Arc::clone(&work_state_data),
     );
     let overlay_manager = overlay::OverlayManager::default();
+    let window_mode_manager = window_mode::WindowModeManager::default();
     let hotkey_overlay_state = Arc::clone(&overlay_manager.state);
+    let hotkey_in_cab_cfg = Arc::clone(&overlay_manager.in_cab_config);
+    let hotkey_in_cab_rt = Arc::clone(&overlay_manager.in_cab_runtime);
+
+    let active_tel_port = Arc::new(AtomicU16::new(DEFAULT_TELEMETRY_PORT));
+    let preferred_tel_port = Arc::new(AtomicU16::new(DEFAULT_TELEMETRY_PORT));
+    let tel_port_fallback = Arc::new(AtomicBool::new(false));
+    let tel_listener_running = Arc::new(AtomicBool::new(false));
+    let tel_bind_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let tel_listener_stop = Arc::new(AtomicBool::new(false));
+
+    let setup_active_port = Arc::clone(&active_tel_port);
+    let setup_preferred_port = Arc::clone(&preferred_tel_port);
+    let setup_fallback = Arc::clone(&tel_port_fallback);
+    let setup_running = Arc::clone(&tel_listener_running);
+    let setup_bind_err = Arc::clone(&tel_bind_error);
+    let setup_stop = Arc::clone(&tel_listener_stop);
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            app.state::<auto_updater::AutoUpdaterManager>()
+                .record_user_activity();
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.set_focus();
@@ -535,6 +981,8 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init());
 
+    let self_updater_enabled =
+        !cfg!(feature = "store") && !plugin_manager::is_store_distribution();
     #[cfg(not(feature = "store"))]
     if !plugin_manager::is_store_distribution() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
@@ -557,29 +1005,73 @@ pub fn run() {
             prev_sim_time: Mutex::new(0.0),
             last_gameplay_seq: Mutex::new(0),
             last_smart_proposal_unix: Mutex::new(0),
+            active_telemetry_port: active_tel_port,
+            preferred_telemetry_port: preferred_tel_port,
+            telemetry_port_fallback: tel_port_fallback,
+            telemetry_listener_running: tel_listener_running,
+            telemetry_bind_error: tel_bind_error,
+            telemetry_listener_stop: tel_listener_stop,
         })
         .manage(overlay_manager)
+        .manage(window_mode_manager)
         .manage(companion_manager)
         .manage(game_audio::GameAudioManager::default())
         .manage(native_capture::NativeCaptureManager::default())
+        .manage(auto_updater::AutoUpdaterManager::new(
+            env!("CARGO_PKG_VERSION").to_string(),
+            self_updater_enabled,
+        ))
         .setup(move |app| {
             let args: Vec<String> = std::env::args().collect();
-            if args.contains(&"--minimized".to_string()) {
+            let start_minimized = args.contains(&"--minimized".to_string())
+                || auto_updater::consume_restore_hidden_marker(&app.handle());
+            if start_minimized {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
                 }
             }
 
             let show_i = MenuItem::with_id(app, "show", "デジタコを表示", true, None::<&str>)?;
-            let overlay_i = MenuItem::with_id(
+            let manual_power_i = MenuItem::with_id(
                 app,
-                "toggle_overlay",
-                "オーバーレイ透過切替 (Alt+D)",
+                "manual_power_on",
+                "手動電源ON（設定を開く）",
+                true,
+                None::<&str>,
+            )?;
+            let overlay_mode_i = MenuItem::with_id(
+                app,
+                "toggle_overlay_mode",
+                "透過オーバーレイ切替",
+                true,
+                None::<&str>,
+            )?;
+            let overlay_ct_i = MenuItem::with_id(
+                app,
+                "toggle_click_through",
+                "クリック透過切替 (Alt+D / Ctrl+1)",
+                true,
+                None::<&str>,
+            )?;
+            let reset_win_i = MenuItem::with_id(
+                app,
+                "reset_window_normal",
+                "通常ウィンドウに戻す（緊急復帰）",
                 true,
                 None::<&str>,
             )?;
             let quit_i = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_i, &overlay_i, &quit_i])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_i,
+                    &manual_power_i,
+                    &overlay_mode_i,
+                    &overlay_ct_i,
+                    &reset_win_i,
+                    &quit_i,
+                ],
+            )?;
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -590,26 +1082,29 @@ pub fn run() {
                         app.exit(0);
                     }
                     "show" => {
+                        app.state::<auto_updater::AutoUpdaterManager>()
+                            .record_user_activity();
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.set_focus();
                             let _ = app.emit("window_shown", ());
                         }
                     }
-                    "toggle_overlay" => {
-                        let ov_state = app.state::<overlay::OverlayManager>();
-                        let next = {
-                            let mut guard = ov_state.state.lock().unwrap();
-                            if !guard.enabled {
-                                guard.enabled = true;
-                                guard.always_on_top = true;
-                                guard.click_through = true;
-                            } else {
-                                guard.click_through = !guard.click_through;
-                            }
-                            guard.clone()
-                        };
-                        let _ = overlay::apply_overlay_to_window(app, &next);
+                    "manual_power_on" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                        let _ = app.emit("manual_power_override", true);
+                    }
+                    "toggle_overlay_mode" => {
+                        let _ = overlay::toggle_overlay_mode_internal(app);
+                    }
+                    "toggle_click_through" => {
+                        let _ = overlay::toggle_click_through_internal(app);
+                    }
+                    "reset_window_normal" => {
+                        let _ = overlay::reset_window_to_normal_internal(app);
                     }
                     _ => {}
                 })
@@ -621,6 +1116,8 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
+                        app.state::<auto_updater::AutoUpdaterManager>()
+                            .record_user_activity();
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.set_focus();
@@ -632,6 +1129,37 @@ pub fn run() {
 
             let init_cfg = read_app_config(&app.handle());
             let init_token = init_cfg.telemetry_token.clone();
+
+            // Load persisted overlay / in-cab / window display settings
+            {
+                let ov_mgr = app.state::<overlay::OverlayManager>();
+                if let Ok(mut g) = ov_mgr.state.lock() {
+                    g.opacity = init_cfg.overlay_opacity.clamp(0.25, 1.0);
+                    if init_cfg.in_cab.enabled {
+                        g.enabled = true;
+                        g.always_on_top = true;
+                    }
+                }
+                if let Ok(mut g) = ov_mgr.in_cab_config.lock() {
+                    *g = init_cfg.in_cab.clone();
+                }
+
+                let wmgr = app.state::<window_mode::WindowModeManager>();
+                if let Ok(mut g) = wmgr.config.lock() {
+                    *g = init_cfg.window_display.clone();
+                }
+                if init_cfg.window_display.always_fullscreen
+                    || init_cfg.window_display.window_locked
+                    || init_cfg.window_display.borderless_fixed
+                    || init_cfg.window_display.target_monitor_name.is_some()
+                    || init_cfg.window_display.always_on_top
+                {
+                    let _ = window_mode::apply_window_display_config(
+                        &app.handle(),
+                        &init_cfg.window_display,
+                    );
+                }
+            }
 
             {
                 let app_state = app.state::<AppState>();
@@ -654,19 +1182,95 @@ pub fn run() {
 
             if init_cfg.lan_companion_enabled {
                 let comp = app.state::<companion_server::CompanionServerManager>();
+                comp.preferred_port
+                    .store(init_cfg.preferred_companion_port, Ordering::Relaxed);
+                comp.pin_enabled
+                    .store(init_cfg.companion_pin_enabled, Ordering::Relaxed);
+                if let Ok(mut g) = comp.pin_code.lock() {
+                    *g = init_cfg.companion_pin_code.clone();
+                }
                 let _ = companion_server::start_companion_loop(
                     app.handle().clone(),
                     Arc::clone(&comp.running),
+                    Arc::clone(&comp.active_port),
+                    Arc::clone(&comp.preferred_port),
+                    Arc::clone(&comp.fallback_active),
+                    Arc::clone(&comp.active_sse_clients),
+                    Arc::clone(&comp.pin_enabled),
+                    Arc::clone(&comp.pin_code),
+                    Arc::clone(&comp.valid_sessions),
                     Arc::clone(&comp.telemetry),
                     Arc::clone(&comp.work_state),
+                    Arc::clone(&comp.ui_state),
                 );
             }
 
-            overlay::spawn_alt_d_hotkey_listener(app.handle().clone(), hotkey_overlay_state);
+            overlay::spawn_alt_d_hotkey_listener(
+                app.handle().clone(),
+                hotkey_overlay_state,
+                hotkey_in_cab_cfg,
+                hotkey_in_cab_rt,
+            );
+
+            #[cfg(not(feature = "store"))]
+            if !plugin_manager::is_store_distribution() {
+                auto_updater::spawn_auto_updater_loop(app.handle().clone());
+            }
+
+            // Bind local telemetry HTTP receiver with automatic port fallback
+            let pref_port = init_cfg.preferred_telemetry_port;
+            setup_preferred_port.store(pref_port, Ordering::Relaxed);
+            let bound_port_for_startup = match bind_telemetry_server(pref_port) {
+                Ok((server, bound_port, fallback_used)) => {
+                    setup_active_port.store(bound_port, Ordering::Relaxed);
+                    setup_fallback.store(fallback_used, Ordering::Relaxed);
+                    setup_running.store(true, Ordering::SeqCst);
+                    if let Ok(mut g) = setup_bind_err.lock() {
+                        *g = None;
+                    }
+                    let status = TelemetryPortStatus {
+                        active_port: bound_port,
+                        preferred_port: pref_port,
+                        fallback_active: fallback_used,
+                        running: true,
+                        bind_error: None,
+                    };
+                    let _ = app.handle().emit("telemetry_port_status", &status);
+                    spawn_telemetry_listener(
+                        app.handle().clone(),
+                        server,
+                        server_telemetry,
+                        server_work_state,
+                        server_safety,
+                        server_recorder,
+                        server_academy_recorder,
+                        Arc::clone(&setup_active_port),
+                        Arc::clone(&setup_running),
+                        Arc::clone(&setup_stop),
+                    );
+                    bound_port
+                }
+                Err(e) => {
+                    eprintln!("Failed to bind local telemetry listener: {}", e);
+                    setup_running.store(false, Ordering::SeqCst);
+                    if let Ok(mut g) = setup_bind_err.lock() {
+                        *g = Some(e.clone());
+                    }
+                    let status = TelemetryPortStatus {
+                        active_port: pref_port,
+                        preferred_port: pref_port,
+                        fallback_active: false,
+                        running: false,
+                        bind_error: Some(e),
+                    };
+                    let _ = app.handle().emit("telemetry_port_status", &status);
+                    pref_port
+                }
+            };
 
             let startup_handle = app.handle().clone();
             thread::spawn(move || {
-                let _ = fix_plugin_config(&startup_handle, &init_token);
+                let _ = fix_plugin_config(&startup_handle, &init_token, bound_port_for_startup);
                 let (_flushed, remaining) = recorder::flush_pending_uploads(&startup_handle);
                 let state = startup_handle.state::<AppState>();
                 if let Ok(mut ws) = state.work_state.lock() {
@@ -813,278 +1417,30 @@ pub fn run() {
                 }
             });
 
-            // 127.0.0.1:3001 HTTP Receiver (OAuth callback + 20Hz C++ Plugin Telemetry)
-            let app_handle = app.handle().clone();
-            thread::spawn(move || {
-                let server = match tiny_http::Server::http("127.0.0.1:3001") {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!(
-                            "Failed to bind local telemetry listener on 127.0.0.1:3001: {}",
-                            e
-                        );
-                        return;
-                    }
-                };
-
-                for mut request in server.incoming_requests() {
-                    let url = request.url().to_string();
-
-                    if url.starts_with("/auth/callback") {
-                        let mut found_token: Option<String> = None;
-                        if let Some(query) = url.split('?').nth(1) {
-                            for pair in query.split('&') {
-                                let mut kv = pair.split('=');
-                                if let (Some(k), Some(v)) = (kv.next(), kv.next()) {
-                                    if k == "token" && !v.is_empty() {
-                                        found_token = Some(v.to_string());
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(token) = found_token {
-                            let mut cfg = read_app_config(&app_handle);
-                            cfg.telemetry_token = token.clone();
-                            let _ = write_app_config(&app_handle, &cfg);
-
-                            let token_clone = token.clone();
-                            thread::spawn(move || {
-                                update_plugin_token(&token_clone);
-                            });
-
-                            let _ = app_handle.emit("auth_success", token);
-
-                            if let Some(window) = app_handle.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-
-                            let html = "<html><head><meta charset='utf-8'><title>認証完了</title></head><body style='background:#09090b;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;'><div style='text-align:center;'><h2 style='color:#10b981;'>ENJOYTRUCKERS デジタコ連携が完了しました</h2><p style='color:#a1a1aa;'>このタブを閉じてアプリにお戻りください。</p><script>setTimeout(()=>window.close(), 1500);</script></div></body></html>";
-                            let header = tiny_http::Header::from_bytes(
-                                &b"Content-Type"[..],
-                                &b"text/html; charset=utf-8"[..],
-                            )
-                            .unwrap();
-                            let response =
-                                tiny_http::Response::from_string(html).with_header(header);
-                            let _ = request.respond(response);
-                            continue;
-                        }
-                    }
-
-                    let mut content = String::new();
-                    if request.as_reader().read_to_string(&mut content).is_ok() {
-                        if let Ok(mut parsed) = serde_json::from_str::<TelemetryData>(&content) {
-                            let now_secs = now_unix_secs();
-                            parsed.timestamp = now_secs;
-
-                            let state = app_handle.state::<AppState>();
-
-                            let (jump_or_pause, new_gameplay_events) = {
-                                let mut prev_paused = state
-                                    .prev_paused
-                                    .lock()
-                                    .map(|g| *g)
-                                    .unwrap_or(false);
-                                let mut prev_sim = state
-                                    .prev_sim_time
-                                    .lock()
-                                    .map(|g| *g)
-                                    .unwrap_or(0.0);
-                                let mut last_seq = state
-                                    .last_gameplay_seq
-                                    .lock()
-                                    .map(|g| *g)
-                                    .unwrap_or(0);
-
-                                let sim_jump = prev_sim > 0.0
-                                    && (parsed.simulation_time - prev_sim).abs() > 3.5;
-                                let pause_transition = parsed.paused != prev_paused;
-                                let has_ferry_or_load_ev = parsed.events.iter().any(|ev| {
-                                    ev.seq > last_seq
-                                        && (ev.id.contains("ferry")
-                                            || ev.id.contains("train")
-                                            || ev.id.contains("job"))
-                                });
-
-                                let mut fresh_events = Vec::new();
-                                for ev in &parsed.events {
-                                    if ev.seq > last_seq {
-                                        fresh_events.push(ev.clone());
-                                        if ev.seq > last_seq {
-                                            last_seq = ev.seq;
-                                        }
-                                    }
-                                }
-
-                                prev_paused = parsed.paused;
-                                prev_sim = parsed.simulation_time;
-
-                                if let Ok(mut g) = state.prev_paused.lock() {
-                                    *g = prev_paused;
-                                }
-                                if let Ok(mut g) = state.prev_sim_time.lock() {
-                                    *g = prev_sim;
-                                }
-                                if let Ok(mut g) = state.last_gameplay_seq.lock() {
-                                    *g = last_seq;
-                                }
-
-                                (
-                                    sim_jump || pause_transition || has_ferry_or_load_ev,
-                                    fresh_events,
-                                )
-                            };
-
-                            if let Ok(mut lock) = server_telemetry.lock() {
-                                *lock = parsed.clone();
-                            }
-
-                            if let Ok(mut ac_rec) = server_academy_recorder.lock() {
-                                if ac_rec.active {
-                                    ac_rec.on_telemetry_sample(&parsed);
-                                }
-                            }
-
-                            let mut detected_g_events: Vec<DetectedGEvent> = Vec::new();
-                            let mut recorder_g_entries: Vec<TachographEventEntry> = Vec::new();
-                            let mut ws_updated: Option<WorkState> = None;
-                            let mut smart_proposal: Option<SmartWorkProposal> = None;
-
-                            {
-                                let mut ws = match server_work_state.lock() {
-                                    Ok(g) => g,
-                                    Err(_) => continue,
-                                };
-
-                                if parsed.cargo_loaded && !ws.is_loaded {
-                                    ws.is_loaded = true;
-                                }
-
-                                if ws.status != WorkStatus::Idle {
-                                    if ws.start_odometer == 0.0 && parsed.odometer > 0.0 {
-                                        ws.start_odometer = parsed.odometer;
-                                    }
-                                    if parsed.speed > ws.max_speed {
-                                        ws.max_speed = parsed.speed;
-                                    }
-
-                                    if let Ok(mut safety) = server_safety.lock() {
-                                        if jump_or_pause {
-                                            safety.notify_teleported_or_paused(
-                                                parsed.simulation_time,
-                                            );
-                                        }
-                                        let gevs = safety.on_20hz_sample(
-                                            parsed.simulation_time,
-                                            parsed.paused,
-                                            parsed.speed,
-                                            parsed.speed_limit,
-                                            parsed.x,
-                                            parsed.z,
-                                            parsed.g_lateral,
-                                            parsed.g_vertical,
-                                            parsed.g_longitudinal,
-                                        );
-                                        for gev in gevs {
-                                            recorder_g_entries
-                                                .push(g_event_to_recorder_entry(&gev, &parsed));
-                                            detected_g_events.push(gev);
-                                        }
-                                        sync_work_state_from_safety(
-                                            &mut ws,
-                                            &safety,
-                                            parsed.odometer,
-                                        );
-                                    }
-
-                                    if !recorder_g_entries.is_empty() {
-                                        if let Ok(mut rec) = server_recorder.lock() {
-                                            if rec.active {
-                                                for entry in &recorder_g_entries {
-                                                    rec.push_event(&app_handle, entry.clone());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    ws_updated = Some(ws.clone());
-                                }
-
-                                for gev in &new_gameplay_events {
-                                    if gev.id.contains("ferry") {
-                                        smart_proposal = Some(SmartWorkProposal {
-                                            suggested_work_type: "ferry".to_string(),
-                                            reason: "フェリー乗船を検知しました".to_string(),
-                                            auto_applied: ws.is_smart_auto_mode,
-                                        });
-                                    } else if gev.id.contains("train") {
-                                        smart_proposal = Some(SmartWorkProposal {
-                                            suggested_work_type: "train".to_string(),
-                                            reason: "ユーロトンネル・鉄道乗車を検知しました"
-                                                .to_string(),
-                                            auto_applied: ws.is_smart_auto_mode,
-                                        });
-                                    } else if gev.id.contains("job.delivered") {
-                                        smart_proposal = Some(SmartWorkProposal {
-                                            suggested_work_type: "unloading".to_string(),
-                                            reason: "配送完了（荷卸）を検知しました".to_string(),
-                                            auto_applied: ws.is_smart_auto_mode,
-                                        });
-                                    }
-                                }
-                            }
-
-                            if let Some(ref prop) = smart_proposal {
-                                let should_emit = {
-                                    if let Ok(mut last_p) = state.last_smart_proposal_unix.lock() {
-                                        if now_secs.saturating_sub(*last_p) >= 10 {
-                                            *last_p = now_secs;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if should_emit {
-                                    if prop.auto_applied {
-                                        let wt =
-                                            WorkType::from_str_lossy(&prop.suggested_work_type);
-                                        let _ = apply_work_transition(&app_handle, &state, wt);
-                                    }
-                                    let _ = app_handle.emit("smart_work_proposal", prop);
-                                }
-                            }
-
-                            let _ = app_handle.emit("telemetry_update", &parsed);
-                            for gev in &detected_g_events {
-                                let _ = app_handle.emit("tachograph_g_event", gev);
-                            }
-                            if let Some(ref ws_snap) = ws_updated {
-                                let _ = app_handle.emit("work_state_update", ws_snap);
-                            }
-                        }
-                    }
-
-                    let response = tiny_http::Response::from_string("OK");
-                    let _ = request.respond(response);
-                }
-            });
-
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 let _ = window.app_handle().emit("reset_view", ());
                 let _ = window.hide();
                 api.prevent_close();
             }
+            tauri::WindowEvent::Focused(true) => {
+                window
+                    .app_handle()
+                    .state::<auto_updater::AutoUpdaterManager>()
+                    .record_user_activity();
+            }
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                window_mode::snap_back_if_locked(window.app_handle());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_telemetry,
             get_work_state,
+            auto_updater::get_auto_updater_status,
+            auto_updater::notify_user_activity,
             set_work_status,
             set_detailed_work_type,
             set_road_type,
@@ -1096,6 +1452,9 @@ pub fn run() {
             save_app_preferences,
             flush_offline_queue,
             send_scs_input_command,
+            get_telemetry_port_status,
+            rebind_telemetry_port,
+            set_window_power_visibility,
             plugin_manager::detect_installed_dlcs,
             plugin_manager::get_distribution_info,
             plugin_manager::run_system_diagnostics,
@@ -1103,12 +1462,28 @@ pub fn run() {
             plugin_manager::install_plugin_to_directory,
             overlay::get_overlay_state,
             overlay::set_overlay_mode,
+            overlay::toggle_overlay_mode,
             overlay::toggle_overlay_click_through,
+            overlay::reset_window_to_normal,
+            overlay::get_in_cab_config,
+            overlay::set_in_cab_config,
+            overlay::save_in_cab_profile,
+            overlay::set_in_cab_runtime_state,
+            window_mode::list_monitors,
+            window_mode::get_window_display_config,
+            window_mode::set_window_display_config,
+            window_mode::save_window_layout_preset,
+            window_mode::apply_window_layout_preset,
+            window_mode::delete_window_layout_preset,
+            window_mode::toggle_fullscreen,
+            window_mode::toggle_window_lock,
             city_extractor::sync_official_cities,
             earth_sync::earth_scan_sources,
             earth_sync::earth_extract_and_lan_sync,
             companion_server::get_companion_info,
             companion_server::set_lan_companion_enabled,
+            companion_server::set_companion_pin_config,
+            companion_server::sync_companion_ui_state,
             dashcam::capture_dashcam_screenshot,
             academy_exam::inspect_academy_environment,
             academy_exam::start_academy_exam_telemetry,
@@ -1129,4 +1504,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn bind_telemetry_server_falls_back_when_preferred_port_is_occupied() {
+        let blocker = TcpListener::bind("127.0.0.1:0").expect("bind blocker");
+        let blocked_port = blocker.local_addr().expect("local_addr").port();
+
+        let (server, bound_port, fallback_used) =
+            bind_telemetry_server(blocked_port).expect("fallback bind must succeed");
+        assert!(fallback_used);
+        assert_ne!(bound_port, blocked_port);
+        assert!((TELEMETRY_FALLBACK_START..=TELEMETRY_FALLBACK_END).contains(&bound_port));
+        drop(server);
+        drop(blocker);
+    }
 }

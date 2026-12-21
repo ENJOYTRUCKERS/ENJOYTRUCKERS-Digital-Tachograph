@@ -1196,12 +1196,14 @@ name = "enjoy-earth-core"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "gdeflate",
  "hex",
  "image",
  "rayon",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "texture2ddecoder",
  "ureq",
  "zip",
  "zstd",
@@ -1471,6 +1473,25 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gdeflate"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3592607e4bf12b707c22523c1ee82b1b6c7b7aac8d24bc055afe62e41734fa2d"
+dependencies = [
+ "gdeflate-sys",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "gdeflate-sys"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57d037ff28c21adce29618dbe9271e8b5a7ed121efe8482b43182db9649797d0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -3056,6 +3077,12 @@ dependencies = [
  "smallvec",
  "windows-link 0.2.1",
 ]
+
+[[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pathdiff"
@@ -4789,6 +4816,15 @@ checksum = "c4790fc369d5a530f4b544b094e31388b9b3a37c0f4652ade4505945f5660d24"
 dependencies = [
  "new_debug_unreachable",
  "utf-8",
+]
+
+[[package]]
+name = "texture2ddecoder"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "427ae8ec7f2f0fdd3146b77cfa44bea880caf066f7e55398a8467afe2645c832"
+dependencies = [
+ "paste",
 ]
 
 [[package]]

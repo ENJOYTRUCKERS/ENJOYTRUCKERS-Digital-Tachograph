@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
+
+use crate::telemetry::{read_app_config, write_app_config, InCabConfig, InCabProfile, WindowDisplayConfig};
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -22,15 +24,196 @@ impl Default for OverlayState {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct InCabRuntimeState {
+    pub visible: bool,
+    pub placement_mode: bool,
+}
+
+impl Default for InCabRuntimeState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            placement_mode: false,
+        }
+    }
+}
+
 pub struct OverlayManager {
     pub state: Arc<Mutex<OverlayState>>,
+    pub in_cab_config: Arc<Mutex<InCabConfig>>,
+    pub in_cab_runtime: Arc<Mutex<InCabRuntimeState>>,
 }
 
 impl Default for OverlayManager {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(OverlayState::default())),
+            in_cab_config: Arc::new(Mutex::new(InCabConfig::default())),
+            in_cab_runtime: Arc::new(Mutex::new(InCabRuntimeState::default())),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: i32,
+}
+
+pub fn parse_hotkey(spec: &str) -> Option<ParsedHotkey> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "無効" {
+        return None;
+    }
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut vk: Option<i32> = None;
+
+    for raw in trimmed.split('+') {
+        let token = raw.trim().to_ascii_uppercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "CTRL" | "CONTROL" => ctrl = true,
+            "ALT" | "MENU" => alt = true,
+            "SHIFT" => shift = true,
+            "F1" => vk = Some(0x70),
+            "F2" => vk = Some(0x71),
+            "F3" => vk = Some(0x72),
+            "F4" => vk = Some(0x73),
+            "F5" => vk = Some(0x74),
+            "F6" => vk = Some(0x75),
+            "F7" => vk = Some(0x76),
+            "F8" => vk = Some(0x77),
+            "F9" => vk = Some(0x78),
+            "F10" => vk = Some(0x79),
+            "F11" => vk = Some(0x7A),
+            "F12" => vk = Some(0x7B),
+            s if s.len() == 1 => {
+                let b = s.as_bytes()[0];
+                if b.is_ascii_digit() || b.is_ascii_uppercase() {
+                    vk = Some(b as i32);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    vk.map(|code| ParsedHotkey {
+        ctrl,
+        alt,
+        shift,
+        vk: code,
+    })
+}
+
+pub fn compute_toggled_overlay_mode(current: &OverlayState) -> OverlayState {
+    if current.enabled {
+        OverlayState {
+            enabled: false,
+            click_through: false,
+            always_on_top: false,
+            opacity: current.opacity,
+        }
+    } else {
+        OverlayState {
+            enabled: true,
+            click_through: false,
+            always_on_top: true,
+            opacity: current.opacity.clamp(0.25, 1.0),
+        }
+    }
+}
+
+pub fn compute_toggled_click_through(current: &OverlayState) -> OverlayState {
+    let mut next = current.clone();
+    if !next.enabled {
+        next.enabled = true;
+        next.always_on_top = true;
+        next.click_through = true;
+    } else {
+        next.click_through = !next.click_through;
+    }
+    next
+}
+
+pub fn restore_windows_decorations(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongPtrW(hwnd: isize, nIndex: i32) -> isize;
+            fn SetWindowLongPtrW(hwnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+            fn SetWindowPos(
+                hwnd: isize,
+                hWndInsertAfter: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                uFlags: u32,
+            ) -> i32;
+        }
+
+        const GWL_STYLE: i32 = -16;
+        const WS_CAPTION: isize = 0x00C0_0000;
+        const WS_SYSMENU: isize = 0x0008_0000;
+        const WS_THICKFRAME: isize = 0x0004_0000;
+        const WS_MINIMIZEBOX: isize = 0x0002_0000;
+        const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+
+        if let Ok(hwnd_raw) = window.hwnd() {
+            let hwnd = hwnd_raw.0 as isize;
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let restored = style
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_THICKFRAME
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX;
+                if restored != style {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, restored);
+                }
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        }
+
+        // Force DWM non-client frame repaint via 1px resize roundtrip
+        if let Ok(size) = window.outer_size() {
+            if size.width > 100 && size.height > 100 {
+                let _ = window.set_size(Size::Physical(PhysicalSize::new(
+                    size.width + 1,
+                    size.height,
+                )));
+                let _ = window.set_size(Size::Physical(size));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
     }
 }
 
@@ -39,13 +222,20 @@ pub fn apply_overlay_to_window(app: &AppHandle, next: &OverlayState) -> Result<(
         .get_webview_window("main")
         .ok_or_else(|| "Main window not found".to_string())?;
 
+    let wcfg = app
+        .state::<crate::window_mode::WindowModeManager>()
+        .config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     if next.enabled {
         window
             .set_decorations(false)
             .map_err(|e| format!("Failed to set decorations: {}", e))?;
         let _ = window.set_shadow(false);
         window
-            .set_always_on_top(next.always_on_top)
+            .set_always_on_top(next.always_on_top || wcfg.always_on_top)
             .map_err(|e| format!("Failed to set always_on_top: {}", e))?;
         window
             .set_ignore_cursor_events(next.click_through)
@@ -55,21 +245,132 @@ pub fn apply_overlay_to_window(app: &AppHandle, next: &OverlayState) -> Result<(
             .set_ignore_cursor_events(false)
             .map_err(|e| format!("Failed to reset cursor events: {}", e))?;
         window
-            .set_always_on_top(false)
+            .set_always_on_top(wcfg.always_on_top)
             .map_err(|e| format!("Failed to reset always_on_top: {}", e))?;
+        let want_decorations = !wcfg.borderless_fixed && !wcfg.always_fullscreen;
         window
-            .set_decorations(true)
+            .set_decorations(want_decorations)
             .map_err(|e| format!("Failed to restore decorations: {}", e))?;
-        let _ = window.set_shadow(true);
+        if want_decorations {
+            restore_windows_decorations(&window);
+            let _ = window.set_shadow(true);
+        } else {
+            let _ = window.set_shadow(false);
+        }
     }
 
     let _ = app.emit("overlay_state_changed", next);
     Ok(())
 }
 
+pub fn toggle_overlay_mode_internal(app: &AppHandle) -> Result<OverlayState, String> {
+    let ov_mgr = app.state::<OverlayManager>();
+    let next = {
+        let mut guard = ov_mgr.state.lock().map_err(|e| e.to_string())?;
+        let toggled = compute_toggled_overlay_mode(&guard);
+        *guard = toggled.clone();
+        toggled
+    };
+    if !next.enabled {
+        if let Ok(mut rt) = ov_mgr.in_cab_runtime.lock() {
+            rt.placement_mode = false;
+            rt.visible = true;
+            let _ = app.emit("in_cab_runtime_changed", rt.clone());
+        }
+    }
+    apply_overlay_to_window(app, &next)?;
+    Ok(next)
+}
+
+pub fn toggle_click_through_internal(app: &AppHandle) -> Result<OverlayState, String> {
+    let ov_mgr = app.state::<OverlayManager>();
+    let next = {
+        let mut guard = ov_mgr.state.lock().map_err(|e| e.to_string())?;
+        let toggled = compute_toggled_click_through(&guard);
+        *guard = toggled.clone();
+        toggled
+    };
+    apply_overlay_to_window(app, &next)?;
+    Ok(next)
+}
+
+pub fn reset_window_to_normal_internal(app: &AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Main window not found".to_string())?;
+
+    let ov_mgr = app.state::<OverlayManager>();
+    let next_ov = {
+        let mut guard = ov_mgr.state.lock().map_err(|e| e.to_string())?;
+        guard.enabled = false;
+        guard.click_through = false;
+        guard.always_on_top = false;
+        guard.clone()
+    };
+
+    let next_rt = {
+        let mut guard = ov_mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+        guard.visible = true;
+        guard.placement_mode = false;
+        guard.clone()
+    };
+
+    let mut cfg = read_app_config(app);
+    cfg.in_cab.enabled = false;
+    let next_in_cab = cfg.in_cab.clone();
+    if let Ok(mut guard) = ov_mgr.in_cab_config.lock() {
+        *guard = next_in_cab.clone();
+    }
+
+    let next_wcfg = WindowDisplayConfig {
+        target_monitor_name: None,
+        always_fullscreen: false,
+        window_locked: false,
+        borderless_fixed: false,
+        always_on_top: false,
+        saved_bounds: None,
+        layout_presets: cfg.window_display.layout_presets.clone(),
+    };
+    cfg.window_display = next_wcfg.clone();
+    let _ = write_app_config(app, &cfg);
+
+    let wmgr = app.state::<crate::window_mode::WindowModeManager>();
+    wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut guard) = wmgr.config.lock() {
+        *guard = next_wcfg.clone();
+    }
+
+    let _ = window.set_ignore_cursor_events(false);
+    let _ = window.set_fullscreen(false);
+    let _ = window.set_always_on_top(false);
+    let _ = window.set_resizable(true);
+    let _ = window.set_decorations(true);
+    restore_windows_decorations(&window);
+    let _ = window.set_shadow(true);
+    let _ = window.set_size(Size::Physical(PhysicalSize::new(800, 480)));
+
+    if let Ok(Some(primary)) = window.primary_monitor() {
+        let mp = *primary.position();
+        let ms = *primary.size();
+        let cx = mp.x + ((ms.width as i32 - 800) / 2).max(0);
+        let cy = mp.y + ((ms.height as i32 - 480) / 2).max(0);
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+    wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let _ = app.emit("overlay_state_changed", &next_ov);
+    let _ = app.emit("window_display_changed", &next_wcfg);
+    let _ = app.emit("in_cab_config_changed", &next_in_cab);
+    let _ = app.emit("in_cab_runtime_changed", &next_rt);
+    let _ = app.emit("window_shown", ());
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_overlay_state(mgr: tauri::State<OverlayManager>) -> OverlayState {
-    mgr.state.lock().unwrap().clone()
+    mgr.state.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -88,34 +389,127 @@ pub fn set_overlay_mode(
         opacity: opacity.clamp(0.25, 1.0),
     };
     {
-        let mut guard = mgr.state.lock().unwrap();
+        let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
         *guard = next.clone();
     }
+    let mut cfg = read_app_config(&app);
+    cfg.overlay_opacity = next.opacity;
+    let _ = write_app_config(&app, &cfg);
     apply_overlay_to_window(&app, &next)?;
     Ok(next)
 }
 
 #[tauri::command]
-pub fn toggle_overlay_click_through(
+pub fn toggle_overlay_mode(app: AppHandle) -> Result<OverlayState, String> {
+    toggle_overlay_mode_internal(&app)
+}
+
+#[tauri::command]
+pub fn toggle_overlay_click_through(app: AppHandle) -> Result<OverlayState, String> {
+    toggle_click_through_internal(&app)
+}
+
+#[tauri::command]
+pub fn reset_window_to_normal(app: AppHandle) -> Result<(), String> {
+    reset_window_to_normal_internal(&app)
+}
+
+#[tauri::command]
+pub fn get_in_cab_config(mgr: tauri::State<OverlayManager>) -> InCabConfig {
+    mgr.in_cab_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn set_in_cab_config(
     app: AppHandle,
     mgr: tauri::State<OverlayManager>,
-) -> Result<OverlayState, String> {
-    let next = {
-        let mut guard = mgr.state.lock().unwrap();
-        if !guard.enabled {
+    config: InCabConfig,
+) -> Result<InCabConfig, String> {
+    {
+        let mut guard = mgr.in_cab_config.lock().map_err(|e| e.to_string())?;
+        *guard = config.clone();
+    }
+    let mut app_cfg = read_app_config(&app);
+    app_cfg.in_cab = config.clone();
+    write_app_config(&app, &app_cfg)?;
+    let _ = app.emit("in_cab_config_changed", &config);
+
+    if config.enabled {
+        let next_ov = {
+            let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
             guard.enabled = true;
             guard.always_on_top = true;
-            guard.click_through = true;
-        } else {
-            guard.click_through = !guard.click_through;
-        }
+            guard.clone()
+        };
+        let _ = apply_overlay_to_window(&app, &next_ov);
+    }
+    Ok(config)
+}
+
+#[tauri::command]
+pub fn save_in_cab_profile(
+    app: AppHandle,
+    mgr: tauri::State<OverlayManager>,
+    truck_id: String,
+    profile: InCabProfile,
+) -> Result<InCabConfig, String> {
+    let key = if truck_id.trim().is_empty() {
+        "default".to_string()
+    } else {
+        truck_id.trim().to_string()
+    };
+    let mut stored = profile;
+    stored.truck_id = key.clone();
+    let next = {
+        let mut guard = mgr.in_cab_config.lock().map_err(|e| e.to_string())?;
+        guard.profiles.insert(key, stored);
         guard.clone()
     };
-    apply_overlay_to_window(&app, &next)?;
+    let mut app_cfg = read_app_config(&app);
+    app_cfg.in_cab = next.clone();
+    write_app_config(&app, &app_cfg)?;
+    let _ = app.emit("in_cab_config_changed", &next);
     Ok(next)
 }
 
-pub fn spawn_alt_d_hotkey_listener(app: AppHandle, state_arc: Arc<Mutex<OverlayState>>) {
+#[tauri::command]
+pub fn set_in_cab_runtime_state(
+    app: AppHandle,
+    mgr: tauri::State<OverlayManager>,
+    visible: bool,
+    placement_mode: bool,
+) -> Result<InCabRuntimeState, String> {
+    let next = InCabRuntimeState {
+        visible,
+        placement_mode,
+    };
+    {
+        let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+        *guard = next.clone();
+    }
+    if placement_mode {
+        let next_ov = {
+            let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
+            guard.enabled = true;
+            guard.always_on_top = true;
+            guard.click_through = false;
+            guard.clone()
+        };
+        let _ = apply_overlay_to_window(&app, &next_ov);
+    }
+    let _ = app.emit("in_cab_runtime_changed", &next);
+    Ok(next)
+}
+
+pub fn spawn_alt_d_hotkey_listener(
+    app: AppHandle,
+    state_arc: Arc<Mutex<OverlayState>>,
+    in_cab_cfg_arc: Arc<Mutex<InCabConfig>>,
+    in_cab_rt_arc: Arc<Mutex<InCabRuntimeState>>,
+) {
     #[cfg(target_os = "windows")]
     {
         #[link(name = "user32")]
@@ -123,18 +517,41 @@ pub fn spawn_alt_d_hotkey_listener(app: AppHandle, state_arc: Arc<Mutex<OverlayS
             fn GetAsyncKeyState(vKey: i32) -> i16;
         }
 
+        const VK_CONTROL: i32 = 0x11;
         const VK_MENU: i32 = 0x12;
-        const VK_D: i32 = 0x44;
+        const VK_SHIFT: i32 = 0x10;
+
+        let is_pressed = |hk: &ParsedHotkey| -> bool {
+            let key_down = unsafe { (GetAsyncKeyState(hk.vk) as u16 & 0x8000) != 0 };
+            if !key_down {
+                return false;
+            }
+            let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0 };
+            let alt_down = unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 };
+            let shift_down = unsafe { (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0 };
+            ctrl_down == hk.ctrl && alt_down == hk.alt && shift_down == hk.shift
+        };
 
         std::thread::spawn(move || {
-            let mut was_combo_down = false;
+            let alt_d = parse_hotkey("Alt+D").unwrap();
+            let ctrl_shift_l = parse_hotkey("Ctrl+Shift+L").unwrap();
+            let mut prev_alt_d = false;
+            let mut prev_interact = false;
+            let mut prev_toggle_vis = false;
+            let mut prev_placement = false;
+            let mut prev_unlock = false;
+
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(40));
-                let alt_down = unsafe { (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0 };
-                let d_down = unsafe { (GetAsyncKeyState(VK_D) as u16 & 0x8000) != 0 };
-                let combo_down = alt_down && d_down;
 
-                if combo_down && !was_combo_down {
+                let in_cab_cfg = in_cab_cfg_arc
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+
+                // Alt+D click-through toggle (legacy + always available)
+                let alt_d_now = is_pressed(&alt_d);
+                if alt_d_now && !prev_alt_d {
                     let next_opt = {
                         let mut guard = state_arc.lock().unwrap();
                         if guard.enabled {
@@ -148,12 +565,156 @@ pub fn spawn_alt_d_hotkey_listener(app: AppHandle, state_arc: Arc<Mutex<OverlayS
                         let _ = apply_overlay_to_window(&app, &next);
                     }
                 }
-                was_combo_down = combo_down;
+                prev_alt_d = alt_d_now;
+
+                // Configurable interact hotkey (default Ctrl+1)
+                let interact_now = parse_hotkey(&in_cab_cfg.interact_hotkey)
+                    .map(|hk| is_pressed(&hk))
+                    .unwrap_or(false);
+                if interact_now && !prev_interact {
+                    let ov_enabled = state_arc.lock().map(|g| g.enabled).unwrap_or(false);
+                    if in_cab_cfg.enabled || ov_enabled {
+                        let _ = toggle_click_through_internal(&app);
+                    }
+                }
+                prev_interact = interact_now;
+
+                // Configurable visibility toggle hotkey (default F8)
+                let vis_now = parse_hotkey(&in_cab_cfg.toggle_visible_hotkey)
+                    .map(|hk| is_pressed(&hk))
+                    .unwrap_or(false);
+                if vis_now && !prev_toggle_vis && in_cab_cfg.enabled {
+                    let next_rt = {
+                        let mut guard = in_cab_rt_arc.lock().unwrap();
+                        guard.visible = !guard.visible;
+                        if !guard.visible {
+                            guard.placement_mode = false;
+                        }
+                        guard.clone()
+                    };
+                    let _ = app.emit("in_cab_runtime_changed", &next_rt);
+                }
+                prev_toggle_vis = vis_now;
+
+                // Configurable placement mode hotkey (default F9)
+                let place_now = parse_hotkey(&in_cab_cfg.placement_mode_hotkey)
+                    .map(|hk| is_pressed(&hk))
+                    .unwrap_or(false);
+                if place_now && !prev_placement && in_cab_cfg.enabled {
+                    let next_rt = {
+                        let mut guard = in_cab_rt_arc.lock().unwrap();
+                        guard.placement_mode = !guard.placement_mode;
+                        if guard.placement_mode {
+                            guard.visible = true;
+                        }
+                        guard.clone()
+                    };
+                    if next_rt.placement_mode {
+                        let next_ov = {
+                            let mut guard = state_arc.lock().unwrap();
+                            guard.enabled = true;
+                            guard.always_on_top = true;
+                            guard.click_through = false;
+                            guard.clone()
+                        };
+                        let _ = apply_overlay_to_window(&app, &next_ov);
+                    }
+                    let _ = app.emit("in_cab_runtime_changed", &next_rt);
+                }
+                prev_placement = place_now;
+
+                // Emergency unlock shortcut (Ctrl+Shift+L)
+                let unlock_now = is_pressed(&ctrl_shift_l);
+                if unlock_now && !prev_unlock {
+                    let wmgr = app.state::<crate::window_mode::WindowModeManager>();
+                    let locked_now = wmgr.config.lock().map(|g| g.window_locked).unwrap_or(false);
+                    if locked_now {
+                        let next_w = {
+                            let mut guard = wmgr.config.lock().unwrap();
+                            guard.window_locked = false;
+                            guard.clone()
+                        };
+                        let mut cfg = read_app_config(&app);
+                        cfg.window_display = next_w.clone();
+                        let _ = write_app_config(&app, &cfg);
+                        let _ = crate::window_mode::apply_window_display_config(&app, &next_w);
+                    }
+                }
+                prev_unlock = unlock_now;
             }
         });
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, state_arc);
+        let _ = (app, state_arc, in_cab_cfg_arc, in_cab_rt_arc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_overlay_mode_roundtrip_restores_normal_state() {
+        let initial = OverlayState::default();
+        let on = compute_toggled_overlay_mode(&initial);
+        assert!(on.enabled);
+        assert!(on.always_on_top);
+        assert!(!on.click_through);
+
+        // Toggle click-through on/off while overlay is enabled
+        let ct_on = compute_toggled_click_through(&on);
+        assert!(ct_on.enabled);
+        assert!(ct_on.click_through);
+
+        // Exiting overlay mode MUST reset both enabled and click_through to false
+        let off = compute_toggled_overlay_mode(&ct_on);
+        assert!(!off.enabled);
+        assert!(!off.click_through);
+        assert!(!off.always_on_top);
+    }
+
+    #[test]
+    fn parse_hotkey_handles_valid_and_disabled_specs() {
+        assert_eq!(
+            parse_hotkey("F8"),
+            Some(ParsedHotkey {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                vk: 0x77,
+            })
+        );
+        assert_eq!(
+            parse_hotkey("Ctrl+1"),
+            Some(ParsedHotkey {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                vk: b'1' as i32,
+            })
+        );
+        assert_eq!(
+            parse_hotkey("Alt+D"),
+            Some(ParsedHotkey {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                vk: b'D' as i32,
+            })
+        );
+        assert_eq!(
+            parse_hotkey("Ctrl+Shift+L"),
+            Some(ParsedHotkey {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                vk: b'L' as i32,
+            })
+        );
+        assert_eq!(parse_hotkey("none"), None);
+        assert_eq!(parse_hotkey(""), None);
+        assert_eq!(parse_hotkey("無効"), None);
+        assert_eq!(parse_hotkey("Ctrl+InvalidKey"), None);
     }
 }
