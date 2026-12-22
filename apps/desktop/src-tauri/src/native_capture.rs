@@ -105,7 +105,7 @@ mod win_impl {
     }
 
     /// Windows HDR scRGB (Rgba16F) -> SDR sRGB (u8) の 64KB 高速トーンマッピング LUT を構築する
-    fn build_hdr_to_sdr_lut(sdr_white_scale: f32) -> Vec<u8> {
+    pub(crate) fn build_hdr_to_sdr_lut(sdr_white_scale: f32) -> Vec<u8> {
         let scale = sdr_white_scale.max(0.5);
         let mut lut = vec![0u8; 65536];
         for i in 0..65536u32 {
@@ -134,7 +134,7 @@ mod win_impl {
     }
 
     /// 対象モニター（未一致時は先頭モニター）の Windows HDR 有効状態と SDR White Level 倍率を取得する
-    fn detect_monitor_hdr_info(device_name: Option<&str>) -> (bool, f32) {
+    pub(crate) fn detect_monitor_hdr_info(device_name: Option<&str>) -> (bool, f32) {
         let mut number_of_paths = 0u32;
         let mut number_of_modes = 0u32;
         if unsafe {
@@ -571,7 +571,7 @@ mod win_impl {
         }
     }
 
-    fn find_ets2_window() -> Option<(Window, u32, String, String, u32, u32)> {
+    pub(crate) fn find_ets2_window() -> Option<(Window, u32, String, String, u32, u32)> {
         let (pid, proc_name) = game_audio::find_ets2_process()?;
         let windows = Window::enumerate().ok()?;
 

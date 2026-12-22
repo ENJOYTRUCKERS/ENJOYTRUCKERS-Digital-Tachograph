@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { QrCodeSvg } from "../components/QrCodeSvg";
 import { PeripheralManagerPanel } from "../components/PeripheralManagerPanel";
+import { DashcamSettingsPanel } from "../components/DashcamSettingsPanel";
 import type {
   CompanionInfo,
   DesktopFeatureFlags,
@@ -1554,6 +1555,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           onToggleSixStatusWidget={onToggleSixStatusWidget}
           onToggleTealTheme={onToggleTealTheme}
         />
+
+        <DashcamSettingsPanel />
 
         <div className="bg-[#151828] border border-[#2a2e45] p-2.5">
           <div className="font-bold text-[#64c4ed] mb-2">

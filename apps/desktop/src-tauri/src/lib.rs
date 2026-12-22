@@ -8,6 +8,7 @@ pub mod game_audio;
 pub mod geofence;
 pub mod hardware_peripherals;
 pub mod in_game_bridge;
+pub mod mp4_concat;
 pub mod native_capture;
 pub mod overlay;
 pub mod plugin_manager;
@@ -1228,6 +1229,9 @@ fn spawn_telemetry_listener(
                     for fine in &fine_emits {
                         let _ = app_handle.emit("tachograph_fine", fine);
                     }
+                    app_handle
+                        .state::<dashcam::DashcamRingManager>()
+                        .push_telemetry_sample(&parsed);
                     let _ = app_handle.emit("telemetry_update", &parsed);
                     for gev in &detected_g_events {
                         let _ = app_handle.emit("tachograph_g_event", gev);
@@ -1487,6 +1491,8 @@ pub fn run() {
                 if let Ok(mut g) = wmgr.config.lock() {
                     *g = init_cfg.window_display.clone();
                 }
+                app.state::<dashcam::DashcamRingManager>()
+                    .load_config_and_index(&app.handle(), init_cfg.dashcam.clone());
                 if init_cfg.window_display.always_fullscreen
                     || init_cfg.window_display.window_locked
                     || init_cfg.window_display.borderless_fixed
@@ -1896,7 +1902,14 @@ pub fn run() {
             dashcam::capture_dashcam_screenshot,
             dashcam::get_dashcam_config,
             dashcam::save_dashcam_config,
+            dashcam::save_dashcam_mirror_roi,
+            dashcam::start_dashcam_ring,
+            dashcam::stop_dashcam_ring,
+            dashcam::get_dashcam_runtime_metrics,
             dashcam::trigger_dashcam_clip,
+            dashcam::extract_dashcam_clip_for_time,
+            dashcam::upload_dashcam_clip_to_portal,
+            dashcam::poll_and_fulfill_dashcam_fetch_requests,
             dashcam::list_local_dashcam_clips,
             geofence::set_geofence_zones,
             geofence::get_geofence_zones,
