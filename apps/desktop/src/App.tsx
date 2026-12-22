@@ -1425,11 +1425,26 @@ function App() {
         if (gev.kind === "impact") {
           playDtsChime("critical", voiceEnabledRef.current);
           if (featureFlagsRef.current.feat_auto_dashcam && telemetryToken) {
-            invoke("capture_dashcam_screenshot", {
-              token: telemetryToken,
+            invoke<{ id: string; localPath?: string | null }>("trigger_dashcam_clip", {
               reason: "衝撃検知オートドラレコ",
-              eventId: null,
-            }).catch(() => {});
+              channel: 1,
+              triggerFactor: "impact",
+            })
+              .then((clip) => {
+                if (clip?.localPath) {
+                  return invoke("upload_dashcam_clip_to_portal", {
+                    token: telemetryToken,
+                    clipId: clip.id,
+                    fetchRequestId: null,
+                  });
+                }
+                return invoke("capture_dashcam_screenshot", {
+                  token: telemetryToken,
+                  reason: "衝撃検知オートドラレコ",
+                  eventId: null,
+                });
+              })
+              .catch(() => {});
           }
         } else if (gev.kind === "harsh_brake") {
           playDtsChime("warning", voiceEnabledRef.current);
@@ -2502,16 +2517,50 @@ function App() {
     }
   };
 
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    if (currentView === "academy_exam" || !featureFlags.feat_auto_dashcam) {
+      invoke("stop_dashcam_ring").catch(() => {});
+      return;
+    }
+    if (isGameConnected) {
+      invoke("start_dashcam_ring").catch(() => {});
+    }
+    if (!telemetryToken) return;
+    const poller = window.setInterval(() => {
+      invoke("poll_and_fulfill_dashcam_fetch_requests", {
+        token: telemetryToken,
+      }).catch(() => {});
+    }, 30000);
+    return () => window.clearInterval(poller);
+  }, [isDesktopTauri, currentView, featureFlags.feat_auto_dashcam, isGameConnected, telemetryToken]);
+
   const handleCaptureDashcam = async () => {
     if (!telemetryToken || isCapturingDashcam) return;
     try {
       setIsCapturingDashcam(true);
       playDtsChime("beep", voiceEnabledRef.current);
-      await invoke("capture_dashcam_screenshot", {
-        token: telemetryToken,
-        reason: "車載機手動撮影",
-        eventId: null,
-      });
+      const clip = await invoke<{ id: string; localPath?: string | null }>(
+        "trigger_dashcam_clip",
+        {
+          reason: "車載機手動撮影",
+          channel: 1,
+          triggerFactor: "driver_capture",
+        }
+      ).catch(() => null);
+      if (clip?.localPath) {
+        await invoke("upload_dashcam_clip_to_portal", {
+          token: telemetryToken,
+          clipId: clip.id,
+          fetchRequestId: null,
+        });
+      } else {
+        await invoke("capture_dashcam_screenshot", {
+          token: telemetryToken,
+          reason: "車載機手動撮影",
+          eventId: null,
+        });
+      }
       playDtsChime("confirm", voiceEnabledRef.current);
     } catch (e) {
       console.warn("Dashcam capture error:", e);

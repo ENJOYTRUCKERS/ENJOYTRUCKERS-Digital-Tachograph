@@ -800,6 +800,8 @@ pub struct AppConfig {
     pub custom_work_labels: HashMap<String, String>,
     #[serde(default)]
     pub feature_flags: HashMap<String, bool>,
+    #[serde(default)]
+    pub dashcam: crate::dashcam::DashcamConfig,
 }
 
 impl Default for AppConfig {
@@ -829,6 +831,7 @@ impl Default for AppConfig {
             dts_teal_theme: true,
             custom_work_labels: HashMap::new(),
             feature_flags: HashMap::new(),
+            dashcam: crate::dashcam::DashcamConfig::default(),
         }
     }
 }
