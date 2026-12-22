@@ -491,25 +491,38 @@ pub fn spawn_in_game_bridge_loop(
                     lp_security_descriptor: null_mut(),
                     b_inherit_handle: 0,
                 };
-                let sa_ptr = unsafe {
-                    if InitializeSecurityDescriptor(
-                        &mut sd as *mut SecurityDescriptor as *mut c_void,
-                        SECURITY_DESCRIPTOR_REVISION,
-                    ) != 0
-                        && SetSecurityDescriptorDacl(
-                            &mut sd as *mut SecurityDescriptor as *mut c_void,
-                            1,
-                            null_mut(),
-                            0,
-                        ) != 0
-                    {
-                        sa.lp_security_descriptor =
-                            &mut sd as *mut SecurityDescriptor as *mut c_void;
-                        &mut sa as *mut SecurityAttributes as *mut c_void
+                // セキュリティ記述子の初期化と DACL 設定。
+                // いずれかが失敗した場合は、意図しないアクセス権 (既定 DACL への
+                // サイレントなフォールバック) で共有メモリを作成しないよう、
+                // エラーを記録して作成をスキップし再試行する (fail-closed)。
+                let sd_ptr = &mut sd as *mut SecurityDescriptor as *mut c_void;
+                let sd_result: Result<(), String> = unsafe {
+                    if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
+                        Err(format!(
+                            "InitializeSecurityDescriptor に失敗しました: {}",
+                            std::io::Error::last_os_error()
+                        ))
+                    } else if SetSecurityDescriptorDacl(sd_ptr, 1, null_mut(), 0) == 0 {
+                        Err(format!(
+                            "SetSecurityDescriptorDacl に失敗しました: {}",
+                            std::io::Error::last_os_error()
+                        ))
                     } else {
-                        null_mut()
+                        Ok(())
                     }
                 };
+                if let Err(msg) = sd_result {
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.bridge_error = Some(format!(
+                            "共有メモリのセキュリティ属性の設定に失敗しました: {}",
+                            msg
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                sa.lp_security_descriptor = sd_ptr;
+                let sa_ptr = &mut sa as *mut SecurityAttributes as *mut c_void;
 
                 let frame_map = unsafe {
                     CreateFileMappingW(
