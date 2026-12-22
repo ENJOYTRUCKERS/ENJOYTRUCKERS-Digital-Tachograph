@@ -49,6 +49,38 @@ pub struct DetectedGEvent {
     pub y: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectedSafetyAlertKind {
+    Speeding,
+    HighRpm,
+    LongIdle,
+    ShoulderOffroad,
+}
+
+impl DetectedSafetyAlertKind {
+    pub fn as_event_type(&self) -> &'static str {
+        match self {
+            DetectedSafetyAlertKind::Speeding => "speeding",
+            DetectedSafetyAlertKind::HighRpm => "high_rpm",
+            DetectedSafetyAlertKind::LongIdle => "long_idle",
+            DetectedSafetyAlertKind::ShoulderOffroad => "shoulder_offroad",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedSafetyAlert {
+    pub kind: DetectedSafetyAlertKind,
+    pub severity: String,
+    pub message: String,
+    pub value: f64,
+    pub threshold: f64,
+    pub speed_kmh: f64,
+    pub speed_limit_kmh: f64,
+}
+
 pub const RULE_430_LIMIT_SEC: u64 = 14_400; // 4 hours
 pub const RULE_430_WARNING_SEC: u64 = 12_600; // 3.5 hours
 pub const RULE_430_REQUIRED_BREAK_SEC: u64 = 1_800; // 30 minutes cumulative
@@ -93,10 +125,13 @@ pub struct SafetyAnalyzer {
     pub max_continuous_driving_sec: u64,
     pub total_driving_sec: u64,
     pub current_non_driving_streak_sec: u64,
+    pub flushed_non_driving_sec: u64,
     pub break_bank_sec: u64,
     pub total_valid_break_sec: u64,
     pub is_430_warning: bool,
     pub is_430_violation: bool,
+    pub had_any_430_violation: bool,
+    pub violation_430_count: u32,
     pub alerted_430_warning: bool,
     pub alerted_430_violation: bool,
 
@@ -107,6 +142,17 @@ pub struct SafetyAnalyzer {
     pub rpm_over_seconds: u32,
     pub idle_seconds: u32,
     pub shoulder_offroad_seconds: u32,
+
+    // Real-time alert streak & cooldown tracking (logical session elapsed seconds)
+    session_tick_sec: u64,
+    speeding_streak_sec: u64,
+    rpm_over_streak_sec: u64,
+    idle_streak_sec: u64,
+    offroad_streak_sec: u64,
+    last_speeding_alert_sec: Option<u64>,
+    last_rpm_alert_sec: Option<u64>,
+    last_idle_alert_sec: Option<u64>,
+    last_offroad_alert_sec: Option<u64>,
 }
 
 impl Default for SafetyAnalyzer {
@@ -149,10 +195,13 @@ impl SafetyAnalyzer {
             max_continuous_driving_sec: 0,
             total_driving_sec: 0,
             current_non_driving_streak_sec: 0,
+            flushed_non_driving_sec: 0,
             break_bank_sec: 0,
             total_valid_break_sec: 0,
             is_430_warning: false,
             is_430_violation: false,
+            had_any_430_violation: false,
+            violation_430_count: 0,
             alerted_430_warning: false,
             alerted_430_violation: false,
             driving_samples: 0,
@@ -162,6 +211,15 @@ impl SafetyAnalyzer {
             rpm_over_seconds: 0,
             idle_seconds: 0,
             shoulder_offroad_seconds: 0,
+            session_tick_sec: 0,
+            speeding_streak_sec: 0,
+            rpm_over_streak_sec: 0,
+            idle_streak_sec: 0,
+            offroad_streak_sec: 0,
+            last_speeding_alert_sec: None,
+            last_rpm_alert_sec: None,
+            last_idle_alert_sec: None,
+            last_offroad_alert_sec: None,
         }
     }
 
@@ -431,7 +489,16 @@ impl SafetyAnalyzer {
         emitted
     }
 
-    /// 1Hz tick for Japanese 430 continuous-driving rule & speed/RPM/offroad counters.
+    fn reset_430_cycle(&mut self) {
+        self.continuous_driving_sec = 0;
+        self.break_bank_sec = 0;
+        self.is_430_warning = false;
+        self.is_430_violation = false;
+        self.alerted_430_warning = false;
+        self.alerted_430_violation = false;
+    }
+
+    /// 1Hz tick for Japanese 430 continuous-driving rule & speed/RPM/offroad counters + real-time alerts.
     pub fn on_1hz_tick(
         &mut self,
         is_working: bool,
@@ -444,26 +511,39 @@ impl SafetyAnalyzer {
         engine_enabled: bool,
         wheel_offroad: bool,
         elapsed_secs: u64,
-    ) {
+    ) -> Vec<DetectedSafetyAlert> {
+        let mut alerts = Vec::new();
         if !is_working || is_paused || elapsed_secs == 0 {
-            return;
+            return alerts;
         }
 
         let dt = elapsed_secs.min(5);
+        self.session_tick_sec = self.session_tick_sec.saturating_add(dt);
+        let now_tick = self.session_tick_sec;
         let is_moving = speed_kmh.abs() > 1.0;
 
+        fn can_emit_alert(last: Option<u64>, now: u64, cooldown: u64) -> bool {
+            match last {
+                Some(prev) => now.saturating_sub(prev) >= cooldown,
+                None => true,
+            }
+        }
+
         if is_driving_work && is_moving {
-            // Flush non-driving split rest only if >= 10 minutes
+            // Flush non-driving split rest only if >= 10 minutes (avoid double counting already-flushed portion)
             if self.current_non_driving_streak_sec >= RULE_430_MIN_SPLIT_SEC {
-                self.break_bank_sec += self.current_non_driving_streak_sec;
-                self.total_valid_break_sec += self.current_non_driving_streak_sec;
+                let unflushed = self
+                    .current_non_driving_streak_sec
+                    .saturating_sub(self.flushed_non_driving_sec);
+                self.break_bank_sec += unflushed;
+                self.total_valid_break_sec += unflushed;
                 if self.break_bank_sec >= RULE_430_REQUIRED_BREAK_SEC {
-                    self.continuous_driving_sec = 0;
-                    self.break_bank_sec = 0;
-                    self.alerted_430_warning = false;
+                    self.reset_430_cycle();
                 }
             }
             self.current_non_driving_streak_sec = 0;
+            self.flushed_non_driving_sec = 0;
+            self.idle_streak_sec = 0;
 
             self.continuous_driving_sec += dt;
             self.total_driving_sec += dt;
@@ -474,7 +554,11 @@ impl SafetyAnalyzer {
                 self.is_430_warning = true;
             }
             if self.continuous_driving_sec > RULE_430_LIMIT_SEC {
-                self.is_430_violation = true;
+                if !self.is_430_violation {
+                    self.is_430_violation = true;
+                    self.had_any_430_violation = true;
+                    self.violation_430_count = self.violation_430_count.saturating_add(1);
+                }
             }
 
             // Speed & RPM & offroad metrics
@@ -485,36 +569,134 @@ impl SafetyAnalyzer {
                 if over > self.max_speed_over_kmh {
                     self.max_speed_over_kmh = over;
                 }
+                self.speeding_streak_sec += dt;
+                if self.speeding_streak_sec >= 5
+                    && can_emit_alert(self.last_speeding_alert_sec, now_tick, 60)
+                {
+                    self.last_speeding_alert_sec = Some(now_tick);
+                    alerts.push(DetectedSafetyAlert {
+                        kind: DetectedSafetyAlertKind::Speeding,
+                        severity: if over >= 20.0 {
+                            "critical".to_string()
+                        } else {
+                            "warning".to_string()
+                        },
+                        message: format!(
+                            "速度超過を検知しました（制限 {:.0}km/h に対し {:.0}km/h）",
+                            speed_limit_kmh,
+                            speed_kmh.abs()
+                        ),
+                        value: (speed_kmh.abs() * 10.0).round() / 10.0,
+                        threshold: speed_limit_kmh + 5.0,
+                        speed_kmh: speed_kmh.abs(),
+                        speed_limit_kmh,
+                    });
+                }
             } else {
                 self.compliant_speed_samples += 1;
+                self.speeding_streak_sec = 0;
             }
 
             if rpm_limit > 0.0 && rpm > rpm_limit * 0.9 {
                 self.rpm_over_seconds += dt as u32;
+                self.rpm_over_streak_sec += dt;
+                if self.rpm_over_streak_sec >= 5
+                    && can_emit_alert(self.last_rpm_alert_sec, now_tick, 60)
+                {
+                    self.last_rpm_alert_sec = Some(now_tick);
+                    let threshold = rpm_limit * 0.9;
+                    alerts.push(DetectedSafetyAlert {
+                        kind: DetectedSafetyAlertKind::HighRpm,
+                        severity: "warning".to_string(),
+                        message: format!(
+                            "高回転走行を検知しました（{:.0} rpm）",
+                            rpm
+                        ),
+                        value: rpm.round(),
+                        threshold: threshold.round(),
+                        speed_kmh: speed_kmh.abs(),
+                        speed_limit_kmh,
+                    });
+                }
+            } else {
+                self.rpm_over_streak_sec = 0;
             }
+
             if wheel_offroad && speed_kmh.abs() > 15.0 {
                 self.shoulder_offroad_seconds += dt as u32;
+                self.offroad_streak_sec += dt;
+                if self.offroad_streak_sec >= 3
+                    && can_emit_alert(self.last_offroad_alert_sec, now_tick, 30)
+                {
+                    self.last_offroad_alert_sec = Some(now_tick);
+                    alerts.push(DetectedSafetyAlert {
+                        kind: DetectedSafetyAlertKind::ShoulderOffroad,
+                        severity: "warning".to_string(),
+                        message: "路肩・未舗装路走行を検知しました".to_string(),
+                        value: speed_kmh.abs(),
+                        threshold: 15.0,
+                        speed_kmh: speed_kmh.abs(),
+                        speed_limit_kmh,
+                    });
+                }
+            } else {
+                self.offroad_streak_sec = 0;
             }
         } else {
             // Stationary or non-driving (rest, break, loading, unloading, ferry, wait...)
+            self.speeding_streak_sec = 0;
+            self.rpm_over_streak_sec = 0;
+            self.offroad_streak_sec = 0;
             self.current_non_driving_streak_sec += dt;
-            if self.break_bank_sec + self.current_non_driving_streak_sec >= RULE_430_REQUIRED_BREAK_SEC
-                && self.current_non_driving_streak_sec >= RULE_430_MIN_SPLIT_SEC
+
+            let unflushed = self
+                .current_non_driving_streak_sec
+                .saturating_sub(self.flushed_non_driving_sec);
+            if self.current_non_driving_streak_sec >= RULE_430_MIN_SPLIT_SEC
+                && self.break_bank_sec + unflushed >= RULE_430_REQUIRED_BREAK_SEC
             {
-                self.continuous_driving_sec = 0;
+                self.total_valid_break_sec += unflushed;
+                self.flushed_non_driving_sec = self.current_non_driving_streak_sec;
+                self.reset_430_cycle();
             }
+
             if engine_enabled && !is_moving {
                 self.idle_seconds += dt as u32;
+                self.idle_streak_sec += dt;
+                if self.idle_streak_sec >= 180
+                    && can_emit_alert(self.last_idle_alert_sec, now_tick, 300)
+                {
+                    self.last_idle_alert_sec = Some(now_tick);
+                    alerts.push(DetectedSafetyAlert {
+                        kind: DetectedSafetyAlertKind::LongIdle,
+                        severity: "info".to_string(),
+                        message: format!(
+                            "長時間アイドリングを検知しました（{}分）",
+                            self.idle_streak_sec / 60
+                        ),
+                        value: self.idle_streak_sec as f64,
+                        threshold: 180.0,
+                        speed_kmh: speed_kmh.abs(),
+                        speed_limit_kmh,
+                    });
+                }
+            } else {
+                self.idle_streak_sec = 0;
             }
         }
+
+        alerts
     }
 
     pub fn finalize_break_totals(&self) -> (u64, u64) {
         let mut bank = self.break_bank_sec;
         let mut valid_total = self.total_valid_break_sec;
         if self.current_non_driving_streak_sec >= RULE_430_MIN_SPLIT_SEC {
-            bank += self.current_non_driving_streak_sec;
-            valid_total += self.current_non_driving_streak_sec;
+            let unflushed = self
+                .current_non_driving_streak_sec
+                .saturating_sub(self.flushed_non_driving_sec);
+            bank += unflushed;
+            valid_total += unflushed;
         }
         (bank, valid_total)
     }
@@ -560,8 +742,13 @@ impl SafetyAnalyzer {
         serde_json::json!({
             "maxContinuousDrivingSec": self.max_continuous_driving_sec,
             "totalDrivingSec": self.total_driving_sec,
+            "totalDrivingSeconds": self.total_driving_sec,
+            "realDrivingSeconds": self.total_driving_sec,
             "totalBreakSec": total_valid_break_sec,
-            "violation430": self.is_430_violation,
+            "totalBreakSeconds": total_valid_break_sec,
+            "violation430": self.had_any_430_violation,
+            "is430Violation": self.had_any_430_violation,
+            "violation430Count": self.violation_430_count,
             "gScore": score,
             "gRank": rank,
             "harshAccelCount": self.harsh_accel_count,
@@ -615,5 +802,96 @@ mod tests {
             analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
         }
         assert!(analyzer.is_430_violation);
+        assert_eq!(analyzer.violation_430_count, 1);
+    }
+
+    #[test]
+    fn on_1hz_tick_resets_430_flags_after_30min_break_and_accumulates_violations() {
+        let mut analyzer = SafetyAnalyzer::new();
+        // Exceed 4h once
+        for _ in 0..2900 {
+            analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        }
+        assert!(analyzer.is_430_warning);
+        assert!(analyzer.is_430_violation);
+        assert_eq!(analyzer.violation_430_count, 1);
+
+        // Take a continuous 30-min rest (360 * 5s = 1800s)
+        for _ in 0..360 {
+            analyzer.on_1hz_tick(true, false, false, 0.0, 80.0, 0.0, 2200.0, false, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert!(!analyzer.is_430_warning);
+        assert!(!analyzer.is_430_violation);
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
+
+        // Resume and exceed 4h a second time
+        for _ in 0..2900 {
+            analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        }
+        assert!(analyzer.is_430_violation);
+        assert_eq!(analyzer.violation_430_count, 2);
+        assert!(analyzer.had_any_430_violation);
+        // Ensure break wasn't double counted on resume
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
+    }
+
+    #[test]
+    fn on_1hz_tick_resets_430_flags_with_split_breaks_10m_plus_20m() {
+        let mut analyzer = SafetyAnalyzer::new();
+        for _ in 0..2600 {
+            analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        }
+        assert!(analyzer.is_430_warning);
+
+        // 10-min split break (120 * 5s = 600s)
+        for _ in 0..120 {
+            analyzer.on_1hz_tick(true, false, false, 0.0, 80.0, 0.0, 2200.0, false, false, 5);
+        }
+        assert!(analyzer.is_430_warning);
+
+        // Drive briefly (flushes 600s into bank)
+        analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        assert_eq!(analyzer.break_bank_sec, 600);
+
+        // 20-min split break (240 * 5s = 1200s)
+        for _ in 0..240 {
+            analyzer.on_1hz_tick(true, false, false, 0.0, 80.0, 0.0, 2200.0, false, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert!(!analyzer.is_430_warning);
+        assert!(!analyzer.is_430_violation);
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
+    }
+
+    #[test]
+    fn on_1hz_tick_emits_safety_alerts_with_cooldown() {
+        let mut analyzer = SafetyAnalyzer::new();
+        let mut speeding_alerts = 0;
+        let mut rpm_alerts = 0;
+        let mut offroad_alerts = 0;
+        for _ in 0..10 {
+            for alert in analyzer.on_1hz_tick(true, false, true, 95.0, 80.0, 2100.0, 2200.0, true, true, 1) {
+                match alert.kind {
+                    DetectedSafetyAlertKind::Speeding => speeding_alerts += 1,
+                    DetectedSafetyAlertKind::HighRpm => rpm_alerts += 1,
+                    DetectedSafetyAlertKind::ShoulderOffroad => offroad_alerts += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(speeding_alerts, 1);
+        assert_eq!(rpm_alerts, 1);
+        assert_eq!(offroad_alerts, 1);
+
+        let mut idle_alerts = 0;
+        for _ in 0..40 {
+            for alert in analyzer.on_1hz_tick(true, false, false, 0.0, 80.0, 600.0, 2200.0, true, false, 5) {
+                if alert.kind == DetectedSafetyAlertKind::LongIdle {
+                    idle_alerts += 1;
+                }
+            }
+        }
+        assert_eq!(idle_alerts, 1);
     }
 }

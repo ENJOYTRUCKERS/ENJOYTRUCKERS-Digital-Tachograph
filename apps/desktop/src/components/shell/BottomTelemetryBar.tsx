@@ -82,7 +82,13 @@ export const BottomTelemetryBar: React.FC<BottomTelemetryBarProps> = ({
           </button>
         )}
         <span>{ROAD_LABELS[workState.road_type] || "一般道"}</span>
-        <span>{workState.is_loaded ? "実車" : "空車"}</span>
+        <span>
+          {workState.is_loaded
+            ? "実車"
+            : workState.vehicle_mode === "bus"
+            ? "回送"
+            : "空車"}
+        </span>
       </div>
     </footer>
   );

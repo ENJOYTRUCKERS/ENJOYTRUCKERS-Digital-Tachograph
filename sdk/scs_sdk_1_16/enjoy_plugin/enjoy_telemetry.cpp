@@ -30,9 +30,10 @@
 #include <thread>
 #include <vector>
 
-// SCS Telemetry SDK 1.16
+// SCS Telemetry SDK 1.16 + Input SDK 1.00
 #include "../include/scssdk_telemetry.h"
 #include "../include/scssdk_telemetry_event.h"
+#include "../include/scssdk_input.h"
 #include "../include/common/scssdk_telemetry_common_channels.h"
 #include "../include/common/scssdk_telemetry_common_configs.h"
 #include "../include/common/scssdk_telemetry_common_gameplay_events.h"
@@ -828,6 +829,96 @@ std::string BuildPortalFallbackJson(const TelemetryState& copy) {
     return out;
 }
 
+// --- SCS Input SDK pulse queue ---
+struct PendingInputPulse {
+    scs_u32_t input_index;
+    bool press_sent;
+};
+
+static const scs_input_device_input_t kEnjoyInputs[] = {
+    { "hazard_warning", "Hazard Warning", SCS_VALUE_TYPE_bool, 0 },
+    { "beacon",         "Beacon Light",   SCS_VALUE_TYPE_bool, 0 },
+    { "parking_brake",  "Parking Brake",  SCS_VALUE_TYPE_bool, 0 },
+    { "engine_toggle",  "Engine Toggle",  SCS_VALUE_TYPE_bool, 0 },
+    { "horn",           "Horn",           SCS_VALUE_TYPE_bool, 0 },
+    { "wipers",         "Wipers",         SCS_VALUE_TYPE_bool, 0 },
+    { "lights",         "Lights",         SCS_VALUE_TYPE_bool, 0 },
+    { "high_beam",      "High Beam",      SCS_VALUE_TYPE_bool, 0 },
+    { "door_toggle",    "Door Toggle",    SCS_VALUE_TYPE_bool, 0 },
+};
+
+static std::mutex input_mutex;
+static std::deque<PendingInputPulse> input_queue;
+static std::atomic<bool> input_device_active{false};
+
+static void EnqueueInputCommand(const std::string& rawCmd) {
+    std::string cmd;
+    cmd.reserve(rawCmd.size());
+    for (unsigned char ch : rawCmd) {
+        if (!std::isspace(ch)) {
+            cmd.push_back(static_cast<char>(std::tolower(ch)));
+        }
+    }
+    const scs_u32_t count = static_cast<scs_u32_t>(sizeof(kEnjoyInputs) / sizeof(kEnjoyInputs[0]));
+    for (scs_u32_t i = 0; i < count; ++i) {
+        if (cmd == kEnjoyInputs[i].name) {
+            std::lock_guard<std::mutex> lock(input_mutex);
+            if (input_queue.size() < 32) {
+                input_queue.push_back(PendingInputPulse{ i, false });
+            }
+            break;
+        }
+    }
+}
+
+static void ParseInputCommandsFromResponse(const std::string& body) {
+    size_t start = 0;
+    while (start < body.size()) {
+        size_t end = body.find('\n', start);
+        if (end == std::string::npos) {
+            end = body.size();
+        }
+        std::string line = body.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.rfind("CMD:", 0) == 0) {
+            EnqueueInputCommand(line.substr(4));
+        }
+        start = end + 1;
+    }
+}
+
+static SCSAPI_VOID enjoy_input_active_cb(const scs_u8_t active, const scs_context_t context) {
+    UNUSED(context);
+    input_device_active.store(active != 0);
+}
+
+static SCSAPI_RESULT enjoy_input_event_cb(
+    scs_input_event_t* const event_info,
+    const scs_u32_t flags,
+    const scs_context_t context) {
+    UNUSED(flags);
+    UNUSED(context);
+    if (!event_info) {
+        return SCS_RESULT_generic_error;
+    }
+    std::lock_guard<std::mutex> lock(input_mutex);
+    if (input_queue.empty()) {
+        return SCS_RESULT_not_found;
+    }
+    PendingInputPulse& front = input_queue.front();
+    event_info->input_index = front.input_index;
+    if (!front.press_sent) {
+        event_info->value_bool.value = 1;
+        front.press_sent = true;
+    } else {
+        event_info->value_bool.value = 0;
+        input_queue.pop_front();
+    }
+    return SCS_RESULT_ok;
+}
+
 void WaitInterruptible(uint32_t ms) {
     std::unique_lock<std::mutex> lock(sleep_mutex);
     sleep_cv.wait_for(lock, std::chrono::milliseconds(ms), []() { return !thread_running.load(); });
@@ -913,6 +1004,17 @@ void DesktopSenderLoop() {
                         statusCode >= 200 &&
                         statusCode < 300) {
                         deliveredOk = true;
+                        std::string respBody;
+                        char buf[256];
+                        DWORD bytesRead = 0;
+                        while (respBody.size() < 1024 &&
+                               InternetReadFile(hReq, buf, sizeof(buf) - 1, &bytesRead) &&
+                               bytesRead > 0) {
+                            respBody.append(buf, bytesRead);
+                        }
+                        if (respBody.find("CMD:") != std::string::npos) {
+                            ParseInputCommandsFromResponse(respBody);
+                        }
                     }
                 }
                 InternetCloseHandle(hReq);
@@ -1798,6 +1900,34 @@ SCSAPI_VOID scs_telemetry_shutdown(void) {
             portal_thread.join();
         }
     }
+}
+
+SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_init_params_t* const params) {
+    if (version != SCS_INPUT_VERSION_1_00) {
+        return SCS_RESULT_unsupported;
+    }
+    const auto* version_params = static_cast<const scs_input_init_params_v100_t*>(params);
+    if (!version_params || !version_params->register_device) {
+        return SCS_RESULT_generic_error;
+    }
+
+    scs_input_device_t device = {};
+    device.name = "enjoy_dts_input";
+    device.display_name = "ENJOY DTS G1D3 Input";
+    device.type = SCS_INPUT_DEVICE_TYPE_generic;
+    device.input_count = static_cast<scs_u32_t>(sizeof(kEnjoyInputs) / sizeof(kEnjoyInputs[0]));
+    device.inputs = kEnjoyInputs;
+    device.callback_context = nullptr;
+    device.input_active_callback = enjoy_input_active_cb;
+    device.input_event_callback = enjoy_input_event_cb;
+
+    return version_params->register_device(&device);
+}
+
+SCSAPI_VOID scs_input_shutdown(void) {
+    input_device_active.store(false);
+    std::lock_guard<std::mutex> lock(input_mutex);
+    input_queue.clear();
 }
 
 #ifdef _WIN32

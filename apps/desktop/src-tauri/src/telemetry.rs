@@ -232,12 +232,91 @@ pub struct GameplayEventData {
     pub attributes: serde_json::Value,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VehicleMode {
+    #[default]
+    Truck,
+    Bus,
+}
+
+impl VehicleMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            VehicleMode::Truck => "truck",
+            VehicleMode::Bus => "bus",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bus" | "coach" => VehicleMode::Bus,
+            _ => VehicleMode::Truck,
+        }
+    }
+
+    pub fn ja_label(&self) -> &'static str {
+        match self {
+            VehicleMode::Truck => "トラック",
+            VehicleMode::Bus => "バス",
+        }
+    }
+}
+
+pub fn detect_vehicle_mode_from_telemetry(tel: &TelemetryData) -> Option<VehicleMode> {
+    let haystack = [
+        tel.truck_brand_id.as_str(),
+        tel.truck_id.as_str(),
+        tel.truck_name.as_str(),
+        tel.cargo_id.as_str(),
+        tel.cargo_name.as_str(),
+        tel.job_market.as_str(),
+        tel.trailer_body_type.as_str(),
+    ]
+    .join(" ")
+    .to_ascii_lowercase();
+
+    if haystack.trim().is_empty() {
+        return None;
+    }
+
+    const BUS_KEYWORDS: &[&str] = &[
+        "coach",
+        "bus",
+        "passenger",
+        "touring",
+        "tourismo",
+        "setra",
+        "lions_coach",
+        "lion's coach",
+        "volvo_9700",
+        "irizar",
+        "neoplan",
+        "travego",
+        "interlink",
+        "crossway",
+    ];
+    if BUS_KEYWORDS.iter().any(|kw| haystack.contains(kw)) {
+        return Some(VehicleMode::Bus);
+    }
+
+    if !tel.truck_id.trim().is_empty()
+        || !tel.truck_brand_id.trim().is_empty()
+        || !tel.cargo_id.trim().is_empty()
+    {
+        return Some(VehicleMode::Truck);
+    }
+
+    None
+}
+
 #[derive(Default, Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct TelemetryData {
     pub sdk_version: u32,
     pub token: String,
     pub game: String,
+    pub server: String,
 
     pub paused: bool,
     pub simulation_time: f64,
@@ -264,10 +343,30 @@ pub struct TelemetryData {
     pub g_longitudinal: f64,
     pub g_jerk: f64,
 
+    // Gyro angular velocities from SDK 1.16
+    pub vel_angular_x: f64,
+    pub vel_angular_y: f64,
+    pub vel_angular_z: f64,
+    pub cabin_angular_vel_x: f64,
+    pub cabin_angular_vel_y: f64,
+    pub cabin_angular_vel_z: f64,
+
     // Cabin offset (meters) for optional in-cab shake linkage
     pub cabin_offset_x: f64,
     pub cabin_offset_y: f64,
     pub cabin_offset_z: f64,
+
+    // Optional vehicle & peripheral sensors (4ch temp, doors, health/alcohol)
+    pub temp_ch1: Option<f64>,
+    pub temp_ch2: Option<f64>,
+    pub temp_ch3: Option<f64>,
+    pub temp_ch4: Option<f64>,
+    pub door_cargo_open: bool,
+    pub door_passenger_open: bool,
+    pub alcohol_mg_l: Option<f64>,
+    pub bp_sys: Option<u16>,
+    pub bp_dia: Option<u16>,
+    pub body_temp_c: Option<f64>,
 
     pub speed: f64,
     pub engine_rpm: f64,
@@ -396,12 +495,25 @@ pub enum WorkType {
     Driving,
     Loading,
     Unloading,
+    LoadArrive,
+    UnloadArrive,
     Rest,
     Break,
     Ferry,
     Train,
     Refuel,
+    Wash,
+    Inspect,
     Wait,
+    CargoWait,
+    CargoAux,
+    VehicleAux,
+    OtherWork,
+    BusDeadhead,
+    BusPassengerWait,
+    BusSightseeingWait,
+    BusBoarding,
+    BusGuideMeeting,
     Idle,
 }
 
@@ -411,12 +523,25 @@ impl WorkType {
             WorkType::Driving => "driving",
             WorkType::Loading => "loading",
             WorkType::Unloading => "unloading",
+            WorkType::LoadArrive => "load_arrive",
+            WorkType::UnloadArrive => "unload_arrive",
             WorkType::Rest => "rest",
             WorkType::Break => "break",
             WorkType::Ferry => "ferry",
             WorkType::Train => "train",
             WorkType::Refuel => "refuel",
+            WorkType::Wash => "wash",
+            WorkType::Inspect => "inspect",
             WorkType::Wait => "wait",
+            WorkType::CargoWait => "cargo_wait",
+            WorkType::CargoAux => "cargo_aux",
+            WorkType::VehicleAux => "vehicle_aux",
+            WorkType::OtherWork => "other_work",
+            WorkType::BusDeadhead => "bus_deadhead",
+            WorkType::BusPassengerWait => "bus_passenger_wait",
+            WorkType::BusSightseeingWait => "bus_sightseeing_wait",
+            WorkType::BusBoarding => "bus_boarding",
+            WorkType::BusGuideMeeting => "bus_guide_meeting",
             WorkType::Idle => "idle",
         }
     }
@@ -426,12 +551,25 @@ impl WorkType {
             "driving" | "drive" => WorkType::Driving,
             "loading" | "load" => WorkType::Loading,
             "unloading" | "unload" => WorkType::Unloading,
+            "load_arrive" => WorkType::LoadArrive,
+            "unload_arrive" => WorkType::UnloadArrive,
             "rest" | "resting" => WorkType::Rest,
             "break" | "sleep" => WorkType::Break,
             "ferry" => WorkType::Ferry,
             "train" => WorkType::Train,
             "refuel" | "fuel" => WorkType::Refuel,
+            "wash" | "car_wash" => WorkType::Wash,
+            "inspect" | "inspection" => WorkType::Inspect,
             "wait" | "waiting" => WorkType::Wait,
+            "cargo_wait" => WorkType::CargoWait,
+            "cargo_aux" => WorkType::CargoAux,
+            "vehicle_aux" => WorkType::VehicleAux,
+            "other_work" => WorkType::OtherWork,
+            "bus_deadhead" | "deadhead" => WorkType::BusDeadhead,
+            "bus_passenger_wait" | "passenger_wait" => WorkType::BusPassengerWait,
+            "bus_sightseeing_wait" | "sightseeing_wait" => WorkType::BusSightseeingWait,
+            "bus_boarding" | "boarding" => WorkType::BusBoarding,
+            "bus_guide_meeting" | "guide_meeting" => WorkType::BusGuideMeeting,
             _ => WorkType::Idle,
         }
     }
@@ -441,14 +579,38 @@ impl WorkType {
             WorkType::Driving => "走行中",
             WorkType::Loading => "荷積中",
             WorkType::Unloading => "荷卸中",
+            WorkType::LoadArrive => "積着",
+            WorkType::UnloadArrive => "卸着",
             WorkType::Rest => "休憩中",
             WorkType::Break => "休息中",
             WorkType::Ferry => "フェリー",
             WorkType::Train => "鉄道移動",
             WorkType::Refuel => "給油中",
+            WorkType::Wash => "洗車中",
+            WorkType::Inspect => "点検中",
             WorkType::Wait => "待機中",
+            WorkType::CargoWait => "荷待中",
+            WorkType::CargoAux => "荷附帯",
+            WorkType::VehicleAux => "自附帯",
+            WorkType::OtherWork => "他作業",
+            WorkType::BusDeadhead => "回送中",
+            WorkType::BusPassengerWait => "乗客待機",
+            WorkType::BusSightseeingWait => "観光待機",
+            WorkType::BusBoarding => "乗降中",
+            WorkType::BusGuideMeeting => "ガイド打合せ",
             WorkType::Idle => "業務終了",
         }
+    }
+
+    pub fn is_driving_work(&self) -> bool {
+        matches!(self, WorkType::Driving | WorkType::BusDeadhead)
+    }
+
+    pub fn is_rest_like(&self) -> bool {
+        matches!(
+            self,
+            WorkType::Rest | WorkType::Break | WorkType::Ferry | WorkType::Train
+        )
     }
 }
 
@@ -522,6 +684,16 @@ pub struct WorkState {
     pub distance_driven_km: f64,
     pub work_status_label: String,
     pub pending_queue_count: usize,
+    // Vehicle mode (Truck / Coach DLC Bus) & Pre-departure / Crew state
+    pub vehicle_mode: VehicleMode,
+    pub vehicle_mode_auto: bool,
+    pub two_man_mode: bool,
+    pub co_driver_id: String,
+    pub co_driver_name: String,
+    pub daily_inspection_done: bool,
+    pub alcohol_pre_checked: bool,
+    pub alcohol_post_checked: bool,
+    pub last_alcohol_mg_l: Option<f64>,
 }
 
 impl Default for WorkState {
@@ -565,6 +737,15 @@ impl Default for WorkState {
             distance_driven_km: 0.0,
             work_status_label: "業務終了".to_string(),
             pending_queue_count: 0,
+            vehicle_mode: VehicleMode::Truck,
+            vehicle_mode_auto: true,
+            two_man_mode: false,
+            co_driver_id: String::new(),
+            co_driver_name: String::new(),
+            daily_inspection_done: false,
+            alcohol_pre_checked: false,
+            alcohol_post_checked: false,
+            last_alcohol_mg_l: None,
         }
     }
 }
@@ -604,6 +785,12 @@ pub struct AppConfig {
     #[serde(default = "default_ignition_shutdown_delay_sec")]
     pub ignition_shutdown_delay_sec: u16,
     #[serde(default)]
+    pub vehicle_mode: VehicleMode,
+    #[serde(default = "default_true")]
+    pub vehicle_mode_auto: bool,
+    #[serde(default)]
+    pub auto_empty_after_unload: bool,
+    #[serde(default)]
     pub feature_flags: HashMap<String, bool>,
 }
 
@@ -626,6 +813,9 @@ impl Default for AppConfig {
             ignition_power_mode: default_ignition_power_mode(),
             ignition_off_behavior: default_ignition_off_behavior(),
             ignition_shutdown_delay_sec: default_ignition_shutdown_delay_sec(),
+            vehicle_mode: VehicleMode::Truck,
+            vehicle_mode_auto: true,
+            auto_empty_after_unload: false,
             feature_flags: HashMap::new(),
         }
     }
