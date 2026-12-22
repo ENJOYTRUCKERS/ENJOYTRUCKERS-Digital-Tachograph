@@ -399,10 +399,45 @@ export interface TelemetryPortStatus {
   bindError: string | null;
 }
 
+export type PeripheralKind =
+  | "ic_card_reader"
+  | "alcohol_checker"
+  | "blood_pressure_monitor"
+  | "thermometer"
+  | "voice_handset"
+  | "operation_pad_six_status";
+
+export interface PeripheralDeviceInfo {
+  id: string;
+  kind: PeripheralKind;
+  vendor: string;
+  model: string;
+  transport: string;
+  connected: boolean;
+  mode: string;
+  notes: string;
+}
+
+export interface PeripheralConfig {
+  preferRealHardware: Record<string, boolean>;
+  alcoholWatchDir: string;
+  localIcSalt: string;
+  sixStatusBindings: string[];
+}
+
+export interface PeripheralTestResult {
+  deviceId: string;
+  kind: PeripheralKind;
+  ok: boolean;
+  mode: string;
+  message: string;
+  sampleValue?: Record<string, unknown> | null;
+}
+
 export interface AppConfig {
   telemetry_token: string;
   smart_auto_mode: boolean;
-  driving_view_pattern: "A" | "B" | "C";
+  driving_view_pattern: "A" | "B" | "C" | "D";
   overlay_opacity: number;
   voice_enabled: boolean;
   voice_extra_cab_eq?: boolean;
@@ -419,6 +454,10 @@ export interface AppConfig {
   vehicle_mode?: VehicleMode;
   vehicle_mode_auto?: boolean;
   auto_empty_after_unload?: boolean;
+  hardware_frame_enabled?: boolean;
+  six_status_widget_enabled?: boolean;
+  dts_teal_theme?: boolean;
+  custom_work_labels?: Record<string, string>;
   feature_flags: Record<string, boolean>;
 }
 

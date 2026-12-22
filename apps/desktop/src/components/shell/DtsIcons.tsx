@@ -237,3 +237,107 @@ export const DtsSearchIcon: React.FC<IconProps> = ({
     />
   </svg>
 );
+
+// --- DTS-G1D3 実機白シルエット SVG（作業メニュー用・OS絵文字不使用） ---
+
+export const DtsLoadIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="4" y="13" width="12" height="10" rx="1" />
+    <path d="M18 16h5l4 4v3h-9v-7z" />
+    <circle cx="9.5" cy="24.5" r="2.2" />
+    <circle cx="22.5" cy="24.5" r="2.2" />
+    <path d="M10 4v7m0 0l-3-3m3 3l3-3" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+  </svg>
+);
+
+export const DtsUnloadIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="4" y="13" width="12" height="10" rx="1" fill="none" stroke="currentColor" strokeWidth="2" />
+    <path d="M18 16h5l4 4v3h-9v-7z" />
+    <circle cx="9.5" cy="24.5" r="2.2" />
+    <circle cx="22.5" cy="24.5" r="2.2" />
+    <path d="M10 11V4m0 0L7 7m3-3l3 3" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" fill="none" />
+  </svg>
+);
+
+export const DtsWaitIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="8" y="4" width="16" height="2.6" rx="1" />
+    <rect x="8" y="25.4" width="16" height="2.6" rx="1" />
+    <path d="M10 7l6 8-6 8h12l-6-8 6-8H10z" />
+  </svg>
+);
+
+export const DtsRestIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <path d="M6 12h15v8a5 5 0 0 1-5 5h-5a5 5 0 0 1-5-5v-8z" />
+    <path d="M21 14h2.5a3 3 0 0 1 0 6H21" fill="none" stroke="currentColor" strokeWidth="2.2" />
+    <rect x="5" y="26" width="18" height="2" rx="1" />
+    <path d="M11 6v3M16 5v4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" fill="none" />
+  </svg>
+);
+
+export const DtsInspectIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="7" y="6" width="18" height="22" rx="2" fill="none" stroke="currentColor" strokeWidth="2.2" />
+    <rect x="12" y="3.5" width="8" height="4" rx="1" />
+    <path d="M11 16l3.2 3.2L21 12.5" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+export const DtsRefuelIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="6" y="6" width="13" height="21" rx="2" />
+    <rect x="8.5" y="9" width="8" height="5" fill="#0b5c63" />
+    <path d="M19 11h3v10a2 2 0 0 0 4 0V11l-3-3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    <rect x="4" y="26" width="17" height="2.4" rx="1" />
+  </svg>
+);
+
+export const DtsWashIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <path d="M16 4c-4.5 6.4-8 10.7-8 15.2a8 8 0 0 0 16 0C24 14.7 20.5 10.4 16 4z" />
+    <path d="M12.5 19.5a3.5 3.5 0 0 0 3.5 3.5" fill="none" stroke="#0b5c63" strokeWidth="2" strokeLinecap="round" />
+  </svg>
+);
+
+export const DtsBreakIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="3" y="10" width="2.6" height="15" />
+    <rect x="26.4" y="15" width="2.6" height="10" />
+    <rect x="5" y="17" width="22" height="5" rx="1" />
+    <circle cx="10.5" cy="13.5" r="2.8" />
+    <path d="M15 16h10a2 2 0 0 1 2 2v1H15v-3z" />
+  </svg>
+);
+
+export const DtsReturnIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <polygon points="16,4 3,15 6.5,15 6.5,27 13,27 13,19 19,19 19,27 25.5,27 25.5,15 29,15" />
+  </svg>
+);
+
+export const DtsBusBoardIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <circle cx="11" cy="10" r="3.2" />
+    <path d="M5.5 24v-4.5A5.5 5.5 0 0 1 16.5 19.5V24z" />
+    <circle cx="22" cy="11" r="2.5" />
+    <path d="M18 24v-3.5a4 4 0 0 1 8 0V24z" />
+  </svg>
+);
+
+export const DtsBusDeadheadIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="currentColor" className={className}>
+    <rect x="4" y="6" width="24" height="17" rx="3" />
+    <rect x="6.5" y="9" width="19" height="7" fill="#0b5c63" rx="1" />
+    <circle cx="9.5" cy="24.5" r="2.3" />
+    <circle cx="22.5" cy="24.5" r="2.3" />
+  </svg>
+);
+
+export const DtsBusTourIcon: React.FC<IconProps> = ({ className = "w-8 h-8" }) => (
+  <svg viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="2.2" className={className}>
+    <circle cx="16" cy="16" r="11" />
+    <polygon points="16,9 19,16 16,23 13,16" fill="currentColor" stroke="none" />
+  </svg>
+);

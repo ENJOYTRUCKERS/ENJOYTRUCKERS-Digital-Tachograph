@@ -11,7 +11,7 @@ import type {
 
 export interface CompanionUiStatePayload {
   currentView: DtsViewId;
-  drivingPattern: "A" | "B" | "C";
+  drivingPattern: "A" | "B" | "C" | "D";
   driverDisplayName: string;
   isOnline: boolean;
   powerState: "off" | "booting" | "on" | "shutting_down";

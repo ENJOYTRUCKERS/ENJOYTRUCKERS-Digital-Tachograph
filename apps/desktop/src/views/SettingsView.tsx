@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { QrCodeSvg } from "../components/QrCodeSvg";
+import { PeripheralManagerPanel } from "../components/PeripheralManagerPanel";
 import type {
   CompanionInfo,
   DesktopFeatureFlags,
@@ -698,7 +699,13 @@ interface SettingsViewProps {
   smartAutoMode: boolean;
   voiceEnabled: boolean;
   voiceCabDspEnabled?: boolean;
-  drivingPattern: "A" | "B" | "C";
+  drivingPattern: "A" | "B" | "C" | "D";
+  hardwareFrameEnabled?: boolean;
+  sixStatusWidgetEnabled?: boolean;
+  dtsTealTheme?: boolean;
+  onToggleHardwareFrame?: () => void;
+  onToggleSixStatusWidget?: () => void;
+  onToggleTealTheme?: () => void;
   overlayState: OverlayState;
   companionInfo: CompanionInfo | null;
   featureFlags: DesktopFeatureFlags;
@@ -728,7 +735,7 @@ interface SettingsViewProps {
   onToggleSmartAuto: (enabled: boolean) => void;
   onToggleVoice: (enabled: boolean) => void;
   onToggleVoiceCabDsp?: (enabled: boolean) => void;
-  onChangeDrivingPattern: (p: "A" | "B" | "C") => void;
+  onChangeDrivingPattern: (p: "A" | "B" | "C" | "D") => void;
   onUpdateOverlay: (
     enabled: boolean,
     clickThrough: boolean,
@@ -775,6 +782,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   voiceEnabled,
   voiceCabDspEnabled = false,
   drivingPattern,
+  hardwareFrameEnabled = true,
+  sixStatusWidgetEnabled = false,
+  dtsTealTheme = true,
+  onToggleHardwareFrame,
+  onToggleSixStatusWidget,
+  onToggleTealTheme,
   overlayState,
   companionInfo,
   featureFlags,
@@ -935,18 +948,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="flex items-center justify-between">
               <span>標準走行画面</span>
               <div className="flex gap-1">
-                {(["A", "B", "C"] as const).map((p) => (
+                {(["D", "A", "B", "C"] as const).map((p) => (
                   <button
                     key={p}
                     type="button"
                     onClick={() => onChangeDrivingPattern(p)}
                     className={`px-2 py-0.5 font-bold rounded-[2px] ${
                       drivingPattern === p
-                        ? "bg-[#3ca4d4] text-white"
+                        ? "bg-[#0c6b73] text-white"
                         : "bg-[#2d2f45] text-zinc-300"
                     }`}
                   >
-                    {p === "A" ? "A:計器" : p === "B" ? "B:簡易" : "C:3軸G"}
+                    {p === "D" ? "D:法令" : p === "A" ? "A:計器" : p === "B" ? "B:簡易" : "C:3軸G"}
                   </button>
                 ))}
               </div>
@@ -1532,6 +1545,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
         )}
+
+        <PeripheralManagerPanel
+          hardwareFrameEnabled={hardwareFrameEnabled}
+          sixStatusWidgetEnabled={sixStatusWidgetEnabled}
+          dtsTealTheme={dtsTealTheme}
+          onToggleHardwareFrame={onToggleHardwareFrame}
+          onToggleSixStatusWidget={onToggleSixStatusWidget}
+          onToggleTealTheme={onToggleTealTheme}
+        />
 
         <div className="bg-[#151828] border border-[#2a2e45] p-2.5">
           <div className="font-bold text-[#64c4ed] mb-2">

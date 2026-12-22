@@ -5,6 +5,11 @@ import { computeInCabStyle } from "../../lib/inCabTransform";
 interface DtsShellProps {
   overlayState: OverlayState;
   isSos: boolean;
+  isRecording?: boolean;
+  hardwareFrameEnabled?: boolean;
+  onTopKeyPlus?: () => void;
+  onTopKeyMinus?: () => void;
+  onTopKeyAction?: () => void;
   inCabEnabled?: boolean;
   inCabVisible?: boolean;
   inCabPlacementMode?: boolean;
@@ -21,6 +26,11 @@ interface DtsShellProps {
 export const DtsShell: React.FC<DtsShellProps> = ({
   overlayState,
   isSos,
+  isRecording = false,
+  hardwareFrameEnabled = false,
+  onTopKeyPlus,
+  onTopKeyMinus,
+  onTopKeyAction,
   inCabEnabled = false,
   inCabVisible = true,
   inCabPlacementMode = false,
@@ -97,9 +107,46 @@ export const DtsShell: React.FC<DtsShellProps> = ({
     <div
       style={{ opacity }}
       className={`h-screen w-screen flex flex-col bg-[#0c0f1a] text-white font-sans overflow-hidden select-none relative ${
-        isSos ? "ring-2 ring-inset ring-red-600" : ""
-      }`}
+        hardwareFrameEnabled
+          ? "border-x-[6px] border-[#1d1f26] bg-[#14161c]"
+          : ""
+      } ${isSos ? "ring-2 ring-inset ring-red-600" : ""}`}
     >
+      {/* DTS-G1D3 上面物理キー ×3（正面左上 ＋ / －、右上第 3 キー） */}
+      {hardwareFrameEnabled && (
+        <div className="h-5 bg-gradient-to-b from-[#2b2e38] to-[#1a1c22] border-b border-[#0d0e12] px-4 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onTopKeyPlus}
+              title="上面物理キー: ＋ (拡大 / 音量+)"
+              className="px-2.5 h-3.5 bg-[#3b3f4c] hover:bg-[#4c5161] border border-[#111318] rounded-[2px] text-[10px] font-bold leading-none text-zinc-100"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              onClick={onTopKeyMinus}
+              title="上面物理キー: － (縮小 / 音量-)"
+              className="px-2.5 h-3.5 bg-[#3b3f4c] hover:bg-[#4c5161] border border-[#111318] rounded-[2px] text-[10px] font-bold leading-none text-zinc-100"
+            >
+              -
+            </button>
+          </div>
+          <span className="text-[9px] tracking-[0.22em] text-zinc-400 font-bold">
+            DTS-G1D3
+          </span>
+          <button
+            type="button"
+            onClick={onTopKeyAction}
+            title="上面物理キー: 第3キー (表示切替 / 手動記録)"
+            className="px-2.5 h-3.5 bg-[#3b3f4c] hover:bg-[#4c5161] border border-[#111318] rounded-[2px] text-[9px] font-bold leading-none text-zinc-100"
+          >
+            REC
+          </button>
+        </div>
+      )}
+
       {topBar}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -110,6 +157,40 @@ export const DtsShell: React.FC<DtsShellProps> = ({
         </div>
         {rightSidebar}
       </div>
+
+      {/* DTS-G1D3 下部銘板プレート（自 TDⅡ-94・メモリ/書込中 LED・青アイコン・スピーカーグリル） */}
+      {hardwareFrameEnabled && (
+        <div className="h-5 bg-gradient-to-b from-[#1e2027] to-[#121318] border-t border-[#2d303a] px-4 flex items-center justify-between text-[9px] text-zinc-400 shrink-0">
+          <div className="flex items-center gap-3">
+            <span className="font-mono font-bold tracking-wider text-zinc-300 border border-zinc-600/70 px-1.5 leading-tight">
+              自 TDⅡ-94
+            </span>
+            <span className="flex items-center gap-1">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isRecording ? "bg-emerald-400 shadow-[0_0_5px_#34d399]" : "bg-emerald-900"
+                }`}
+              />
+              メモリ
+            </span>
+            <span className="flex items-center gap-1">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isRecording ? "bg-emerald-400 animate-pulse shadow-[0_0_5px_#34d399]" : "bg-zinc-700"
+                }`}
+              />
+              書込中
+            </span>
+          </div>
+          <div className="flex items-center gap-1" aria-hidden="true">
+            {Array.from({ length: 12 }).map((_, i) => (
+              <span key={i} className="w-[2px] h-2 bg-zinc-700 rounded-full" />
+            ))}
+          </div>
+          <span className="w-2.5 h-2.5 rounded-sm bg-[#2563eb]" title="DTS-G1D3 Status" />
+        </div>
+      )}
+
       {shutdownCountdownSec !== null && shutdownCountdownSec > 0 && (
         <div className="absolute inset-x-0 bottom-8 z-40 flex justify-center pointer-events-none">
           <div className="px-3.5 py-1.5 rounded-lg bg-black/85 border border-[#ff1155]/60 text-xs font-bold text-white shadow-lg">

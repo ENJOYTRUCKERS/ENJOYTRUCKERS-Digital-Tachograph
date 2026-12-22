@@ -23,7 +23,14 @@ export type DtsPhraseId =
   | "setting_saved_input"
   | "msg_received"
   | "nav_start"
-  | "card_cover";
+  | "card_cover"
+  | "rule430_warning"
+  | "rule430_violation"
+  | "alcohol_pre_prompt"
+  | "alcohol_post_prompt"
+  | "geofence_caution"
+  | "bus_boarding"
+  | "bus_deadhead";
 
 export interface DtsPhraseEntry {
   text: string;
@@ -159,6 +166,41 @@ export const VERIFIED_REAL_DTS_PHRASES: Record<DtsPhraseId, DtsPhraseEntry> = {
     text: "カードを挿入したら、蓋を閉めてください。",
     audioPath: "/audio/dts/card_cover.mp3",
     sourceVideos: "11",
+  },
+  rule430_warning: {
+    text: "連続運転時間が3時間30分を超えました。まもなく休憩を取得してください。",
+    audioPath: "/audio/dts/rule430_warning.mp3",
+    sourceVideos: "DTS-G1D3",
+  },
+  rule430_violation: {
+    text: "連続運転時間が4時間を超えました。速やかに安全な場所へ停車し休憩してください。",
+    audioPath: "/audio/dts/rule430_violation.mp3",
+    sourceVideos: "DTS-G1D3",
+  },
+  alcohol_pre_prompt: {
+    text: "出庫前アルコールチェックを実施してください。",
+    audioPath: "/audio/dts/alcohol_pre_prompt.mp3",
+    sourceVideos: "17",
+  },
+  alcohol_post_prompt: {
+    text: "帰庫後アルコールチェックを実施してください。",
+    audioPath: "/audio/dts/alcohol_post_prompt.mp3",
+    sourceVideos: "17",
+  },
+  geofence_caution: {
+    text: "注意エリアに進入しました。速度を落とし安全確認をお願いします。",
+    audioPath: "/audio/dts/geofence_caution.mp3",
+    sourceVideos: "ITP-V3",
+  },
+  bus_boarding: {
+    text: "乗降を開始します。",
+    audioPath: "/audio/dts/bus_boarding.mp3",
+    sourceVideos: "ITP-V3-Bus",
+  },
+  bus_deadhead: {
+    text: "回送運行を開始します。",
+    audioPath: "/audio/dts/bus_deadhead.mp3",
+    sourceVideos: "ITP-V3-Bus",
   },
 };
 

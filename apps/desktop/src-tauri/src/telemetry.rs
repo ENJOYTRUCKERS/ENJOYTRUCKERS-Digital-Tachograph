@@ -790,6 +790,14 @@ pub struct AppConfig {
     pub vehicle_mode_auto: bool,
     #[serde(default)]
     pub auto_empty_after_unload: bool,
+    #[serde(default = "default_true")]
+    pub hardware_frame_enabled: bool,
+    #[serde(default)]
+    pub six_status_widget_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dts_teal_theme: bool,
+    #[serde(default)]
+    pub custom_work_labels: HashMap<String, String>,
     #[serde(default)]
     pub feature_flags: HashMap<String, bool>,
 }
@@ -816,6 +824,10 @@ impl Default for AppConfig {
             vehicle_mode: VehicleMode::Truck,
             vehicle_mode_auto: true,
             auto_empty_after_unload: false,
+            hardware_frame_enabled: true,
+            six_status_widget_enabled: false,
+            dts_teal_theme: true,
+            custom_work_labels: HashMap::new(),
             feature_flags: HashMap::new(),
         }
     }

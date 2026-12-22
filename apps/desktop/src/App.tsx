@@ -13,6 +13,7 @@ import { DtsShell } from "./components/shell/DtsShell";
 import { GreenModal } from "./components/shell/GreenModal";
 import { InCabPlacementOverlay } from "./components/shell/InCabPlacementOverlay";
 import { RightSidebar } from "./components/shell/RightSidebar";
+import { SixStatusCompactBar } from "./components/shell/SixStatusCompactBar";
 import { TopStatusBar } from "./components/shell/TopStatusBar";
 import {
   configureVoiceEngine,
@@ -397,7 +398,11 @@ function App() {
   const [workState, setWorkState] = useState<WorkState>(INITIAL_WORK_STATE);
   const [activeWorkDisplayLabel, setActiveWorkDisplayLabel] =
     useState<string>("");
-  const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C">("A");
+  const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C" | "D">("D");
+  const [hardwareFrameEnabled, setHardwareFrameEnabled] = useState(true);
+  const [sixStatusWidgetEnabled, setSixStatusWidgetEnabled] = useState(false);
+  const [dtsTealTheme, setDtsTealTheme] = useState(true);
+  const [customWorkLabels, setCustomWorkLabels] = useState<Record<string, string>>({});
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceCabDsp, setVoiceCabDsp] = useState(false);
   const [autoEmptyAfterUnload, setAutoEmptyAfterUnload] = useState(false);
@@ -1134,6 +1139,10 @@ function App() {
         setVoiceEnabled(cfg.voice_enabled ?? true);
         setVoiceCabDsp(cfg.voice_extra_cab_eq ?? false);
         setAutoEmptyAfterUnload(cfg.auto_empty_after_unload ?? false);
+        setHardwareFrameEnabled(cfg.hardware_frame_enabled ?? true);
+        setSixStatusWidgetEnabled(cfg.six_status_widget_enabled ?? false);
+        setDtsTealTheme(cfg.dts_teal_theme ?? true);
+        setCustomWorkLabels(cfg.custom_work_labels ?? {});
         if (cfg.in_cab) {
           setInCabConfig(cfg.in_cab);
         }
@@ -3221,6 +3230,25 @@ function App() {
     <DtsShell
       overlayState={overlayState}
       isSos={workState.is_sos}
+      isRecording={workState.status !== "Idle"}
+      hardwareFrameEnabled={hardwareFrameEnabled}
+      onTopKeyPlus={() => {
+        if (currentView === "nav") requestNavFullscreen();
+        else playDtsChime("beep", voiceEnabledRef.current);
+      }}
+      onTopKeyMinus={() => {
+        if (isFullScreenMap) setIsFullScreenMap(false);
+        else playDtsChime("beep", voiceEnabledRef.current);
+      }}
+      onTopKeyAction={() => {
+        if (currentView === "driving") {
+          setDrivingPattern((p) =>
+            p === "D" ? "A" : p === "A" ? "B" : p === "B" ? "C" : "D"
+          );
+        } else {
+          void handleCaptureDashcam();
+        }
+      }}
       inCabEnabled={isDesktopTauri && inCabConfig.enabled}
       inCabVisible={inCabRuntime.visible}
       inCabPlacementMode={inCabRuntime.placementMode}
@@ -3241,6 +3269,12 @@ function App() {
             windowLocked={windowDisplayConfig.windowLocked}
             interactHotkey={inCabConfig.interact_hotkey || "Ctrl+1"}
             currentView={currentView}
+            activeDestinationLabel={
+              telemetry.destination_city ||
+              dispatchOrders.find((o) => o.status === "in_progress")?.destinationCity ||
+              null
+            }
+            unreadMessageCount={unreadMessageCount}
             onToggleOverlay={handleToggleOverlay}
             onExitOverlay={handleToggleOverlayMode}
             onToggleSos={handleToggleSos}
@@ -3355,6 +3389,8 @@ function App() {
         <WorkMenuView
           canSyncCities={canSyncCities}
           vehicleMode={workState.vehicle_mode || "truck"}
+          tealTheme={dtsTealTheme}
+          customLabels={customWorkLabels}
           onSelectWorkType={handleSelectWorkType}
           onNavigate={navigateTo}
           onOpenDrivingPattern={(p) => {
@@ -3485,6 +3521,45 @@ function App() {
           voiceEnabled={voiceEnabled}
           voiceCabDspEnabled={voiceCabDsp}
           drivingPattern={drivingPattern}
+          hardwareFrameEnabled={hardwareFrameEnabled}
+          sixStatusWidgetEnabled={sixStatusWidgetEnabled}
+          dtsTealTheme={dtsTealTheme}
+          onToggleHardwareFrame={async () => {
+            const next = !hardwareFrameEnabled;
+            setHardwareFrameEnabled(next);
+            try {
+              const cfg = await invoke<AppConfig>("get_config");
+              await invoke("save_app_preferences", {
+                preferences: { ...cfg, hardware_frame_enabled: next },
+              });
+            } catch {
+              // ignore
+            }
+          }}
+          onToggleSixStatusWidget={async () => {
+            const next = !sixStatusWidgetEnabled;
+            setSixStatusWidgetEnabled(next);
+            try {
+              const cfg = await invoke<AppConfig>("get_config");
+              await invoke("save_app_preferences", {
+                preferences: { ...cfg, six_status_widget_enabled: next },
+              });
+            } catch {
+              // ignore
+            }
+          }}
+          onToggleTealTheme={async () => {
+            const next = !dtsTealTheme;
+            setDtsTealTheme(next);
+            try {
+              const cfg = await invoke<AppConfig>("get_config");
+              await invoke("save_app_preferences", {
+                preferences: { ...cfg, dts_teal_theme: next },
+              });
+            } catch {
+              // ignore
+            }
+          }}
           overlayState={overlayState}
           companionInfo={companionInfo}
           featureFlags={featureFlags}
@@ -3649,6 +3724,25 @@ function App() {
         onConfirm={() => setAlarmTriggeredModal(false)}
         onCancel={() => setAlarmTriggeredModal(false)}
       />
+      {sixStatusWidgetEnabled && showChrome && (
+        <SixStatusCompactBar
+          vehicleMode={workState.vehicle_mode || "truck"}
+          onSelectSlot={(slot) => {
+            invoke<WorkState>("trigger_six_status_switch", { slot })
+              .then((ws) => {
+                setWorkState(ws);
+                setActiveWorkDisplayLabel(ws.work_status_label || "");
+                setCurrentView(
+                  ws.work_type === "driving" || ws.work_type === "bus_deadhead"
+                    ? "driving"
+                    : "active_work"
+                );
+                playDtsChime("beep", voiceEnabledRef.current);
+              })
+              .catch(() => {});
+          }}
+        />
+      )}
     </DtsShell>
     </>
   );

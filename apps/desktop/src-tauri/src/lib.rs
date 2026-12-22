@@ -5,6 +5,8 @@ pub mod companion_server;
 pub mod dashcam;
 pub mod earth_sync;
 pub mod game_audio;
+pub mod geofence;
+pub mod hardware_peripherals;
 pub mod in_game_bridge;
 pub mod native_capture;
 pub mod overlay;
@@ -1349,6 +1351,9 @@ pub fn run() {
         .manage(in_game_bridge_mgr)
         .manage(window_mode_manager)
         .manage(companion_manager)
+        .manage(hardware_peripherals::PeripheralManager::default())
+        .manage(dashcam::DashcamRingManager::default())
+        .manage(geofence::GeofenceManager::default())
         .manage(game_audio::GameAudioManager::default())
         .manage(native_capture::NativeCaptureManager::default())
         .manage(auto_updater::AutoUpdaterManager::new(
@@ -1881,7 +1886,20 @@ pub fn run() {
             companion_server::set_lan_companion_enabled,
             companion_server::set_companion_pin_config,
             companion_server::sync_companion_ui_state,
+            hardware_peripherals::scan_hardware_peripherals,
+            hardware_peripherals::get_peripheral_config,
+            hardware_peripherals::save_peripheral_config,
+            hardware_peripherals::test_peripheral_device,
+            hardware_peripherals::read_ic_card_hash,
+            hardware_peripherals::poll_alcohol_watch_folder,
+            hardware_peripherals::trigger_six_status_switch,
             dashcam::capture_dashcam_screenshot,
+            dashcam::get_dashcam_config,
+            dashcam::save_dashcam_config,
+            dashcam::trigger_dashcam_clip,
+            dashcam::list_local_dashcam_clips,
+            geofence::set_geofence_zones,
+            geofence::get_geofence_zones,
             academy_exam::inspect_academy_environment,
             academy_exam::start_academy_exam_telemetry,
             academy_exam::stop_academy_exam_telemetry,
