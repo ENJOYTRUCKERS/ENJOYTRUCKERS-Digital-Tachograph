@@ -34,6 +34,7 @@
 #include "../include/common/scssdk_telemetry_truck_common_channels.h"
 #include "../include/common/scssdk_telemetry_trailer_common_channels.h"
 #include "../include/common/scssdk_telemetry_job_common_channels.h"
+#include "enjoy_dx11_incab.hpp"
 
 #ifndef UNUSED
 #define UNUSED(x) (void)(x)
@@ -285,6 +286,7 @@ int desktop_port = 3001;
 char portal_host[128] = "portal.truckers.jp";
 int portal_port = 443;
 char game_id[32] = "unknown";
+bool in_game_dx11_enabled = true;
 #ifdef _WIN32
 char ini_file_path[MAX_PATH] = {};
 FILETIME ini_last_write_time = {};
@@ -510,6 +512,7 @@ void LoadConfig() {
         GetPrivateProfileStringA("Settings", "Token", "UnknownToken", token, sizeof(token), ini_path);
         GetPrivateProfileStringA("Settings", "ServerIP", "127.0.0.1", desktop_ip, sizeof(desktop_ip), ini_path);
         desktop_port = GetPrivateProfileIntA("Settings", "ServerPort", 3001, ini_path);
+        in_game_dx11_enabled = GetPrivateProfileIntA("Settings", "InGameDx11", 1, ini_path) != 0;
 
         char explicit_portal_host[128] = {};
         GetPrivateProfileStringA("Settings", "PortalHost", "", explicit_portal_host, sizeof(explicit_portal_host), ini_path);
@@ -1045,6 +1048,14 @@ SCSAPI_VOID telemetry_frame_start(const scs_event_t event, const void* const eve
     if (info->flags & SCS_TELEMETRY_FRAME_START_FLAG_timer_restart) {
         current_state.prev_accel_sim_time = -1.0;
     }
+    enjoy_dx11::UpdateTelemetry(
+        current_state.truck_id,
+        current_state.cabin_offset_x,
+        current_state.cabin_offset_y,
+        current_state.cabin_offset_z,
+        current_state.low_beam,
+        current_state.electric_enabled,
+        current_state.engine_enabled);
 }
 
 SCSAPI_VOID telemetry_paused_or_started(const scs_event_t event, const void* const event_info, const scs_context_t context) {
@@ -1762,11 +1773,17 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
     thread_running.store(true);
     desktop_thread = std::thread(DesktopSenderLoop);
     portal_thread = std::thread(PortalFallbackLoop);
+#ifdef _WIN32
+    enjoy_dx11::Init(ini_file_path, in_game_dx11_enabled);
+#else
+    enjoy_dx11::Init("", in_game_dx11_enabled);
+#endif
 
     return SCS_RESULT_ok;
 }
 
 SCSAPI_VOID scs_telemetry_shutdown(void) {
+    enjoy_dx11::Shutdown();
     if (thread_running.exchange(false)) {
         sleep_cv.notify_all();
         if (desktop_thread.joinable()) {

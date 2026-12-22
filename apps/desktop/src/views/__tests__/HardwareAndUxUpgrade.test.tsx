@@ -196,6 +196,22 @@ describe("Hardware & UX upgrade UI components", () => {
         manualPowerOverride: true,
         onResumeAutoIgnition: () => {},
         onTestVoicePhrase: () => {},
+        inGameStatus: {
+          dx11HookActive: true,
+          navEmbedEnabled: true,
+          detectedRtCount: 3,
+          activeRtIndex: 0,
+          activeRtWidth: 512,
+          activeRtHeight: 256,
+          desiredRtIndex: -1,
+          extraVisible: false,
+          placementMode: false,
+          touchMode: false,
+        },
+        inGameNavEmbedEnabled: true,
+        onToggleInGameNavEmbed: () => {},
+        onCycleInGameNavTarget: () => {},
+        onResetInGameExtraScreen: () => {},
         onToggleSmartAuto: () => {},
         onToggleVoice: () => {},
         onChangeDrivingPattern: () => {},
@@ -223,10 +239,16 @@ describe("Hardware & UX upgrade UI components", () => {
     expect(html).toContain("ENG:OFF");
     expect(html).toContain("手動電源ON中");
     expect(html).toContain("車載スピーカー強調 EQ（OFF=試聴基準）");
+    expect(html).toContain("試聴: 起動案内");
     expect(html).toContain("試聴: 出庫");
     expect(html).toContain("試聴: 帰庫確認");
-    expect(html).toContain("インキャブ 3D 直接表示・操作モード");
-    expect(html).toContain("フルスクリーン」を OFF（枠なしウィンドウ）");
+    expect(html).toContain("試聴: 高速道");
+    expect(html).toContain("試聴: 荷積み");
+    expect(html).toContain("ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン（YMN One 共通操作）");
+    expect(html).toContain("DX11稼働中 (候補:3)");
+    expect(html).toContain("Left Alt+Q");
+    expect(html).toContain("Left Alt+N");
+    expect(html).not.toContain("Alt+D");
     expect(html).toContain("専用ディスプレイ・ウィンドウ固定");
     expect(html).toContain("実機ナビ全画面");
     expect(html).toContain("スマホ・タブレット完全ミラー配信中");

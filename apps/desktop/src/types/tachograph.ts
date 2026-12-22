@@ -247,6 +247,19 @@ export const DEFAULT_FEATURE_FLAGS: DesktopFeatureFlags = {
   feat_overlay_mode: true,
 };
 
+export interface InGameRenderStatus {
+  dx11HookActive: boolean;
+  navEmbedEnabled: boolean;
+  detectedRtCount: number;
+  activeRtIndex: number;
+  activeRtWidth: number;
+  activeRtHeight: number;
+  desiredRtIndex: number;
+  extraVisible: boolean;
+  placementMode: boolean;
+  touchMode: boolean;
+}
+
 export interface InCabProfile {
   truck_id: string;
   x: number;
@@ -330,7 +343,7 @@ export interface AppConfig {
   driving_view_pattern: "A" | "B" | "C";
   overlay_opacity: number;
   voice_enabled: boolean;
-  voice_cab_dsp?: boolean;
+  voice_extra_cab_eq?: boolean;
   lan_companion_enabled: boolean;
   preferred_telemetry_port?: number;
   preferred_companion_port?: number;

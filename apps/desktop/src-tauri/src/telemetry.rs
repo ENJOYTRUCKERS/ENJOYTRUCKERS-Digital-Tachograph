@@ -582,7 +582,7 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub voice_enabled: bool,
     #[serde(default)]
-    pub voice_cab_dsp: bool,
+    pub voice_extra_cab_eq: bool,
     #[serde(default)]
     pub lan_companion_enabled: bool,
     #[serde(default = "default_telemetry_port")]
@@ -615,7 +615,7 @@ impl Default for AppConfig {
             driving_view_pattern: "A".to_string(),
             overlay_opacity: 0.92,
             voice_enabled: true,
-            voice_cab_dsp: false,
+            voice_extra_cab_eq: false,
             lan_companion_enabled: false,
             preferred_telemetry_port: default_telemetry_port(),
             preferred_companion_port: default_companion_port(),
@@ -764,6 +764,14 @@ mod tests {
         assert_eq!(cfg.ignition_shutdown_delay_sec, 5);
         assert!(!cfg.window_display.always_fullscreen);
         assert!(!cfg.window_display.window_locked);
+        assert!(!cfg.voice_extra_cab_eq);
+    }
+
+    #[test]
+    fn legacy_voice_cab_dsp_resets_to_false_on_migration() {
+        let legacy = r#"{"telemetry_token":"abc","voice_cab_dsp":true}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).expect("deserialize legacy EQ config");
+        assert!(!cfg.voice_extra_cab_eq);
     }
 
     #[test]

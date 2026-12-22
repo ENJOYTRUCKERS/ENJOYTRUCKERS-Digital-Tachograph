@@ -5,6 +5,7 @@ pub mod companion_server;
 pub mod dashcam;
 pub mod earth_sync;
 pub mod game_audio;
+pub mod in_game_bridge;
 pub mod native_capture;
 pub mod overlay;
 pub mod plugin_manager;
@@ -967,6 +968,10 @@ pub fn run() {
     let setup_bind_err = Arc::clone(&tel_bind_error);
     let setup_stop = Arc::clone(&tel_listener_stop);
 
+    let in_game_bridge_mgr = in_game_bridge::InGameBridgeManager::default();
+    let bridge_options = Arc::clone(&in_game_bridge_mgr.options);
+    let bridge_status = Arc::clone(&in_game_bridge_mgr.status);
+
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -1013,6 +1018,7 @@ pub fn run() {
             telemetry_listener_stop: tel_listener_stop,
         })
         .manage(overlay_manager)
+        .manage(in_game_bridge_mgr)
         .manage(window_mode_manager)
         .manage(companion_manager)
         .manage(game_audio::GameAudioManager::default())
@@ -1210,6 +1216,12 @@ pub fn run() {
                 hotkey_overlay_state,
                 hotkey_in_cab_cfg,
                 hotkey_in_cab_rt,
+            );
+
+            in_game_bridge::spawn_in_game_bridge_loop(
+                app.handle().clone(),
+                bridge_options,
+                bridge_status,
             );
 
             #[cfg(not(feature = "store"))]
@@ -1469,6 +1481,10 @@ pub fn run() {
             overlay::set_in_cab_config,
             overlay::save_in_cab_profile,
             overlay::set_in_cab_runtime_state,
+            in_game_bridge::get_in_game_render_status,
+            in_game_bridge::set_in_game_render_options,
+            in_game_bridge::cycle_in_game_nav_target,
+            in_game_bridge::reset_in_game_extra_screen,
             window_mode::list_monitors,
             window_mode::get_window_display_config,
             window_mode::set_window_display_config,
