@@ -2991,6 +2991,9 @@ function App() {
     content: string,
     quickReplyCode: string
   ) => {
+    if (quickReplyCode === "BREAK_START") {
+      await handleSelectWorkType("rest", "休憩中");
+    }
     if (!telemetryToken) return;
     try {
       const res = await fetch(`${portalUrl}/api/desktop/messages`, {
@@ -3003,7 +3006,9 @@ function App() {
         }),
       });
       if (res.ok) {
-        playDtsChime("confirm", voiceEnabledRef.current);
+        if (quickReplyCode !== "BREAK_START") {
+          playDtsChime("confirm", voiceEnabledRef.current);
+        }
         fetchOfficeMessages(telemetryToken, false);
       }
     } catch {
