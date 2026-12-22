@@ -45,7 +45,9 @@ struct SharedFrameHeader {
     uint32_t touch_mode;
     uint32_t nav_cycle_seq;
     uint32_t extra_reset_seq;
-    uint32_t reserved[8];
+    uint32_t om_hook_hits;
+    uint32_t nav_draw_count;
+    uint32_t reserved[6];
 };
 
 struct SharedFrameBuffer {
@@ -114,6 +116,103 @@ inline bool InverseProjectTouchUv(
     return (*out_u >= 0.0f && *out_u <= 1.0f && *out_v >= 0.0f && *out_v <= 1.0f);
 }
 
+inline bool IsPowerOfTwo(uint32_t v) {
+    return v > 0u && (v & (v - 1u)) == 0u;
+}
+
+inline bool IsKnownFixedNavSize(uint32_t w, uint32_t h) {
+    return (w == 800u && h == 480u) || (w == 640u && h == 360u);
+}
+
+inline bool IsBackbufferOrFraction(uint32_t w, uint32_t h, uint32_t bb_w, uint32_t bb_h) {
+    if (bb_w == 0u || bb_h == 0u) {
+        return false;
+    }
+    if (w == bb_w && h == bb_h) {
+        return true;
+    }
+    if ((IsPowerOfTwo(w) && IsPowerOfTwo(h)) || IsKnownFixedNavSize(w, h)) {
+        return false;
+    }
+    auto abs_diff = [](uint32_t a, uint32_t b) -> uint32_t {
+        return a > b ? (a - b) : (b - a);
+    };
+    const uint32_t divs[3] = { 2u, 4u, 8u };
+    for (uint32_t d : divs) {
+        const uint32_t fw = bb_w / d;
+        const uint32_t fh = bb_h / d;
+        if (fw > 0u && fh > 0u && abs_diff(w, fw) <= 2u && abs_diff(h, fh) <= 2u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline uint32_t ScoreNavRtCandidate(
+    uint32_t w,
+    uint32_t h,
+    uint32_t bb_w,
+    uint32_t bb_h,
+    uint32_t mip_levels,
+    uint32_t sample_count,
+    uint32_t array_size,
+    bool has_srv_bind,
+    bool format_ok,
+    bool has_dsv) {
+    if (!format_ok || !has_srv_bind || sample_count != 1u || array_size != 1u || mip_levels == 0u) {
+        return 0u;
+    }
+    if (w < 192u || w > 2048u || h < 128u || h > 1024u) {
+        return 0u;
+    }
+    if (IsBackbufferOrFraction(w, h, bb_w, bb_h)) {
+        return 0u;
+    }
+
+    int32_t score = 100;
+    if (!has_dsv) {
+        score += 80;
+    }
+    if (IsPowerOfTwo(w) && IsPowerOfTwo(h)) {
+        score += 50;
+    }
+    if (w == 512u && h == 256u) {
+        score += 120;
+    } else if (w == 1024u && h == 512u) {
+        score += 100;
+    } else if (w == 512u && h == 512u) {
+        score += 90;
+    } else if ((w == 800u && h == 480u) || (w == 1024u && h == 256u) || (w == 640u && h == 360u)) {
+        score += 80;
+    } else if (w == 256u && h == 256u) {
+        score += 30;
+    }
+
+    if (w > h && (w * 10u) <= (h * 30u)) {
+        score += 40;
+    } else if (h > w) {
+        score -= 60;
+    }
+
+    return score > 0 ? static_cast<uint32_t>(score) : 1u;
+}
+
+inline int32_t SelectCommittedRtIndex(int32_t desired_rt_index, size_t committed_count) {
+    if (desired_rt_index == -2) {
+        return -1;
+    }
+    if (committed_count == 0u) {
+        return -1;
+    }
+    if (desired_rt_index == -1) {
+        return 0;
+    }
+    if (desired_rt_index >= 0 && static_cast<size_t>(desired_rt_index) < committed_count) {
+        return desired_rt_index;
+    }
+    return 0;
+}
+
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -126,6 +225,7 @@ inline bool InverseProjectTouchUv(
 #include <windowsx.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 
 #ifdef min
@@ -139,6 +239,7 @@ inline bool InverseProjectTouchUv(
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "advapi32.lib")
 #endif
 
 #include <algorithm>
@@ -172,7 +273,12 @@ struct RtCandidate {
     ID3D11RenderTargetView* rtv = nullptr;
     UINT width = 0;
     UINT height = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT tex_format = DXGI_FORMAT_UNKNOWN;
+    UINT mip_levels = 1;
+    UINT misc_flags = 0;
+    bool has_dsv = false;
+    uint32_t order = 0;
     UINT score = 0;
 };
 
@@ -190,12 +296,31 @@ struct ShaderConstants {
     float dimmer;
     float powered_off;
     float is_extra_screen;
-    float pad[3];
+    float is_srgb_rt;
+    float pad[2];
 };
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using OMSetRenderTargetsFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
+using OMSetRenderTargetsAndUavFn = void(STDMETHODCALLTYPE*)(
+    ID3D11DeviceContext*,
+    UINT,
+    ID3D11RenderTargetView* const*,
+    ID3D11DepthStencilView*,
+    UINT,
+    UINT,
+    ID3D11UnorderedAccessView* const*,
+    const UINT*);
+
+constexpr size_t kMaxContextHooks = 4;
+
+struct ContextHookEntry {
+    void** vtable = nullptr;
+    OMSetRenderTargetsFn orig_om = nullptr;
+    OMSetRenderTargetsAndUavFn orig_om_uav = nullptr;
+};
 
 static const char* kHlslSource = R"(
 cbuffer EnjoyCb : register(b0) {
@@ -212,7 +337,8 @@ cbuffer EnjoyCb : register(b0) {
     float dimmer;
     float powered_off;
     float is_extra_screen;
-    float3 pad;
+    float is_srgb_rt;
+    float2 pad;
 };
 
 struct VSOut {
@@ -236,7 +362,7 @@ VSOut VSMain(uint vid : SV_VertexID) {
         return o;
     }
 
-    // 3D rotated quad with perspective projection for YMN-style extra screen
+    // 3D rotated quad with perspective projection for extra in-cab screen
     float3 p = float3(corner.x * scale_x, corner.y * scale_y, 0.0);
     float cy = cos(yaw_rad);
     float sy = sin(yaw_rad);
@@ -276,7 +402,11 @@ float4 PSMain(VSOut i) : SV_TARGET {
     }
     float4 c = gTex.Sample(gSamp, i.uv);
     float mult = max(0.45, dimmer);
-    return float4(c.rgb * mult, is_extra_screen > 0.5 ? 0.97 : 1.0);
+    float3 rgb = c.rgb * mult;
+    if (is_srgb_rt > 0.5) {
+        rgb = pow(max(rgb, 0.0), 2.2);
+    }
+    return float4(rgb, is_extra_screen > 0.5 ? 0.97 : 1.0);
 }
 )";
 
@@ -288,6 +418,7 @@ std::thread g_init_thread;
 
 std::mutex g_profile_mutex;
 char g_profiles_ini_path[MAX_PATH] = {};
+char g_diag_log_path[MAX_PATH] = {};
 char g_current_truck_id[128] = "default";
 ScreenProfile g_profile;
 ScreenProfile g_profile_backup;
@@ -314,10 +445,21 @@ SharedInputRing* g_input_ring = nullptr;
 
 // VTable hook pointers
 void** g_swapchain_vtable = nullptr;
-void** g_context_vtable = nullptr;
+void** g_swapchain1_vtable = nullptr;
 PresentFn g_orig_present = nullptr;
+Present1Fn g_orig_present1 = nullptr;
 ResizeBuffersFn g_orig_resize = nullptr;
-OMSetRenderTargetsFn g_orig_om_set_rt = nullptr;
+
+std::mutex g_ctx_hook_mutex;
+ContextHookEntry g_ctx_hooks[kMaxContextHooks] = {};
+std::atomic<size_t> g_ctx_hook_count(0);
+
+std::atomic<uint32_t> g_om_hook_hits(0);
+std::atomic<uint32_t> g_nav_draw_count(0);
+uint32_t g_present_count = 0;
+bool g_diag_logged = false;
+uint32_t g_frame_rt_order = 0;
+thread_local bool g_in_present = false;
 
 // Game window subclass
 HWND g_game_hwnd = NULL;
@@ -342,11 +484,11 @@ ID3D11RasterizerState* g_raster = nullptr;
 ID3D11DepthStencilState* g_depth = nullptr;
 uint32_t g_uploaded_seq = 0;
 
-// Per-frame GPS RT candidate tracking
+// Two-frame stable GPS RT candidate tracking
 std::mutex g_rt_mutex;
-std::vector<RtCandidate> g_rt_candidates;
+std::vector<RtCandidate> g_frame_candidates;
+std::vector<RtCandidate> g_committed_candidates;
 ID3D11RenderTargetView* g_last_bound_rtv = nullptr;
-bool g_rendered_nav_this_frame = false;
 bool g_in_internal_draw = false;
 
 // Hotkey edge detection
@@ -358,12 +500,43 @@ bool g_prev_ctrl_1 = false;
 bool g_prev_enter = false;
 bool g_prev_esc = false;
 
+void CallOrigOMSetRenderTargets(
+    ID3D11DeviceContext* ctx,
+    UINT num_views,
+    ID3D11RenderTargetView* const* rtvs,
+    ID3D11DepthStencilView* dsv) {
+    if (!ctx) return;
+    void** vt = *reinterpret_cast<void***>(ctx);
+    const size_t count = g_ctx_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_ctx_hooks[i].vtable == vt && g_ctx_hooks[i].orig_om) {
+            g_ctx_hooks[i].orig_om(ctx, num_views, rtvs, dsv);
+            return;
+        }
+    }
+    if (count > 0 && g_ctx_hooks[0].orig_om) {
+        g_ctx_hooks[0].orig_om(ctx, num_views, rtvs, dsv);
+        return;
+    }
+}
+
+void WriteDiagLogLine(const char* text) {
+    if (g_diag_log_path[0] == '\0' || !text) return;
+    FILE* fp = std::fopen(g_diag_log_path, "a");
+    if (!fp) return;
+    std::fprintf(fp, "%s\n", text);
+    std::fclose(fp);
+}
+
 struct D3D11StateGuard {
     ID3D11DeviceContext* ctx = nullptr;
-    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
     ID3D11DepthStencilView* dsv = nullptr;
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
+    ID3D11GeometryShader* gs = nullptr;
+    ID3D11HullShader* hs = nullptr;
+    ID3D11DomainShader* ds = nullptr;
     ID3D11Buffer* vs_cb = nullptr;
     ID3D11Buffer* ps_cb = nullptr;
     ID3D11ShaderResourceView* ps_srv = nullptr;
@@ -381,9 +554,12 @@ struct D3D11StateGuard {
 
     explicit D3D11StateGuard(ID3D11DeviceContext* c) : ctx(c) {
         if (!ctx) return;
-        ctx->OMGetRenderTargets(1, &rtv, &dsv);
+        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
         ctx->VSGetShader(&vs, nullptr, nullptr);
         ctx->PSGetShader(&ps, nullptr, nullptr);
+        ctx->GSGetShader(&gs, nullptr, nullptr);
+        ctx->HSGetShader(&hs, nullptr, nullptr);
+        ctx->DSGetShader(&ds, nullptr, nullptr);
         ctx->VSGetConstantBuffers(0, 1, &vs_cb);
         ctx->PSGetConstantBuffers(0, 1, &ps_cb);
         ctx->PSGetShaderResources(0, 1, &ps_srv);
@@ -399,14 +575,13 @@ struct D3D11StateGuard {
     ~D3D11StateGuard() {
         if (!ctx) return;
         g_in_internal_draw = true;
-        if (g_orig_om_set_rt) {
-            g_orig_om_set_rt(ctx, 1, &rtv, dsv);
-        } else {
-            ctx->OMSetRenderTargets(1, &rtv, dsv);
-        }
+        CallOrigOMSetRenderTargets(ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
         g_in_internal_draw = false;
         ctx->VSSetShader(vs, nullptr, 0);
         ctx->PSSetShader(ps, nullptr, 0);
+        ctx->GSSetShader(gs, nullptr, 0);
+        ctx->HSSetShader(hs, nullptr, 0);
+        ctx->DSSetShader(ds, nullptr, 0);
         ctx->VSSetConstantBuffers(0, 1, &vs_cb);
         ctx->PSSetConstantBuffers(0, 1, &ps_cb);
         ctx->PSSetShaderResources(0, 1, &ps_srv);
@@ -419,13 +594,17 @@ struct D3D11StateGuard {
         if (vp_count > 0) ctx->RSSetViewports(vp_count, &vp);
 
         auto rel = [](IUnknown* p) { if (p) p->Release(); };
-        rel(rtv); rel(dsv); rel(vs); rel(ps); rel(vs_cb); rel(ps_cb);
+        for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            rel(rtvs[i]);
+        }
+        rel(dsv); rel(vs); rel(ps); rel(gs); rel(hs); rel(ds); rel(vs_cb); rel(ps_cb);
         rel(ps_srv); rel(ps_samp); rel(il); rel(blend); rel(depth); rel(raster);
     }
 };
 
 void BuildProfilesIniPath(const char* telemetry_ini_path) {
     g_profiles_ini_path[0] = '\0';
+    g_diag_log_path[0] = '\0';
     if (!telemetry_ini_path || telemetry_ini_path[0] == '\0') return;
     std::strncpy(g_profiles_ini_path, telemetry_ini_path, MAX_PATH - 1);
     g_profiles_ini_path[MAX_PATH - 1] = '\0';
@@ -434,6 +613,14 @@ void BuildProfilesIniPath(const char* telemetry_ini_path) {
     if (slash) {
         std::strncpy(slash + 1, "enjoy_incab_profiles.ini", MAX_PATH - static_cast<size_t>((slash + 1) - g_profiles_ini_path) - 1);
         g_profiles_ini_path[MAX_PATH - 1] = '\0';
+    }
+    std::strncpy(g_diag_log_path, telemetry_ini_path, MAX_PATH - 1);
+    g_diag_log_path[MAX_PATH - 1] = '\0';
+    char* lslash = std::strrchr(g_diag_log_path, '\\');
+    if (!lslash) lslash = std::strrchr(g_diag_log_path, '/');
+    if (lslash) {
+        std::strncpy(lslash + 1, "enjoy_dx11.log", MAX_PATH - static_cast<size_t>((lslash + 1) - g_diag_log_path) - 1);
+        g_diag_log_path[MAX_PATH - 1] = '\0';
     }
 }
 
@@ -480,10 +667,21 @@ void SaveProfileLocked() {
 }
 
 void OpenSharedMemory() {
+    SECURITY_DESCRIPTOR sd = {};
+    SECURITY_ATTRIBUTES sa = {};
+    LPSECURITY_ATTRIBUTES psa = nullptr;
+    if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE)) {
+        sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+        sa.lpSecurityDescriptor = &sd;
+        sa.bInheritHandle = FALSE;
+        psa = &sa;
+    }
+
     if (!g_frame_map) {
         g_frame_map = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
-            nullptr,
+            psa,
             PAGE_READWRITE,
             0,
             static_cast<DWORD>(sizeof(SharedFrameBuffer)),
@@ -506,7 +704,7 @@ void OpenSharedMemory() {
     if (!g_input_map) {
         g_input_map = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
-            nullptr,
+            psa,
             PAGE_READWRITE,
             0,
             static_cast<DWORD>(sizeof(SharedInputRing)),
@@ -593,7 +791,7 @@ void CycleNavTarget() {
     int32_t count = 0;
     {
         std::lock_guard<std::mutex> r_lock(g_rt_mutex);
-        count = static_cast<int32_t>(g_rt_candidates.size());
+        count = static_cast<int32_t>(g_committed_candidates.size());
     }
     if (g_profile.desired_rt_index == -1) {
         g_profile.desired_rt_index = (count > 0) ? 0 : -2;
@@ -714,13 +912,20 @@ void ReleaseD3DResources() {
     g_uploaded_seq = 0;
 }
 
-bool EnsureD3DResources(IDXGISwapChain* sc) {
-    if (g_device && g_vs && g_ps && g_frame_tex && g_frame_srv) return true;
+void EnsureContextVTableHooked(ID3D11DeviceContext* ctx);
 
+bool EnsureD3DResources(IDXGISwapChain* sc) {
     DXGI_SWAP_CHAIN_DESC sd = {};
-    if (FAILED(sc->GetDesc(&sd))) return false;
-    g_bb_width = sd.BufferDesc.Width;
-    g_bb_height = sd.BufferDesc.Height;
+    if (SUCCEEDED(sc->GetDesc(&sd))) {
+        g_bb_width = sd.BufferDesc.Width;
+        g_bb_height = sd.BufferDesc.Height;
+    }
+    if (g_device && g_vs && g_ps && g_frame_tex && g_frame_srv) {
+        if (g_context) {
+            EnsureContextVTableHooked(g_context);
+        }
+        return true;
+    }
 
     if (!g_game_hwnd && sd.OutputWindow) {
         g_game_hwnd = sd.OutputWindow;
@@ -733,6 +938,9 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
             return false;
         }
         g_device->GetImmediateContext(&g_context);
+        if (g_context) {
+            EnsureContextVTableHooked(g_context);
+        }
     }
 
     // Dynamic 800x480 BGRA texture for DTS-G1D3 framebuffer
@@ -859,6 +1067,9 @@ void DrawQuadToCurrentTarget(const ShaderConstants& sc, float vp_w, float vp_h) 
     g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     g_context->VSSetShader(g_vs, nullptr, 0);
     g_context->PSSetShader(g_ps, nullptr, 0);
+    g_context->GSSetShader(nullptr, nullptr, 0);
+    g_context->HSSetShader(nullptr, nullptr, 0);
+    g_context->DSSetShader(nullptr, nullptr, 0);
     g_context->VSSetConstantBuffers(0, 1, &g_cb);
     g_context->PSSetConstantBuffers(0, 1, &g_cb);
     g_context->PSSetShaderResources(0, 1, &g_frame_srv);
@@ -866,13 +1077,34 @@ void DrawQuadToCurrentTarget(const ShaderConstants& sc, float vp_w, float vp_h) 
     g_context->Draw(4, 0);
 }
 
+bool IsColorNavFormat(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+           fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
+bool IsColorOrTypelessNavFormat(DXGI_FORMAT fmt) {
+    return IsColorNavFormat(fmt) ||
+           fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+           fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+}
+
+bool IsSrgbFormat(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+}
+
 void DrawNavReplacement(ID3D11DeviceContext* ctx, const RtCandidate& cand) {
     if (!ctx || !cand.rtv || g_uploaded_seq == 0) return;
     D3D11StateGuard guard(ctx);
 
     g_in_internal_draw = true;
-    g_orig_om_set_rt(ctx, 1, &cand.rtv, nullptr);
+    CallOrigOMSetRenderTargets(ctx, 1, &cand.rtv, nullptr);
     g_in_internal_draw = false;
+
+    const FLOAT clear_color[4] = { 0.035f, 0.035f, 0.043f, 1.0f };
+    ctx->ClearRenderTargetView(cand.rtv, clear_color);
 
     const float target_aspect = static_cast<float>(cand.width) / (std::max)(1.0f, static_cast<float>(cand.height));
     const float src_aspect = static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight);
@@ -894,7 +1126,31 @@ void DrawNavReplacement(ID3D11DeviceContext* ctx, const RtCandidate& cand) {
     sc.dimmer = dimmer ? 0.72f : 1.0f;
     sc.powered_off = powered_off ? 1.0f : 0.0f;
     sc.is_extra_screen = 0.0f;
+    sc.is_srgb_rt = IsSrgbFormat(cand.rtv_format) ? 1.0f : 0.0f;
     DrawQuadToCurrentTarget(sc, static_cast<float>(cand.width), static_cast<float>(cand.height));
+
+    if (g_device && cand.mip_levels > 1 && (cand.misc_flags & D3D11_RESOURCE_MISC_GENERATE_MIPS) != 0) {
+        ID3D11RenderTargetView* null_rtv = nullptr;
+        g_in_internal_draw = true;
+        CallOrigOMSetRenderTargets(ctx, 1, &null_rtv, nullptr);
+        g_in_internal_draw = false;
+
+        ID3D11Resource* res = nullptr;
+        cand.rtv->GetResource(&res);
+        if (res) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+            srvd.Format = cand.rtv_format;
+            srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            srvd.Texture2D.MostDetailedMip = 0;
+            srvd.Texture2D.MipLevels = cand.mip_levels;
+            ID3D11ShaderResourceView* srv = nullptr;
+            if (SUCCEEDED(g_device->CreateShaderResourceView(res, &srvd, &srv)) && srv) {
+                ctx->GenerateMips(srv);
+                srv->Release();
+            }
+            res->Release();
+        }
+    }
 }
 
 void PollHotkeysAndPlacement() {
@@ -904,7 +1160,7 @@ void PollHotkeysAndPlacement() {
     const bool alt = key_down(VK_LMENU) || key_down(VK_MENU);
     const bool ctrl = key_down(VK_CONTROL);
 
-    // F8: extra screen On / off (YMN One 1.1.0 compatible)
+    // F8: extra screen On / off
     const bool f8 = key_down(VK_F8);
     if (f8 && !g_prev_f8) {
         const bool next = !g_extra_visible.load();
@@ -916,7 +1172,7 @@ void PollHotkeysAndPlacement() {
     }
     g_prev_f8 = f8;
 
-    // F9: placement mode Place (YMN One 1.1.0 compatible)
+    // F9: placement mode toggle
     const bool f9 = key_down(VK_F9);
     if (f9 && !g_prev_f9) {
         if (!g_placement_mode.load()) {
@@ -937,7 +1193,7 @@ void PollHotkeysAndPlacement() {
     }
     g_prev_f9 = f9;
 
-    // Left Alt + Q: Bring it back to default position (YMN One 1.1.0 compatible)
+    // Left Alt + Q: Bring it back to default position
     const bool alt_q = alt && key_down('Q');
     if (alt_q && !g_prev_alt_q) {
         g_extra_visible.store(true);
@@ -952,7 +1208,7 @@ void PollHotkeysAndPlacement() {
     }
     g_prev_alt_n = alt_n;
 
-    // Ctrl + 1: Touch interaction mode On / off (YMN One compatible; Alt+D never used)
+    // Ctrl + 1: Touch interaction mode On / off (Alt+D never used)
     const bool ctrl_1 = ctrl && key_down('1');
     if (ctrl_1 && !g_prev_ctrl_1) {
         if (g_extra_visible.load()) {
@@ -962,7 +1218,7 @@ void PollHotkeysAndPlacement() {
     }
     g_prev_ctrl_1 = ctrl_1;
 
-    // Continuous keys while in placement mode (YMN One 1.1.0)
+    // Continuous keys while in placement mode
     if (g_placement_mode.load()) {
         const bool enter = key_down(VK_RETURN);
         if (enter && !g_prev_enter) {
@@ -997,63 +1253,69 @@ void PollHotkeysAndPlacement() {
     }
 }
 
-void STDMETHODCALLTYPE HookedOMSetRenderTargets(
+void ClearRtVector(std::vector<RtCandidate>& vec) {
+    for (auto& c : vec) {
+        if (c.rtv) c.rtv->Release();
+    }
+    vec.clear();
+}
+
+void OnBeforeOMSetRenderTargets(
     ID3D11DeviceContext* ctx,
     UINT num_views,
     ID3D11RenderTargetView* const* rtvs,
     ID3D11DepthStencilView* dsv) {
-    if (!g_in_internal_draw && g_context == ctx && !g_shutting_down.load()) {
-        // When ETS2 switches away from a tracked GPS RT, blit DTS-G1D3 onto it
-        const uint32_t flags = g_frame_buf ? g_frame_buf->header.flags : kFlagNavEmbedEnabled;
-        const bool nav_enabled = (flags & kFlagNavEmbedEnabled) != 0;
-        if (nav_enabled && g_last_bound_rtv && !g_rendered_nav_this_frame) {
-            int32_t chosen_idx = -1;
-            {
-                std::lock_guard<std::mutex> pl(g_profile_mutex);
-                chosen_idx = g_profile.desired_rt_index;
-            }
-            if (chosen_idx != -2) {
-                RtCandidate matched;
-                int32_t matched_idx = -1;
-                {
-                    std::lock_guard<std::mutex> rl(g_rt_mutex);
-                    if (chosen_idx >= 0 && static_cast<size_t>(chosen_idx) < g_rt_candidates.size()) {
-                        if (g_rt_candidates[chosen_idx].rtv == g_last_bound_rtv) {
-                            matched = g_rt_candidates[chosen_idx];
-                            matched_idx = chosen_idx;
-                        }
-                    } else if (chosen_idx == -1 && !g_rt_candidates.empty()) {
-                        UINT best_score = 0;
-                        int32_t best_i = -1;
-                        for (size_t i = 0; i < g_rt_candidates.size(); ++i) {
-                            if (g_rt_candidates[i].score > best_score) {
-                                best_score = g_rt_candidates[i].score;
-                                best_i = static_cast<int32_t>(i);
-                            }
-                        }
-                        if (best_i >= 0 && g_rt_candidates[best_i].rtv == g_last_bound_rtv) {
-                            matched = g_rt_candidates[best_i];
-                            matched_idx = best_i;
-                        }
-                    }
-                }
-                if (matched.rtv) {
-                    UploadLatestFrameIfNeeded();
-                    DrawNavReplacement(ctx, matched);
-                    g_rendered_nav_this_frame = true;
-                    if (g_frame_buf) {
-                        g_frame_buf->header.active_rt_index = matched_idx;
-                        g_frame_buf->header.active_rt_width = matched.width;
-                        g_frame_buf->header.active_rt_height = matched.height;
-                    }
-                }
+    g_om_hook_hits.fetch_add(1, std::memory_order_relaxed);
+    if (g_in_internal_draw || g_shutting_down.load() || !ctx) {
+        return;
+    }
+    if (g_context && g_context != ctx) {
+        return;
+    }
+
+    // When ETS2 switches away from the selected committed GPS RT, draw DTS-G1D3 onto it.
+    // Do NOT limit to once per frame so multi-pass GPS rendering cannot overwrite our output.
+    const uint32_t flags = g_frame_buf ? g_frame_buf->header.flags : kFlagNavEmbedEnabled;
+    const bool nav_enabled = (flags & kFlagNavEmbedEnabled) != 0;
+    if (nav_enabled && g_last_bound_rtv) {
+        int32_t desired_idx = -1;
+        {
+            std::lock_guard<std::mutex> pl(g_profile_mutex);
+            desired_idx = g_profile.desired_rt_index;
+        }
+        RtCandidate matched;
+        int32_t matched_idx = -1;
+        {
+            std::lock_guard<std::mutex> rl(g_rt_mutex);
+            const int32_t sel = SelectCommittedRtIndex(desired_idx, g_committed_candidates.size());
+            if (sel >= 0 && g_committed_candidates[static_cast<size_t>(sel)].rtv == g_last_bound_rtv) {
+                matched = g_committed_candidates[static_cast<size_t>(sel)];
+                if (matched.rtv) matched.rtv->AddRef();
+                matched_idx = sel;
             }
         }
+        if (matched.rtv) {
+            UploadLatestFrameIfNeeded();
+            if (g_uploaded_seq != 0) {
+                DrawNavReplacement(ctx, matched);
+                g_nav_draw_count.fetch_add(1, std::memory_order_relaxed);
+                if (g_frame_buf) {
+                    g_frame_buf->header.active_rt_index = matched_idx;
+                    g_frame_buf->header.active_rt_width = matched.width;
+                    g_frame_buf->header.active_rt_height = matched.height;
+                }
+            }
+            matched.rtv->Release();
+        }
+    }
 
-        g_last_bound_rtv = (num_views == 1 && rtvs && rtvs[0] && dsv == nullptr) ? rtvs[0] : nullptr;
+    g_last_bound_rtv = (num_views == 1 && rtvs && rtvs[0]) ? rtvs[0] : nullptr;
 
-        // Track 2D offscreen dashboard/GPS RT candidates
-        if (num_views == 1 && rtvs && rtvs[0] && dsv == nullptr) {
+    // Track 2D offscreen dashboard/GPS RT candidates (including DSV-clipped & mipmapped RTs)
+    if (num_views == 1 && rtvs && rtvs[0]) {
+        D3D11_RENDER_TARGET_VIEW_DESC rtvd = {};
+        rtvs[0]->GetDesc(&rtvd);
+        if (rtvd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D && IsColorNavFormat(rtvd.Format)) {
             ID3D11Resource* res = nullptr;
             rtvs[0]->GetResource(&res);
             if (res) {
@@ -1061,31 +1323,47 @@ void STDMETHODCALLTYPE HookedOMSetRenderTargets(
                 if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
                     D3D11_TEXTURE2D_DESC td = {};
                     tex->GetDesc(&td);
-                    const bool fmt_ok =
-                        td.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                        td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                        td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
-                        td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-                    const bool size_ok =
-                        td.Width >= 256 && td.Width <= 2048 &&
-                        td.Height >= 128 && td.Height <= 1024 &&
-                        !(td.Width == g_bb_width && td.Height == g_bb_height);
-                    if (fmt_ok && size_ok && td.MipLevels == 1 && td.SampleDesc.Count == 1) {
-                        UINT score = 10;
-                        if (td.Width > td.Height) score += 40;
-                        if ((td.Width == 512 && td.Height == 256) || (td.Width == 1024 && td.Height == 512)) score += 60;
-                        if (td.Width == 512 && td.Height == 512) score += 20;
+                    const bool fmt_ok = IsColorOrTypelessNavFormat(td.Format);
+                    const bool has_srv = (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
+                    const bool has_dsv = (dsv != nullptr);
+                    const UINT score = ScoreNavRtCandidate(
+                        td.Width,
+                        td.Height,
+                        g_bb_width,
+                        g_bb_height,
+                        td.MipLevels,
+                        td.SampleDesc.Count,
+                        td.ArraySize,
+                        has_srv,
+                        fmt_ok,
+                        has_dsv);
+                    if (score > 0) {
                         std::lock_guard<std::mutex> rl(g_rt_mutex);
-                        bool exists = false;
-                        for (auto& c : g_rt_candidates) {
+                        bool updated = false;
+                        for (auto& c : g_frame_candidates) {
                             if (c.rtv == rtvs[0]) {
-                                exists = true;
+                                if (score > c.score) {
+                                    c.score = score;
+                                    c.has_dsv = has_dsv;
+                                }
+                                updated = true;
                                 break;
                             }
                         }
-                        if (!exists && g_rt_candidates.size() < kMaxRtCandidates) {
+                        if (!updated && g_frame_candidates.size() < kMaxRtCandidates) {
                             rtvs[0]->AddRef();
-                            g_rt_candidates.push_back(RtCandidate{ rtvs[0], td.Width, td.Height, td.Format, score });
+                            g_frame_candidates.push_back(RtCandidate{
+                                rtvs[0],
+                                td.Width,
+                                td.Height,
+                                rtvd.Format,
+                                td.Format,
+                                td.MipLevels,
+                                td.MiscFlags,
+                                has_dsv,
+                                g_frame_rt_order++,
+                                score,
+                            });
                         }
                     }
                     tex->Release();
@@ -1094,9 +1372,38 @@ void STDMETHODCALLTYPE HookedOMSetRenderTargets(
             }
         }
     }
+}
 
-    if (g_orig_om_set_rt) {
-        g_orig_om_set_rt(ctx, num_views, rtvs, dsv);
+void STDMETHODCALLTYPE HookedOMSetRenderTargets(
+    ID3D11DeviceContext* ctx,
+    UINT num_views,
+    ID3D11RenderTargetView* const* rtvs,
+    ID3D11DepthStencilView* dsv) {
+    OnBeforeOMSetRenderTargets(ctx, num_views, rtvs, dsv);
+    CallOrigOMSetRenderTargets(ctx, num_views, rtvs, dsv);
+}
+
+void STDMETHODCALLTYPE HookedOMSetRenderTargetsAndUav(
+    ID3D11DeviceContext* ctx,
+    UINT num_rtvs,
+    ID3D11RenderTargetView* const* rtvs,
+    ID3D11DepthStencilView* dsv,
+    UINT uav_start_slot,
+    UINT num_uavs,
+    ID3D11UnorderedAccessView* const* uavs,
+    const UINT* uav_initial_counts) {
+    OnBeforeOMSetRenderTargets(ctx, num_rtvs, rtvs, dsv);
+    if (!ctx) return;
+    void** vt = *reinterpret_cast<void***>(ctx);
+    const size_t count = g_ctx_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_ctx_hooks[i].vtable == vt && g_ctx_hooks[i].orig_om_uav) {
+            g_ctx_hooks[i].orig_om_uav(ctx, num_rtvs, rtvs, dsv, uav_start_slot, num_uavs, uavs, uav_initial_counts);
+            return;
+        }
+    }
+    if (count > 0 && g_ctx_hooks[0].orig_om_uav) {
+        g_ctx_hooks[0].orig_om_uav(ctx, num_rtvs, rtvs, dsv, uav_start_slot, num_uavs, uavs, uav_initial_counts);
     }
 }
 
@@ -1109,100 +1416,161 @@ HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
     UINT flags) {
     {
         std::lock_guard<std::mutex> rl(g_rt_mutex);
-        for (auto& c : g_rt_candidates) {
-            if (c.rtv) c.rtv->Release();
-        }
-        g_rt_candidates.clear();
+        ClearRtVector(g_frame_candidates);
+        ClearRtVector(g_committed_candidates);
         g_last_bound_rtv = nullptr;
     }
     ReleaseD3DResources();
     return g_orig_resize ? g_orig_resize(sc, count, w, h, fmt, flags) : E_FAIL;
 }
 
-HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
-    if (!g_shutting_down.load() && EnsureD3DResources(sc)) {
-        OpenSharedMemory();
+void OnPresent(IDXGISwapChain* sc) {
+    if (g_shutting_down.load() || !EnsureD3DResources(sc)) {
+        return;
+    }
+    OpenSharedMemory();
 
-        if (g_frame_buf && g_frame_buf->header.magic == kFrameMagic) {
-            // Handle commands sent from Desktop UI
-            if (g_frame_buf->header.nav_cycle_seq != g_last_nav_cycle_seq) {
-                g_last_nav_cycle_seq = g_frame_buf->header.nav_cycle_seq;
-                CycleNavTarget();
-            }
-            if (g_frame_buf->header.extra_reset_seq != g_last_extra_reset_seq) {
-                g_last_extra_reset_seq = g_frame_buf->header.extra_reset_seq;
-                g_extra_visible.store(true);
-                ResetExtraScreenProfile();
-            }
-
-            g_frame_buf->header.game_heartbeat_ms = GetTickCount64();
-            g_frame_buf->header.dx11_hook_active = 1;
-            {
-                std::lock_guard<std::mutex> rl(g_rt_mutex);
-                g_frame_buf->header.detected_rt_count = static_cast<uint32_t>(g_rt_candidates.size());
-            }
-            g_frame_buf->header.extra_visible = g_extra_visible.load() ? 1u : 0u;
-            g_frame_buf->header.placement_mode = g_placement_mode.load() ? 1u : 0u;
-            g_frame_buf->header.touch_mode = g_touch_mode.load() ? 1u : 0u;
+    // Commit stabilized RT candidate catalog across frames
+    {
+        std::lock_guard<std::mutex> rl(g_rt_mutex);
+        if (!g_frame_candidates.empty()) {
+            std::sort(g_frame_candidates.begin(), g_frame_candidates.end(), [](const RtCandidate& a, const RtCandidate& b) {
+                if (a.score != b.score) return a.score > b.score;
+                return a.order < b.order;
+            });
+            ClearRtVector(g_committed_candidates);
+            g_committed_candidates.swap(g_frame_candidates);
         }
-
-        PollHotkeysAndPlacement();
-        UploadLatestFrameIfNeeded();
-
-        if (g_extra_visible.load() && g_uploaded_seq != 0) {
-            ID3D11Texture2D* bb = nullptr;
-            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
-                ID3D11RenderTargetView* bb_rtv = nullptr;
-                if (SUCCEEDED(g_device->CreateRenderTargetView(bb, nullptr, &bb_rtv)) && bb_rtv) {
-                    D3D11StateGuard guard(g_context);
-                    g_in_internal_draw = true;
-                    g_orig_om_set_rt(g_context, 1, &bb_rtv, nullptr);
-                    g_in_internal_draw = false;
-
-                    ScreenProfile p;
-                    {
-                        std::lock_guard<std::mutex> lock(g_profile_mutex);
-                        p = g_profile;
-                    }
-                    const uint32_t frame_flags = g_frame_buf ? g_frame_buf->header.flags : 0u;
-                    const bool powered_off = (frame_flags & kFlagPoweredOff) != 0;
-                    const bool dimmer = (frame_flags & kFlagNightDimmer) != 0 && g_low_beam.load();
-
-                    ShaderConstants sc_data = {};
-                    sc_data.pos_x = p.pos_x;
-                    sc_data.pos_y = p.pos_y;
-                    sc_data.scale_x = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
-                    sc_data.scale_y = p.scale;
-                    sc_data.yaw_rad = p.yaw_deg * 0.0174532925f;
-                    sc_data.pitch_rad = p.pitch_deg * 0.0174532925f;
-                    sc_data.distance = p.distance;
-                    sc_data.aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
-                    sc_data.shake_x = std::clamp(g_cabin_offset_x.load() * 0.08f, -0.015f, 0.015f);
-                    sc_data.shake_y = std::clamp(g_cabin_offset_y.load() * 0.08f, -0.015f, 0.015f);
-                    sc_data.dimmer = dimmer ? 0.72f : 1.0f;
-                    sc_data.powered_off = powered_off ? 1.0f : 0.0f;
-                    sc_data.is_extra_screen = 1.0f;
-
-                    DrawQuadToCurrentTarget(sc_data, static_cast<float>(g_bb_width), static_cast<float>(g_bb_height));
-                    bb_rtv->Release();
-                }
-                bb->Release();
-            }
-        }
-
-        // Reset per-frame RT candidates safely for next frame
-        {
-            std::lock_guard<std::mutex> rl(g_rt_mutex);
-            for (auto& c : g_rt_candidates) {
-                if (c.rtv) c.rtv->Release();
-            }
-            g_rt_candidates.clear();
-        }
-        g_rendered_nav_this_frame = false;
+        g_frame_rt_order = 0;
         g_last_bound_rtv = nullptr;
     }
 
+    g_present_count += 1;
+    if (!g_diag_logged && g_present_count >= 120) {
+        g_diag_logged = true;
+        char hdr_line[256] = {};
+        std::snprintf(
+            hdr_line,
+            sizeof(hdr_line),
+            "[diag] frame=%u bb=%ux%u ctx_hooks=%zu om_hits=%u nav_draws=%u",
+            g_present_count,
+            g_bb_width,
+            g_bb_height,
+            g_ctx_hook_count.load(std::memory_order_acquire),
+            g_om_hook_hits.load(std::memory_order_relaxed),
+            g_nav_draw_count.load(std::memory_order_relaxed));
+        WriteDiagLogLine(hdr_line);
+        std::lock_guard<std::mutex> rl(g_rt_mutex);
+        for (size_t i = 0; i < g_committed_candidates.size(); ++i) {
+            const auto& c = g_committed_candidates[i];
+            char line[256] = {};
+            std::snprintf(
+                line,
+                sizeof(line),
+                "  cand[%zu] %ux%u rtv_fmt=%u tex_fmt=%u mips=%u dsv=%u score=%u",
+                i,
+                c.width,
+                c.height,
+                static_cast<unsigned>(c.rtv_format),
+                static_cast<unsigned>(c.tex_format),
+                c.mip_levels,
+                c.has_dsv ? 1u : 0u,
+                c.score);
+            WriteDiagLogLine(line);
+        }
+    }
+
+    if (g_frame_buf && g_frame_buf->header.magic == kFrameMagic) {
+        // Handle commands sent from Desktop UI
+        if (g_frame_buf->header.nav_cycle_seq != g_last_nav_cycle_seq) {
+            g_last_nav_cycle_seq = g_frame_buf->header.nav_cycle_seq;
+            CycleNavTarget();
+        }
+        if (g_frame_buf->header.extra_reset_seq != g_last_extra_reset_seq) {
+            g_last_extra_reset_seq = g_frame_buf->header.extra_reset_seq;
+            g_extra_visible.store(true);
+            ResetExtraScreenProfile();
+        }
+
+        g_frame_buf->header.game_heartbeat_ms = GetTickCount64();
+        g_frame_buf->header.dx11_hook_active = 1;
+        {
+            std::lock_guard<std::mutex> rl(g_rt_mutex);
+            g_frame_buf->header.detected_rt_count = static_cast<uint32_t>(g_committed_candidates.size());
+        }
+        g_frame_buf->header.extra_visible = g_extra_visible.load() ? 1u : 0u;
+        g_frame_buf->header.placement_mode = g_placement_mode.load() ? 1u : 0u;
+        g_frame_buf->header.touch_mode = g_touch_mode.load() ? 1u : 0u;
+        g_frame_buf->header.om_hook_hits = g_om_hook_hits.load(std::memory_order_relaxed);
+        g_frame_buf->header.nav_draw_count = g_nav_draw_count.load(std::memory_order_relaxed);
+    }
+
+    PollHotkeysAndPlacement();
+    UploadLatestFrameIfNeeded();
+
+    if (g_extra_visible.load() && g_uploaded_seq != 0) {
+        ID3D11Texture2D* bb = nullptr;
+        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
+            ID3D11RenderTargetView* bb_rtv = nullptr;
+            if (SUCCEEDED(g_device->CreateRenderTargetView(bb, nullptr, &bb_rtv)) && bb_rtv) {
+                D3D11StateGuard guard(g_context);
+                g_in_internal_draw = true;
+                CallOrigOMSetRenderTargets(g_context, 1, &bb_rtv, nullptr);
+                g_in_internal_draw = false;
+
+                ScreenProfile p;
+                {
+                    std::lock_guard<std::mutex> lock(g_profile_mutex);
+                    p = g_profile;
+                }
+                const uint32_t frame_flags = g_frame_buf ? g_frame_buf->header.flags : 0u;
+                const bool powered_off = (frame_flags & kFlagPoweredOff) != 0;
+                const bool dimmer = (frame_flags & kFlagNightDimmer) != 0 && g_low_beam.load();
+
+                ShaderConstants sc_data = {};
+                sc_data.pos_x = p.pos_x;
+                sc_data.pos_y = p.pos_y;
+                sc_data.scale_x = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
+                sc_data.scale_y = p.scale;
+                sc_data.yaw_rad = p.yaw_deg * 0.0174532925f;
+                sc_data.pitch_rad = p.pitch_deg * 0.0174532925f;
+                sc_data.distance = p.distance;
+                sc_data.aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
+                sc_data.shake_x = std::clamp(g_cabin_offset_x.load() * 0.08f, -0.015f, 0.015f);
+                sc_data.shake_y = std::clamp(g_cabin_offset_y.load() * 0.08f, -0.015f, 0.015f);
+                sc_data.dimmer = dimmer ? 0.72f : 1.0f;
+                sc_data.powered_off = powered_off ? 1.0f : 0.0f;
+                sc_data.is_extra_screen = 1.0f;
+                sc_data.is_srgb_rt = 0.0f;
+
+                DrawQuadToCurrentTarget(sc_data, static_cast<float>(g_bb_width), static_cast<float>(g_bb_height));
+                bb_rtv->Release();
+            }
+            bb->Release();
+        }
+    }
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    if (!g_in_present) {
+        g_in_present = true;
+        OnPresent(sc);
+        g_in_present = false;
+    }
     return g_orig_present ? g_orig_present(sc, sync_interval, flags) : E_FAIL;
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent1(
+    IDXGISwapChain1* sc1,
+    UINT sync_interval,
+    UINT present_flags,
+    const DXGI_PRESENT_PARAMETERS* params) {
+    if (!g_in_present) {
+        g_in_present = true;
+        OnPresent(sc1);
+        g_in_present = false;
+    }
+    return g_orig_present1 ? g_orig_present1(sc1, sync_interval, present_flags, params) : E_FAIL;
 }
 
 void PatchVTableEntry(void** vtable, size_t index, void* hook_fn, void** orig_out) {
@@ -1217,6 +1585,38 @@ void PatchVTableEntry(void** vtable, size_t index, void* hook_fn, void** orig_ou
     }
 }
 
+void EnsureContextVTableHooked(ID3D11DeviceContext* ctx) {
+    if (!ctx) return;
+    void** vt = *reinterpret_cast<void***>(ctx);
+    if (!vt) return;
+    const size_t fast_count = g_ctx_hook_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < fast_count; ++i) {
+        if (g_ctx_hooks[i].vtable == vt) {
+            return;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_ctx_hook_mutex);
+    const size_t count = g_ctx_hook_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < count; ++i) {
+        if (g_ctx_hooks[i].vtable == vt) {
+            return;
+        }
+    }
+    if (count >= kMaxContextHooks) {
+        return;
+    }
+    ContextHookEntry entry = {};
+    entry.vtable = vt;
+    entry.orig_om = reinterpret_cast<OMSetRenderTargetsFn>(vt[33]);
+    entry.orig_om_uav = reinterpret_cast<OMSetRenderTargetsAndUavFn>(vt[34]);
+    // Publish original pointers BEFORE patching the vtable so a concurrent render thread
+    // entering HookedOMSetRenderTargets immediately sees the exact original function.
+    g_ctx_hooks[count] = entry;
+    g_ctx_hook_count.store(count + 1, std::memory_order_release);
+    PatchVTableEntry(vt, 33, reinterpret_cast<void*>(&HookedOMSetRenderTargets), nullptr);
+    PatchVTableEntry(vt, 34, reinterpret_cast<void*>(&HookedOMSetRenderTargetsAndUav), nullptr);
+}
+
 void InstallDx11HooksThread() {
     // Wait up to 30 seconds for d3d11.dll and dxgi.dll (gracefully skip on OpenGL/Vulkan)
     for (int i = 0; i < 60 && g_running.load(); ++i) {
@@ -1226,6 +1626,7 @@ void InstallDx11HooksThread() {
         Sleep(500);
     }
     if (!g_running.load() || !GetModuleHandleW(L"d3d11.dll") || !GetModuleHandleW(L"dxgi.dll")) {
+        WriteDiagLogLine("[init] d3d11.dll/dxgi.dll not loaded; hook skipped");
         return;
     }
 
@@ -1261,16 +1662,65 @@ void InstallDx11HooksThread() {
 
     if (SUCCEEDED(hr) && sc && ctx) {
         g_swapchain_vtable = *reinterpret_cast<void***>(sc);
-        g_context_vtable = *reinterpret_cast<void***>(ctx);
-        PatchVTableEntry(g_swapchain_vtable, 8, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_orig_present));
-        PatchVTableEntry(g_swapchain_vtable, 13, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_orig_resize));
-        PatchVTableEntry(g_context_vtable, 33, reinterpret_cast<void*>(&HookedOMSetRenderTargets), reinterpret_cast<void**>(&g_orig_om_set_rt));
+        if (!g_orig_present) {
+            g_orig_present = reinterpret_cast<PresentFn>(g_swapchain_vtable[8]);
+        }
+        if (!g_orig_resize) {
+            g_orig_resize = reinterpret_cast<ResizeBuffersFn>(g_swapchain_vtable[13]);
+        }
+        PatchVTableEntry(g_swapchain_vtable, 8, reinterpret_cast<void*>(&HookedPresent), nullptr);
+        PatchVTableEntry(g_swapchain_vtable, 13, reinterpret_cast<void*>(&HookedResizeBuffers), nullptr);
+
+        IDXGISwapChain1* sc1 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
+            g_swapchain1_vtable = *reinterpret_cast<void***>(sc1);
+            if (!g_orig_present1) {
+                g_orig_present1 = reinterpret_cast<Present1Fn>(g_swapchain1_vtable[22]);
+            }
+            PatchVTableEntry(g_swapchain1_vtable, 22, reinterpret_cast<void*>(&HookedPresent1), nullptr);
+            sc1->Release();
+        }
+
+        EnsureContextVTableHooked(ctx);
         g_hooks_installed.store(true);
     }
 
     if (ctx) ctx->Release();
     if (dev) dev->Release();
     if (sc) sc->Release();
+
+    // Also pre-hook the single-threaded ID3D11DeviceContext vtable (used by ETS2/ATS)
+    ID3D11Device* st_dev = nullptr;
+    ID3D11DeviceContext* st_ctx = nullptr;
+    const HRESULT st_hr = D3D11CreateDevice(
+        nullptr,
+        D3D_DRIVER_TYPE_HARDWARE,
+        nullptr,
+        D3D11_CREATE_DEVICE_SINGLETHREADED,
+        &fl,
+        1,
+        D3D11_SDK_VERSION,
+        &st_dev,
+        nullptr,
+        &st_ctx);
+    if (SUCCEEDED(st_hr) && st_ctx) {
+        EnsureContextVTableHooked(st_ctx);
+    }
+    if (st_ctx) st_ctx->Release();
+    if (st_dev) st_dev->Release();
+
+    char init_line[256] = {};
+    std::snprintf(
+        init_line,
+        sizeof(init_line),
+        "[init] hooks=%u present1=%u ctx_vtables=%zu hr=0x%08lX st_hr=0x%08lX",
+        g_hooks_installed.load() ? 1u : 0u,
+        g_orig_present1 ? 1u : 0u,
+        g_ctx_hook_count.load(std::memory_order_acquire),
+        static_cast<unsigned long>(hr),
+        static_cast<unsigned long>(st_hr));
+    WriteDiagLogLine(init_line);
+
     DestroyWindow(dummy);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 }
@@ -1328,9 +1778,26 @@ inline void Shutdown() {
         if (detail::g_swapchain_vtable && detail::g_orig_resize) {
             detail::PatchVTableEntry(detail::g_swapchain_vtable, 13, reinterpret_cast<void*>(detail::g_orig_resize), nullptr);
         }
-        if (detail::g_context_vtable && detail::g_orig_om_set_rt) {
-            detail::PatchVTableEntry(detail::g_context_vtable, 33, reinterpret_cast<void*>(detail::g_orig_om_set_rt), nullptr);
+        if (detail::g_swapchain1_vtable && detail::g_orig_present1) {
+            detail::PatchVTableEntry(detail::g_swapchain1_vtable, 22, reinterpret_cast<void*>(detail::g_orig_present1), nullptr);
         }
+        std::lock_guard<std::mutex> lock(detail::g_ctx_hook_mutex);
+        const size_t count = detail::g_ctx_hook_count.load(std::memory_order_acquire);
+        for (size_t i = 0; i < count; ++i) {
+            if (detail::g_ctx_hooks[i].vtable && detail::g_ctx_hooks[i].orig_om) {
+                detail::PatchVTableEntry(detail::g_ctx_hooks[i].vtable, 33, reinterpret_cast<void*>(detail::g_ctx_hooks[i].orig_om), nullptr);
+            }
+            if (detail::g_ctx_hooks[i].vtable && detail::g_ctx_hooks[i].orig_om_uav) {
+                detail::PatchVTableEntry(detail::g_ctx_hooks[i].vtable, 34, reinterpret_cast<void*>(detail::g_ctx_hooks[i].orig_om_uav), nullptr);
+            }
+        }
+        detail::g_ctx_hook_count.store(0, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> rl(detail::g_rt_mutex);
+        detail::ClearRtVector(detail::g_frame_candidates);
+        detail::ClearRtVector(detail::g_committed_candidates);
+        detail::g_last_bound_rtv = nullptr;
     }
     if (detail::g_game_hwnd && detail::g_orig_wndproc) {
         SetWindowLongPtrW(detail::g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(detail::g_orig_wndproc));

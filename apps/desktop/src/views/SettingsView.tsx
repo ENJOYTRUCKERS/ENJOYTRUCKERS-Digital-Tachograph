@@ -1218,18 +1218,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#2a2e45] pb-1">
               <span className="font-bold text-[#64c4ed]">
-                ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン（YMN One 共通操作）
+                ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン
               </span>
               <div className="flex items-center gap-1.5">
                 <span
                   className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-[2px] ${
                     inGameStatus?.dx11HookActive
-                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                      ? inGameStatus.windowMinimized
+                        ? "bg-amber-500/20 text-amber-300 border border-amber-400/40"
+                        : "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
                       : "bg-white/5 text-zinc-400 border border-white/10"
                   }`}
                 >
                   {inGameStatus?.dx11HookActive
-                    ? `DX11稼働中 (候補:${inGameStatus.detectedRtCount})`
+                    ? inGameStatus.windowMinimized
+                      ? "最小化中（映像停止）"
+                      : (inGameStatus.navDrawCount ?? 0) > 0 && inGameStatus.activeRtIndex >= 0
+                        ? `ナビ埋込稼働中 [${inGameStatus.activeRtIndex}: ${inGameStatus.activeRtWidth}x${inGameStatus.activeRtHeight}]`
+                        : `DX11稼働中 (候補:${inGameStatus.detectedRtCount})`
                     : "DX11ゲーム起動待ち"}
                 </span>
                 {onToggleInGameNavEmbed && (
@@ -1311,8 +1317,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div><kbd className="font-mono text-white font-bold">Ctrl+1</kbd> タッチ操作 ON/OFF</div>
             </div>
 
+            {inGameStatus?.bridgeError && (
+              <p className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-400/30 px-2 py-1 rounded-[2px]">
+                {inGameStatus.bridgeError}
+              </p>
+            )}
+
             <p className="text-[10px] text-zinc-400 leading-snug">
-              ETS2 / ATS (DirectX 11) 起動中は追加ソフト不要で純正ナビ画面へ自動埋め込みされます。位置・ナビ枠は車種ごとに自動保存され、Trucky と競合する旧ショートカットは廃止して上記キーへ統一済みです。
+              ETS2 / ATS (DirectX 11) 起動中は追加ソフト不要で純正ナビ画面へ自動埋め込みされます。位置・ナビ枠は車種ごとに自動保存され、他ツールと競合しないショートカットへ統一済みです（デスクトップ画面を最小化すると映像更新が止まるため、通常表示または背面配置のままご利用ください）。
             </p>
           </div>
         )}

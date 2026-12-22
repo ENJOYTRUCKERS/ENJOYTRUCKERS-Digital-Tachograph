@@ -320,6 +320,11 @@ export interface InGameRenderStatus {
   extraVisible: boolean;
   placementMode: boolean;
   touchMode: boolean;
+  omHookHits?: number;
+  navDrawCount?: number;
+  framesSent?: number;
+  windowMinimized?: boolean;
+  bridgeError?: string | null;
 }
 
 export interface InCabProfile {

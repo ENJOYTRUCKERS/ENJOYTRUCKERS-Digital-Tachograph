@@ -33,7 +33,7 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
     baseOffsets: [[number, number], [number, number], [number, number], [number, number]];
   } | null>(null);
 
-  // YMN One 1.1.0 compatible keyboard placement controls
+  // Keyboard placement controls
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
