@@ -941,7 +941,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
             <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
               <span className="font-bold text-[#64c4ed]">
-                透過オーバーレイ (Alt+D)
+                透過オーバーレイ ({inCabConfig?.interact_hotkey || "Ctrl+1"})
               </span>
               <button
                 type="button"

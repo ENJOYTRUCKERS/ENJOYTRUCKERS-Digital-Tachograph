@@ -1049,7 +1049,7 @@ pub fn run() {
             let overlay_ct_i = MenuItem::with_id(
                 app,
                 "toggle_click_through",
-                "クリック透過切替 (Alt+D / Ctrl+1)",
+                "クリック透過切替 (Ctrl+1)",
                 true,
                 None::<&str>,
             )?;

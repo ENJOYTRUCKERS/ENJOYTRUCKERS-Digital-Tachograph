@@ -168,20 +168,6 @@ export const TEXT_TO_PHRASE_ID: Map<string, DtsPhraseId> = new Map(
   )
 );
 
-/**
- * ※YouTube 01〜20 動画未収録のため、実機仕様が確認でき次第ここを差し替える
- */
-export const UNVERIFIED_LEGACY_PHRASES = {
-  warn430: "連続運転時間が3時間30分を経過しました。早めの休憩をお願いします。",
-  violation430:
-    "連続運転時間が4時間を超過しました。430ルール違反となります。直ちに30分以上の休憩を取ってください。",
-  impact: "強い衝撃を検知しました。周囲の安全を確認してください。",
-  harshBrake: "急減速を検知しました。車間距離に注意してください。",
-  harshCorner: "急ハンドルを検知しました。",
-  hazardHotspot: "この先、急ブレーキ多発地点です。速度に注意してください。",
-  sosTriggered: "緊急SOSを発信しました。管制マップへ現在地を通知しています。",
-} as const;
-
 const FALLBACK_READING_DICT: ReadonlyArray<readonly [string, string]> = [
   ["車間距離", "しゃかんきょり"],
   ["急減速", "きゅうげんそく"],

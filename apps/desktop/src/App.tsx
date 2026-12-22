@@ -2607,7 +2607,6 @@ function App() {
           const reviewText = data.aiReviewText || data.review;
           if (reviewText) {
             setAiReviewText(reviewText);
-            speakJapanese(reviewText, voiceEnabledRef.current);
           }
         }
       } catch {
@@ -3011,6 +3010,7 @@ function App() {
             overlayState={overlayState}
             portStatus={portStatus}
             windowLocked={windowDisplayConfig.windowLocked}
+            interactHotkey={inCabConfig.interact_hotkey || "Ctrl+1"}
             currentView={currentView}
             onToggleOverlay={handleToggleOverlay}
             onExitOverlay={handleToggleOverlayMode}
