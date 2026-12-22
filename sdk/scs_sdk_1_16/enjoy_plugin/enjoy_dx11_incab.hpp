@@ -86,6 +86,13 @@ static_assert(sizeof(SharedInputRing) == 648, "SharedInputRing must be 648 bytes
 #include <dxgi.h>
 #include <d3dcompiler.h>
 
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
 #ifdef _MSC_VER
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -96,6 +103,7 @@ static_assert(sizeof(SharedInputRing) == 648, "SharedInputRing must be 648 bytes
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -504,7 +512,7 @@ void PushInputEvent(uint32_t kind, float x_norm, float y_norm, int32_t wheel_del
     g_input_ring->events[idx].x_norm = std::clamp(x_norm, 0.0f, 1.0f);
     g_input_ring->events[idx].y_norm = std::clamp(y_norm, 0.0f, 1.0f);
     g_input_ring->events[idx].wheel_delta = wheel_delta;
-    MemoryBarrier();
+    std::atomic_thread_fence(std::memory_order_release);
     g_input_ring->write_seq = seq;
 }
 
@@ -517,8 +525,8 @@ void ComputeExtraScreenBounds(float& out_left, float& out_top, float& out_right,
     const float aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
     const float sx = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
     const float sy = p.scale;
-    const float inv_z = 1.0f / std::max(0.35f, p.distance);
-    const float half_w = (sx * inv_z) / std::max(0.5f, aspect);
+    const float inv_z = 1.0f / (std::max)(0.35f, p.distance);
+    const float half_w = (sx * inv_z) / (std::max)(0.5f, aspect);
     const float half_h = sy * inv_z;
     out_left = p.pos_x - half_w;
     out_right = p.pos_x + half_w;
@@ -533,8 +541,8 @@ bool MapClientToExtraScreenUv(int cx, int cy, float& u, float& v) {
     float l = 0, t = 0, r = 0, b = 0;
     ComputeExtraScreenBounds(l, t, r, b);
     if (nx < l || nx > r || ny < b || ny > t) return false;
-    u = (nx - l) / std::max(0.0001f, r - l);
-    v = (t - ny) / std::max(0.0001f, t - b);
+    u = (nx - l) / (std::max)(0.0001f, r - l);
+    v = (t - ny) / (std::max)(0.0001f, t - b);
     return true;
 }
 
@@ -711,10 +719,18 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
         if (err_blob) err_blob->Release();
         return false;
     }
+    if (err_blob) {
+        err_blob->Release();
+        err_blob = nullptr;
+    }
     if (FAILED(D3DCompile(kHlslSource, src_len, "enjoy_incab.hlsl", nullptr, nullptr, "PSMain", "ps_4_0", 0, 0, &ps_blob, &err_blob))) {
         vs_blob->Release();
         if (err_blob) err_blob->Release();
         return false;
+    }
+    if (err_blob) {
+        err_blob->Release();
+        err_blob = nullptr;
     }
     g_device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &g_vs);
     g_device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &g_ps);
@@ -816,7 +832,7 @@ void DrawNavReplacement(ID3D11DeviceContext* ctx, const RtCandidate& cand) {
     g_orig_om_set_rt(ctx, 1, &cand.rtv, nullptr);
     g_in_internal_draw = false;
 
-    const float target_aspect = static_cast<float>(cand.width) / std::max(1.0f, static_cast<float>(cand.height));
+    const float target_aspect = static_cast<float>(cand.width) / (std::max)(1.0f, static_cast<float>(cand.height));
     const float src_aspect = static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight);
     float sx = 1.0f;
     float sy = 1.0f;
