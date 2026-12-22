@@ -304,7 +304,7 @@ pub fn restore_windows_decorations(window: &WebviewWindow) {
         }
 
         // Force DWM non-client frame repaint via 1px resize roundtrip
-        if let Ok(size) = window.outer_size() {
+        if let Ok(size) = window.inner_size() {
             if size.width > 100 && size.height > 100 {
                 let _ = window.set_size(Size::Physical(PhysicalSize::new(
                     size.width + 1,
@@ -481,6 +481,12 @@ pub fn get_overlay_state(mgr: tauri::State<OverlayManager>) -> OverlayState {
     mgr.state.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+pub fn overlay_window_props_changed(prev: &OverlayState, next: &OverlayState) -> bool {
+    prev.enabled != next.enabled
+        || prev.click_through != next.click_through
+        || prev.always_on_top != next.always_on_top
+}
+
 #[tauri::command]
 pub fn set_overlay_mode(
     app: AppHandle,
@@ -496,14 +502,20 @@ pub fn set_overlay_mode(
         always_on_top: if enabled { always_on_top } else { false },
         opacity: opacity.clamp(0.25, 1.0),
     };
-    {
+    let prev = {
         let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
+        let old = guard.clone();
         *guard = next.clone();
-    }
+        old
+    };
     let mut cfg = read_app_config(&app);
     cfg.overlay_opacity = next.opacity;
     let _ = write_app_config(&app, &cfg);
-    apply_overlay_to_window(&app, &next)?;
+    if overlay_window_props_changed(&prev, &next) {
+        apply_overlay_to_window(&app, &next)?;
+    } else {
+        let _ = app.emit("overlay_state_changed", &next);
+    }
     Ok(next)
 }
 
@@ -551,7 +563,7 @@ pub fn set_in_cab_config(
             // Save pre-in-cab bounds once so disabling restores the normal window cleanly
             if let Ok(mut saved_guard) = mgr.pre_in_cab_bounds.lock() {
                 if saved_guard.is_none() {
-                    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+                    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
                         *saved_guard = Some(WindowBounds {
                             x: pos.x,
                             y: pos.y,
@@ -938,5 +950,42 @@ mod tests {
         assert!(compute_in_cab_click_through(true, false));
         assert!(compute_in_cab_click_through(false, false));
         assert!(compute_in_cab_click_through(false, true));
+    }
+
+    #[test]
+    fn opacity_only_change_does_not_mark_window_props_changed() {
+        let prev = OverlayState {
+            enabled: false,
+            click_through: false,
+            always_on_top: false,
+            opacity: 0.92,
+        };
+        let opacity_only = OverlayState {
+            opacity: 0.56,
+            ..prev.clone()
+        };
+        assert!(!overlay_window_props_changed(&prev, &opacity_only));
+
+        assert!(overlay_window_props_changed(
+            &prev,
+            &OverlayState {
+                enabled: true,
+                ..prev.clone()
+            }
+        ));
+        assert!(overlay_window_props_changed(
+            &prev,
+            &OverlayState {
+                click_through: true,
+                ..prev.clone()
+            }
+        ));
+        assert!(overlay_window_props_changed(
+            &prev,
+            &OverlayState {
+                always_on_top: true,
+                ..prev.clone()
+            }
+        ));
     }
 }

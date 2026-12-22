@@ -513,7 +513,10 @@ impl SafetyAnalyzer {
         elapsed_secs: u64,
     ) -> Vec<DetectedSafetyAlert> {
         let mut alerts = Vec::new();
-        if !is_working || is_paused || elapsed_secs == 0 {
+        if !is_working || elapsed_secs == 0 {
+            return alerts;
+        }
+        if is_paused && is_driving_work {
             return alerts;
         }
 
@@ -660,7 +663,7 @@ impl SafetyAnalyzer {
                 self.reset_430_cycle();
             }
 
-            if engine_enabled && !is_moving {
+            if !is_paused && engine_enabled && !is_moving {
                 self.idle_seconds += dt as u32;
                 self.idle_streak_sec += dt;
                 if self.idle_streak_sec >= 180
@@ -893,5 +896,40 @@ mod tests {
             }
         }
         assert_eq!(idle_alerts, 1);
+    }
+
+    #[test]
+    fn on_1hz_tick_counts_break_even_while_game_is_paused() {
+        let mut analyzer = SafetyAnalyzer::new();
+        // Drive past 430 warning threshold
+        for _ in 0..2600 {
+            analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        }
+        assert!(analyzer.is_430_warning);
+
+        // Take a 30-min rest while game is paused (focus on tachograph / ESC menu)
+        let mut idle_alerts = 0;
+        for _ in 0..360 {
+            for alert in analyzer.on_1hz_tick(true, true, false, 0.0, 80.0, 600.0, 2200.0, true, false, 5) {
+                if alert.kind == DetectedSafetyAlertKind::LongIdle {
+                    idle_alerts += 1;
+                }
+            }
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert!(!analyzer.is_430_warning);
+        assert!(!analyzer.is_430_violation);
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
+        assert_eq!(idle_alerts, 0);
+    }
+
+    #[test]
+    fn on_1hz_tick_pauses_driving_and_break_while_paused_in_driving_mode() {
+        let mut analyzer = SafetyAnalyzer::new();
+        for _ in 0..100 {
+            analyzer.on_1hz_tick(true, true, true, 0.0, 80.0, 0.0, 2200.0, false, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert_eq!(analyzer.current_non_driving_streak_sec, 0);
     }
 }

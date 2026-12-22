@@ -58,8 +58,14 @@ export const BottomTelemetryBar: React.FC<BottomTelemetryBarProps> = ({
 
       <span className="flex items-baseline gap-1">
         <span>休憩</span>
-        <span className="text-[13px] font-bold tabular-nums text-white">
-          {formatHm(breakDisplaySeconds)}
+        <span
+          className={`text-[13px] font-bold tabular-nums ${
+            workState.status === "Resting" ? "text-[#64c4ed]" : "text-white"
+          }`}
+        >
+          {workState.status === "Resting"
+            ? formatHms(breakDisplaySeconds)
+            : formatHm(breakDisplaySeconds)}
         </span>
       </span>
 

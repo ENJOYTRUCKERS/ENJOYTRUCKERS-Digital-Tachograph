@@ -121,6 +121,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   const elapsedSec = Math.max(0, Math.floor(workState.current_break_seconds || 0));
   const elapsedHrs = Math.floor(elapsedSec / 3600);
   const elapsedMins = Math.floor((elapsedSec % 3600) / 60);
+  const elapsedRemSecs = elapsedSec % 60;
 
   const effectiveLabel = displayLabel || workState.work_status_label || "作業中";
   const isWashMode = workState.work_type === "wash" || effectiveLabel === "洗車中";
@@ -737,15 +738,19 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
 
       {/* Giant Centered Elapsed Timer */}
       <div className="flex-1 flex flex-col items-center justify-center px-4">
-        <div className="flex items-baseline gap-2 text-white">
-          <span className="text-[54px] font-bold tabular-nums leading-none">
+        <div className="flex items-baseline gap-1.5 text-white">
+          <span className="text-[48px] font-bold tabular-nums leading-none">
             {elapsedHrs}
           </span>
-          <span className="text-xl font-bold text-zinc-200">時間</span>
-          <span className="text-[54px] font-bold tabular-nums leading-none ml-2">
+          <span className="text-lg font-bold text-zinc-200">時間</span>
+          <span className="text-[48px] font-bold tabular-nums leading-none ml-1.5">
             {String(elapsedMins).padStart(2, "0")}
           </span>
-          <span className="text-xl font-bold text-zinc-200">分経過</span>
+          <span className="text-lg font-bold text-zinc-200">分</span>
+          <span className="text-[48px] font-bold tabular-nums leading-none ml-1.5 text-[#64c4ed]">
+            {String(elapsedRemSecs).padStart(2, "0")}
+          </span>
+          <span className="text-lg font-bold text-zinc-200">秒経過</span>
         </div>
 
         {(isWaitOrRest || workState.work_type === "ferry" || workState.work_type === "train") && (
@@ -753,7 +758,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             430有効休憩: {Math.min(30, totalEffectiveBreakMin)}分 / 30分（
             {splitQualified
               ? "10分以上有効加算中"
-              : `あと${Math.max(1, Math.ceil((600 - elapsedSec) / 60))}分で有効`}
+              : `10分以上から有効・あと${Math.max(1, Math.ceil((600 - elapsedSec) / 60))}分`}
             ）
           </div>
         )}

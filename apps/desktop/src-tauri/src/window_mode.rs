@@ -145,7 +145,7 @@ pub fn apply_window_display_config(
                 let target_bounds = if let Some(ref b) = cfg.saved_bounds {
                     clamp_bounds_to_monitor(b, mon.x, mon.y, mon.width, mon.height)
                 } else {
-                    let cur = window.outer_size().unwrap_or(PhysicalSize::new(800, 480));
+                    let cur = window.inner_size().unwrap_or(PhysicalSize::new(800, 480));
                     let w = cur.width.clamp(640, mon.width.max(640));
                     let h = cur.height.clamp(384, mon.height.max(384));
                     WindowBounds {
@@ -181,7 +181,7 @@ pub fn apply_window_display_config(
 pub fn capture_current_bounds(app: &AppHandle) -> Option<WindowBounds> {
     let window = app.get_webview_window("main")?;
     let pos = window.outer_position().ok()?;
-    let size = window.outer_size().ok()?;
+    let size = window.inner_size().ok()?;
     Some(WindowBounds {
         x: pos.x,
         y: pos.y,
