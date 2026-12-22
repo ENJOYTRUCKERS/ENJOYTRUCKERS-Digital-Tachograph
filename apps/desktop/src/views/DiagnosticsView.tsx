@@ -132,18 +132,24 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             )}
 
             <div className="grid grid-cols-2 gap-2 text-[11px]">
-              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between">
-                <span className="text-zinc-400">配布チャネル / 更新</span>
-                <span className="font-bold text-white">
+              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+                <span className="text-zinc-400 shrink-0">配布チャネル / 更新</span>
+                <span className="font-bold text-white text-right truncate">
                   {report.distributionChannel === "microsoft_store"
                     ? "Microsoft Store (MSIX・Store管理)"
-                    : updaterStatus?.phase === "downloading"
-                      ? `v${updaterStatus.availableVersion || ""} ダウンロード中`
-                      : updaterStatus?.phase === "waiting_for_idle"
-                        ? `v${updaterStatus.availableVersion || ""} 待機中 (アイドル時に自動適用)`
-                        : updaterStatus?.phase === "installing"
-                          ? `v${updaterStatus.availableVersion || ""} 自動適用中`
-                          : "通常インストーラー版 (アイドル時自動更新)"}
+                    : updaterStatus?.phase === "checking"
+                      ? "更新を確認中..."
+                      : updaterStatus?.phase === "downloading"
+                        ? `v${updaterStatus.availableVersion || ""} ダウンロード中`
+                        : updaterStatus?.phase === "waiting_for_idle"
+                          ? `v${updaterStatus.availableVersion || ""} 待機中 (${
+                              updaterStatus.blockedReason || "準備完了後に自動適用"
+                            })`
+                          : updaterStatus?.phase === "installing"
+                            ? `v${updaterStatus.availableVersion || ""} 自動適用中`
+                            : updaterStatus?.phase === "error"
+                              ? "自動更新エラー (後で再試行)"
+                              : "通常インストーラー版 (起動時・待機時自動更新)"}
                 </span>
               </div>
               <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
@@ -159,6 +165,13 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                 </span>
               </div>
             </div>
+
+            {report.distributionChannel !== "microsoft_store" &&
+              updaterStatus?.lastError && (
+                <div className="bg-amber-950/60 border border-amber-500/60 p-2 text-[11px] text-amber-200 leading-relaxed">
+                  自動更新エラー詳細: {updaterStatus.lastError}
+                </div>
+              )}
 
             {report.lastError && (
               <div className="bg-amber-950/60 border border-amber-500/60 p-2 text-[11px] text-amber-200 leading-relaxed">

@@ -2,21 +2,29 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::earth_sync;
 use crate::game_audio;
 use crate::native_capture;
+use crate::recorder;
 use crate::telemetry::{now_unix_secs, WorkStatus};
 use crate::AppState;
 
-pub const INITIAL_CHECK_DELAY_SECS: u64 = 20;
+/// 起動直後に即時アップデート確認を行う（遅延なし）
+pub const INITIAL_CHECK_DELAY_SECS: u64 = 0;
+/// 稼働中の定期チェック間隔（15分）
 pub const CHECK_INTERVAL_SECS: u64 = 15 * 60;
-pub const IDLE_POLL_INTERVAL_SECS: u64 = 15;
-pub const REQUIRED_OS_IDLE_SECS: u64 = 5 * 60;
-pub const REQUIRED_APP_IDLE_SECS: u64 = 5 * 60;
+/// 待機中の安全状態再評価間隔（10秒）
+pub const IDLE_POLL_INTERVAL_SECS: u64 = 10;
+/// 通常稼働中にウィンドウ表示中のアプリ操作直後を避ける短い猶予（15秒）
+/// ※ 起動時チェック時およびウィンドウ非表示（トレイ格納中）は 0 秒で即適用
+pub const APP_INTERACTION_GRACE_SECS: u64 = 15;
+/// テレメトリ受信直後の保護猶予（60秒）
 pub const TELEMETRY_ACTIVE_GRACE_SECS: u64 = 60;
+/// 同一バージョンの更新失敗後の再試行クールダウン（60分）
 pub const FAILED_VERSION_RETRY_COOLDOWN_SECS: u64 = 60 * 60;
 
 const RESTORE_HIDDEN_MARKER_FILE: &str = "restore_hidden_after_update.flag";
@@ -33,7 +41,7 @@ pub struct IdleSafetySnapshot {
     pub game_process_running: bool,
     pub seconds_since_last_telemetry: Option<u64>,
     pub fullscreen_or_busy: bool,
-    pub os_idle_secs: Option<u64>,
+    pub window_visible: bool,
     pub app_idle_secs: u64,
 }
 
@@ -49,8 +57,6 @@ pub enum IdleBlockReason {
     GameProcessRunning,
     TelemetryRecent,
     FullscreenOrBusy,
-    OsIdleUnavailable,
-    OsIdleTooShort { elapsed: u64, required: u64 },
     AppIdleTooShort { elapsed: u64, required: u64 },
 }
 
@@ -66,17 +72,18 @@ impl IdleBlockReason {
             IdleBlockReason::EarthSyncActive => "マップ同期中のため待機",
             IdleBlockReason::GameProcessRunning => "ゲーム起動中のため待機",
             IdleBlockReason::TelemetryRecent => "テレメトリ受信直後のため待機",
-            IdleBlockReason::FullscreenOrBusy => "フルスクリーンまたは応答不可のため待機",
-            IdleBlockReason::OsIdleUnavailable => "PC無操作時間を取得できないため待機",
-            IdleBlockReason::OsIdleTooShort { .. } => "PC操作中のため待機",
-            IdleBlockReason::AppIdleTooShort { .. } => "アプリ操作中のため待機",
+            IdleBlockReason::FullscreenOrBusy => "フルスクリーン実行中のため待機",
+            IdleBlockReason::AppIdleTooShort { .. } => "アプリ操作直後のため待機",
         }
     }
 }
 
+/// 自動アップデート適用可否を判定する。
+/// PC全体の無操作チェックは行わず、業務・走行・ゲーム・録画・未送信データ・
+/// フルスクリーンゲーム/プレゼン中のみを確実にブロックする。
+/// ウィンドウ表示中かつ `required_app_idle_secs > 0` のときだけ、クリック直後の割り込みを防ぐ短い猶予を適用する。
 pub fn evaluate_idle_for_update(
     snap: &IdleSafetySnapshot,
-    required_os_idle_secs: u64,
     required_app_idle_secs: u64,
 ) -> Result<(), IdleBlockReason> {
     if !snap.work_is_idle {
@@ -112,16 +119,10 @@ pub fn evaluate_idle_for_update(
     if snap.fullscreen_or_busy {
         return Err(IdleBlockReason::FullscreenOrBusy);
     }
-    let os_idle = snap
-        .os_idle_secs
-        .ok_or(IdleBlockReason::OsIdleUnavailable)?;
-    if os_idle < required_os_idle_secs {
-        return Err(IdleBlockReason::OsIdleTooShort {
-            elapsed: os_idle,
-            required: required_os_idle_secs,
-        });
-    }
-    if snap.app_idle_secs < required_app_idle_secs {
+    if required_app_idle_secs > 0
+        && snap.window_visible
+        && snap.app_idle_secs < required_app_idle_secs
+    {
         return Err(IdleBlockReason::AppIdleTooShort {
             elapsed: snap.app_idle_secs,
             required: required_app_idle_secs,
@@ -143,11 +144,11 @@ pub fn is_safe_to_download(snap: &IdleSafetySnapshot) -> bool {
 }
 
 /// Windows `QUERY_USER_NOTIFICATION_STATE` の値を判定する。
-/// 1 = QUNS_NOT_PRESENT, 5 = QUNS_ACCEPTS_NOTIFICATIONS, 6 = QUNS_QUIET_TIME のみアイドル扱い。
-/// 2 (QUNS_BUSY), 3 (QUNS_RUNNING_D3D_FULL_SCREEN), 4 (QUNS_PRESENTATION_MODE), 7 (QUNS_APP)
-/// および未知の値は安全側で busy とみなす。
+/// 排他D3Dフルスクリーンゲーム (3 = QUNS_RUNNING_D3D_FULL_SCREEN) と
+/// プレゼンモード (4 = QUNS_PRESENTATION_MODE) のみ busy として扱う。
+/// UWP/Storeアプリ前面 (7 = QUNS_APP) や汎用ビジー (2 = QUNS_BUSY) は誤ブロックの原因になるため許可する。
 pub fn is_quns_state_busy(state: i32) -> bool {
-    !matches!(state, 1 | 5 | 6)
+    matches!(state, 3 | 4)
 }
 
 pub fn should_skip_failed_version(
@@ -165,36 +166,12 @@ pub fn should_skip_failed_version(
 }
 
 #[cfg(target_os = "windows")]
-pub fn get_os_idle_secs() -> Option<u64> {
-    use windows::Win32::System::SystemInformation::GetTickCount;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-
-    let mut lii = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
-    };
-    let ok = unsafe { GetLastInputInfo(&mut lii) };
-    if ok.as_bool() {
-        let now_ms = unsafe { GetTickCount() };
-        let elapsed_ms = now_ms.wrapping_sub(lii.dwTime);
-        Some((elapsed_ms as u64) / 1000)
-    } else {
-        None
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn get_os_idle_secs() -> Option<u64> {
-    None
-}
-
-#[cfg(target_os = "windows")]
 pub fn is_os_fullscreen_or_busy() -> bool {
     use windows::Win32::UI::Shell::SHQueryUserNotificationState;
 
     match unsafe { SHQueryUserNotificationState() } {
         Ok(state) => is_quns_state_busy(state.0),
-        Err(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -273,15 +250,17 @@ pub struct AutoUpdaterManager {
     last_app_activity_unix: AtomicU64,
     #[allow(dead_code)]
     loop_started: AtomicBool,
+    wake_signal: (Mutex<bool>, Condvar),
     status: Mutex<AutoUpdaterStatus>,
 }
 
 impl AutoUpdaterManager {
     pub fn new(current_version: String, enabled: bool) -> Self {
-        let now = now_unix_secs();
         Self {
-            last_app_activity_unix: AtomicU64::new(now),
+            // 0 = 未操作。起動直後の自動表示だけで操作中扱いにならないようにする
+            last_app_activity_unix: AtomicU64::new(0),
             loop_started: AtomicBool::new(false),
+            wake_signal: (Mutex::new(false), Condvar::new()),
             status: Mutex::new(AutoUpdaterStatus {
                 enabled,
                 phase: if enabled {
@@ -305,7 +284,43 @@ impl AutoUpdaterManager {
 
     pub fn app_idle_secs(&self, now_secs: u64) -> u64 {
         let last = self.last_app_activity_unix.load(Ordering::SeqCst);
-        now_secs.saturating_sub(last)
+        if last == 0 {
+            u64::MAX
+        } else {
+            now_secs.saturating_sub(last)
+        }
+    }
+
+    pub fn request_immediate_check(&self) {
+        let (lock, cvar) = &self.wake_signal;
+        if let Ok(mut requested) = lock.lock() {
+            *requested = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn wait_or_wake(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &self.wake_signal;
+        let Ok(mut requested) = lock.lock() else {
+            std::thread::sleep(timeout);
+            return false;
+        };
+        if *requested {
+            *requested = false;
+            return true;
+        }
+        match cvar.wait_timeout(requested, timeout) {
+            Ok((mut guard, _)) => {
+                if *guard {
+                    *guard = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn snapshot_status(&self) -> AutoUpdaterStatus {
@@ -357,6 +372,12 @@ pub fn notify_user_activity(state: State<'_, AutoUpdaterManager>) {
     state.record_user_activity();
 }
 
+#[tauri::command]
+pub fn trigger_update_check(state: State<'_, AutoUpdaterManager>) -> AutoUpdaterStatus {
+    state.request_immediate_check();
+    state.snapshot_status()
+}
+
 /// 各ミューテックスを個別に取得し、即座に解放してから次を取得する（デッドロック防止）。
 /// ロックが poison されている場合は安全側でアクティブ扱いとする。
 #[allow(dead_code)]
@@ -374,11 +395,14 @@ fn collect_idle_safety_snapshot(app: &AppHandle, now_secs: u64) -> IdleSafetySna
         None
     };
 
-    let (work_is_idle, pending_queue_count) = app_state
+    let (work_is_idle, state_pending_queue) = app_state
         .work_state
         .lock()
         .map(|ws| (ws.status == WorkStatus::Idle, ws.pending_queue_count))
         .unwrap_or((false, usize::MAX));
+
+    let disk_pending_queue = recorder::count_pending_queue_files(app);
+    let pending_queue_count = state_pending_queue.max(disk_pending_queue);
 
     let session_recorder_active = app_state
         .recorder
@@ -404,7 +428,10 @@ fn collect_idle_safety_snapshot(app: &AppHandle, now_secs: u64) -> IdleSafetySna
     let earth_sync_active = earth_sync::is_earth_sync_in_flight();
     let game_process_running = game_audio::find_ets2_process().is_some();
     let fullscreen_or_busy = is_os_fullscreen_or_busy();
-    let os_idle_secs = get_os_idle_secs();
+    let window_visible = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(true);
     let app_idle_secs = app.state::<AutoUpdaterManager>().app_idle_secs(now_secs);
 
     IdleSafetySnapshot {
@@ -418,7 +445,7 @@ fn collect_idle_safety_snapshot(app: &AppHandle, now_secs: u64) -> IdleSafetySna
         game_process_running,
         seconds_since_last_telemetry,
         fullscreen_or_busy,
-        os_idle_secs,
+        window_visible,
         app_idle_secs,
     }
 }
@@ -426,7 +453,7 @@ fn collect_idle_safety_snapshot(app: &AppHandle, now_secs: u64) -> IdleSafetySna
 #[cfg(not(feature = "store"))]
 pub fn spawn_auto_updater_loop(app: AppHandle) {
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use tauri_plugin_updater::{Update, UpdaterExt};
 
     struct StagedUpdate {
@@ -441,28 +468,42 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
     }
 
     thread::spawn(move || {
-        thread::sleep(Duration::from_secs(INITIAL_CHECK_DELAY_SECS));
+        if INITIAL_CHECK_DELAY_SECS > 0 {
+            thread::sleep(Duration::from_secs(INITIAL_CHECK_DELAY_SECS));
+        }
 
         let mut last_check_instant: Option<Instant> = None;
         let mut pending_update: Option<(String, Update)> = None;
         let mut staged_update: Option<StagedUpdate> = None;
         let mut last_failed: Option<(String, u64)> = None;
+        let mut force_check = true;
+        let mut is_startup_pass = true;
 
         loop {
-            let now_secs = now_unix_secs();
             let manager = app.state::<AutoUpdaterManager>();
 
-            let should_check = last_check_instant
-                .map(|t| t.elapsed() >= Duration::from_secs(CHECK_INTERVAL_SECS))
-                .unwrap_or(true);
+            let should_check = force_check
+                || last_check_instant
+                    .map(|t| t.elapsed() >= Duration::from_secs(CHECK_INTERVAL_SECS))
+                    .unwrap_or(true);
 
             if should_check {
+                force_check = false;
                 last_check_instant = Some(Instant::now());
+
+                if staged_update.is_none() {
+                    manager.update_status(&app, |st| {
+                        st.phase = "checking".to_string();
+                        st.blocked_reason = None;
+                    });
+                }
+
                 let check_res = tauri::async_runtime::block_on(async {
                     let updater = app.updater()?;
                     updater.check().await
                 });
 
+                let checked_at = now_unix_secs();
                 match check_res {
                     Ok(Some(update)) => {
                         let new_ver = update.version.clone();
@@ -479,10 +520,11 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                         }
 
                         manager.update_status(&app, |st| {
-                            st.last_checked_unix = Some(now_secs);
+                            st.last_checked_unix = Some(checked_at);
                             st.available_version = Some(new_ver);
                             st.last_error = None;
-                            if st.phase == "idle" || st.phase == "error" {
+                            if st.phase == "idle" || st.phase == "checking" || st.phase == "error"
+                            {
                                 st.phase = "waiting_for_idle".to_string();
                             }
                         });
@@ -491,7 +533,7 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                         pending_update = None;
                         staged_update = None;
                         manager.update_status(&app, |st| {
-                            st.last_checked_unix = Some(now_secs);
+                            st.last_checked_unix = Some(checked_at);
                             st.available_version = None;
                             st.blocked_reason = None;
                             st.last_error = None;
@@ -501,7 +543,7 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                     Err(e) => {
                         let err_msg = e.to_string();
                         manager.update_status(&app, |st| {
-                            st.last_checked_unix = Some(now_secs);
+                            st.last_checked_unix = Some(checked_at);
                             st.last_error = Some(err_msg);
                             if pending_update.is_none() && staged_update.is_none() {
                                 st.phase = "error".to_string();
@@ -511,15 +553,16 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                 }
             }
 
-            let snap = collect_idle_safety_snapshot(&app, now_secs);
+            let snap = collect_idle_safety_snapshot(&app, now_unix_secs());
 
             // Download pending update silently when safe (no game/exam/capture/sync active)
             if staged_update.is_none() {
                 if let Some((ver, _)) = pending_update.as_ref() {
+                    let dl_now = now_unix_secs();
                     if !should_skip_failed_version(
                         last_failed.as_ref(),
                         ver,
-                        now_secs,
+                        dl_now,
                         FAILED_VERSION_RETRY_COOLDOWN_SECS,
                     ) && is_safe_to_download(&snap)
                     {
@@ -562,20 +605,32 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                     } else if should_skip_failed_version(
                         last_failed.as_ref(),
                         ver,
-                        now_secs,
+                        dl_now,
                         FAILED_VERSION_RETRY_COOLDOWN_SECS,
                     ) {
                         manager.update_status(&app, |st| {
                             st.phase = "error".to_string();
                             st.blocked_reason = Some("更新失敗後の再試行待機中".to_string());
                         });
+                    } else if let Err(reason) = evaluate_idle_for_update(&snap, 0) {
+                        manager.update_status(&app, |st| {
+                            st.phase = "waiting_for_idle".to_string();
+                            st.available_version = Some(ver.clone());
+                            st.blocked_reason = Some(reason.as_ja_label().to_string());
+                        });
                     }
                 }
             }
 
-            // Apply staged update only when full OS + app idle safety conditions pass
+            // Apply staged update immediately when safety conditions pass
             if let Some(ref staged) = staged_update {
                 let check_now = now_unix_secs();
+                let required_app_grace = if is_startup_pass {
+                    0
+                } else {
+                    APP_INTERACTION_GRACE_SECS
+                };
+
                 if should_skip_failed_version(
                     last_failed.as_ref(),
                     &staged.version,
@@ -587,11 +642,8 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                         st.blocked_reason = Some("更新失敗後の再試行待機中".to_string());
                     });
                 } else {
-                    match evaluate_idle_for_update(
-                        &snap,
-                        REQUIRED_OS_IDLE_SECS,
-                        REQUIRED_APP_IDLE_SECS,
-                    ) {
+                    let apply_snap = collect_idle_safety_snapshot(&app, check_now);
+                    match evaluate_idle_for_update(&apply_snap, required_app_grace) {
                         Err(reason) => {
                             manager.update_status(&app, |st| {
                                 st.phase = "waiting_for_idle".to_string();
@@ -601,12 +653,9 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                         }
                         Ok(()) => {
                             // Defense-in-depth re-check right before triggering silent install
-                            let recheck_snap = collect_idle_safety_snapshot(&app, now_unix_secs());
-                            match evaluate_idle_for_update(
-                                &recheck_snap,
-                                REQUIRED_OS_IDLE_SECS,
-                                REQUIRED_APP_IDLE_SECS,
-                            ) {
+                            let recheck_snap =
+                                collect_idle_safety_snapshot(&app, now_unix_secs());
+                            match evaluate_idle_for_update(&recheck_snap, required_app_grace) {
                                 Err(reason) => {
                                     manager.update_status(&app, |st| {
                                         st.phase = "waiting_for_idle".to_string();
@@ -650,7 +699,11 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                 }
             }
 
-            thread::sleep(Duration::from_secs(IDLE_POLL_INTERVAL_SECS));
+            is_startup_pass = false;
+
+            if manager.wait_or_wake(Duration::from_secs(IDLE_POLL_INTERVAL_SECS)) {
+                force_check = true;
+            }
         }
     });
 }
@@ -671,139 +724,155 @@ mod tests {
             game_process_running: false,
             seconds_since_last_telemetry: None,
             fullscreen_or_busy: false,
-            os_idle_secs: Some(REQUIRED_OS_IDLE_SECS),
-            app_idle_secs: REQUIRED_APP_IDLE_SECS,
+            window_visible: true,
+            app_idle_secs: APP_INTERACTION_GRACE_SECS,
         }
     }
 
     #[test]
-    fn evaluate_idle_allows_when_all_guards_clear() {
+    fn startup_check_has_no_delay_and_allows_immediate_update() {
+        assert_eq!(INITIAL_CHECK_DELAY_SECS, 0);
+
+        let mut snap = idle_happy_snapshot();
+        snap.app_idle_secs = 0;
+        // On startup pass (required_app_idle_secs == 0), update applies immediately
+        assert_eq!(evaluate_idle_for_update(&snap, 0), Ok(()));
+    }
+
+    #[test]
+    fn evaluate_idle_allows_when_all_guards_clear_without_os_idle_wait() {
         let snap = idle_happy_snapshot();
         assert_eq!(
-            evaluate_idle_for_update(&snap, REQUIRED_OS_IDLE_SECS, REQUIRED_APP_IDLE_SECS),
+            evaluate_idle_for_update(&snap, APP_INTERACTION_GRACE_SECS),
             Ok(())
         );
 
         let mut snap_old_tel = idle_happy_snapshot();
         snap_old_tel.seconds_since_last_telemetry = Some(TELEMETRY_ACTIVE_GRACE_SECS);
         assert_eq!(
-            evaluate_idle_for_update(
-                &snap_old_tel,
-                REQUIRED_OS_IDLE_SECS,
-                REQUIRED_APP_IDLE_SECS
-            ),
+            evaluate_idle_for_update(&snap_old_tel, APP_INTERACTION_GRACE_SECS),
+            Ok(())
+        );
+
+        // Hidden window (tray minimized) bypasses app interaction grace
+        let mut snap_hidden = idle_happy_snapshot();
+        snap_hidden.window_visible = false;
+        snap_hidden.app_idle_secs = 0;
+        assert_eq!(
+            evaluate_idle_for_update(&snap_hidden, APP_INTERACTION_GRACE_SECS),
             Ok(())
         );
     }
 
     #[test]
-    fn evaluate_idle_blocks_every_reason_and_boundaries() {
+    fn evaluate_idle_blocks_every_safety_reason_and_boundaries() {
         let mut s = idle_happy_snapshot();
         s.work_is_idle = false;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::WorkActive)
         );
 
         let mut s = idle_happy_snapshot();
         s.session_recorder_active = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::SessionRecording)
         );
 
         let mut s = idle_happy_snapshot();
         s.pending_queue_count = 1;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::PendingQueueNotEmpty)
         );
 
         let mut s = idle_happy_snapshot();
         s.academy_exam_active = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::AcademyExamActive)
         );
 
         let mut s = idle_happy_snapshot();
         s.native_capture_active = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::NativeCaptureActive)
         );
 
         let mut s = idle_happy_snapshot();
         s.game_audio_active = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::GameAudioActive)
         );
 
         let mut s = idle_happy_snapshot();
         s.earth_sync_active = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::EarthSyncActive)
         );
 
         let mut s = idle_happy_snapshot();
         s.game_process_running = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::GameProcessRunning)
         );
 
         let mut s = idle_happy_snapshot();
         s.seconds_since_last_telemetry = Some(59);
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::TelemetryRecent)
         );
 
         let mut s = idle_happy_snapshot();
         s.fullscreen_or_busy = true;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::FullscreenOrBusy)
         );
 
         let mut s = idle_happy_snapshot();
-        s.os_idle_secs = None;
+        s.window_visible = true;
+        s.app_idle_secs = APP_INTERACTION_GRACE_SECS - 1;
         assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
-            Err(IdleBlockReason::OsIdleUnavailable)
-        );
-
-        let mut s = idle_happy_snapshot();
-        s.os_idle_secs = Some(299);
-        assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
-            Err(IdleBlockReason::OsIdleTooShort {
-                elapsed: 299,
-                required: 300
-            })
-        );
-
-        let mut s = idle_happy_snapshot();
-        s.app_idle_secs = 299;
-        assert_eq!(
-            evaluate_idle_for_update(&s, 300, 300),
+            evaluate_idle_for_update(&s, APP_INTERACTION_GRACE_SECS),
             Err(IdleBlockReason::AppIdleTooShort {
-                elapsed: 299,
-                required: 300
+                elapsed: APP_INTERACTION_GRACE_SECS - 1,
+                required: APP_INTERACTION_GRACE_SECS
             })
         );
+    }
+
+    #[test]
+    fn new_manager_starts_without_artificial_activity_block() {
+        let mgr = AutoUpdaterManager::new("0.1.51".to_string(), true);
+        let now = now_unix_secs();
+        assert_eq!(mgr.app_idle_secs(now), u64::MAX);
+
+        mgr.record_user_activity();
+        assert!(mgr.app_idle_secs(now_unix_secs()) <= 2);
+    }
+
+    #[test]
+    fn wake_signal_wakes_immediately_when_requested() {
+        let mgr = AutoUpdaterManager::new("0.1.51".to_string(), true);
+        mgr.request_immediate_check();
+        assert!(mgr.wait_or_wake(Duration::from_secs(5)));
+        assert!(!mgr.wait_or_wake(Duration::from_millis(10)));
     }
 
     #[test]
     fn is_safe_to_download_checks_active_workloads() {
         assert!(is_safe_to_download(&idle_happy_snapshot()));
 
-        // WorkActive or OS idle short should NOT block silent download
+        // WorkActive or recent app click should NOT block silent download
         let mut s = idle_happy_snapshot();
         s.work_is_idle = false;
-        s.os_idle_secs = Some(0);
         s.app_idle_secs = 0;
         assert!(is_safe_to_download(&s));
 
@@ -841,21 +910,19 @@ mod tests {
     }
 
     #[test]
-    fn quns_state_busy_classification() {
-        // Allowed (idle-safe)
+    fn quns_state_busy_classification_only_blocks_fullscreen_and_presentation() {
+        // Allowed
         assert!(!is_quns_state_busy(1)); // QUNS_NOT_PRESENT
+        assert!(!is_quns_state_busy(2)); // QUNS_BUSY (avoid false positives)
         assert!(!is_quns_state_busy(5)); // QUNS_ACCEPTS_NOTIFICATIONS
         assert!(!is_quns_state_busy(6)); // QUNS_QUIET_TIME
+        assert!(!is_quns_state_busy(7)); // QUNS_APP (UWP app foreground)
+        assert!(!is_quns_state_busy(0));
+        assert!(!is_quns_state_busy(99));
 
-        // Busy
-        assert!(is_quns_state_busy(2)); // QUNS_BUSY
+        // Blocked
         assert!(is_quns_state_busy(3)); // QUNS_RUNNING_D3D_FULL_SCREEN
         assert!(is_quns_state_busy(4)); // QUNS_PRESENTATION_MODE
-        assert!(is_quns_state_busy(7)); // QUNS_APP
-
-        // Unknown -> conservatively busy
-        assert!(is_quns_state_busy(0));
-        assert!(is_quns_state_busy(99));
     }
 
     #[test]

@@ -1576,7 +1576,7 @@ function App() {
     let lastSentMs = 0;
     const handleActivity = () => {
       const now = Date.now();
-      if (now - lastSentMs < 30_000) return;
+      if (now - lastSentMs < 5_000) return;
       lastSentMs = now;
       invoke("notify_user_activity").catch(() => {});
     };
@@ -2948,6 +2948,9 @@ function App() {
         "run_system_diagnostics"
       );
       setDiagnosticsReport(rep);
+      invoke<AutoUpdaterStatus>("trigger_update_check")
+        .then((status) => setUpdaterStatus(status))
+        .catch(() => {});
     } catch (e) {
       console.error(e);
     } finally {
