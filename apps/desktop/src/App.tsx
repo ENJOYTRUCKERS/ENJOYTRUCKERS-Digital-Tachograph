@@ -19,10 +19,11 @@ import {
   playDtsChime,
   playDtsPhrase,
   speakJapanese,
+  unlockVoiceAudio,
 } from "./lib/voiceEngine";
-import { UNVERIFIED_LEGACY_PHRASES } from "./lib/dtsVoiceCatalog";
 import {
   createInitialPowerState,
+  isIgnitionPowerConditionMet,
   stepPowerState,
   type IgnitionOffBehavior,
   type IgnitionPowerMode,
@@ -91,7 +92,7 @@ const DEFAULT_IN_CAB_PROFILE: InCabProfile = {
   bezel_enabled: true,
   dimmer_enabled: true,
   cabin_shake_strength: 0.35,
-  hide_on_pause: true,
+  hide_on_pause: false,
 };
 
 const DEFAULT_IN_CAB_CONFIG: InCabConfig = {
@@ -382,7 +383,7 @@ function App() {
     useState<string>("");
   const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C">("A");
   const [voiceEnabled, setVoiceEnabled] = useState(true);
-  const [voiceCabDsp, setVoiceCabDsp] = useState(true);
+  const [voiceCabDsp, setVoiceCabDsp] = useState(false);
   const [featureFlags, setFeatureFlags] = useState<DesktopFeatureFlags>(
     DEFAULT_FEATURE_FLAGS
   );
@@ -469,6 +470,8 @@ function App() {
   const hasSpokenBootPromptRef = useRef<boolean>(false);
   const prevGuidingRef = useRef<boolean>(false);
   const featureFlagsRef = useRef<DesktopFeatureFlags>(DEFAULT_FEATURE_FLAGS);
+  const telemetryRef = useRef<TelemetryData>(telemetry);
+  const telemetryTokenRef = useRef<string>(telemetryToken);
   const alarmTargetMsRef = useRef<number | null>(null);
   const alerted430WarnRef = useRef(false);
   const alerted430ViolRef = useRef(false);
@@ -502,6 +505,29 @@ function App() {
       voiceEnabled && featureFlags.feat_voice_guidance;
     featureFlagsRef.current = featureFlags;
   }, [voiceEnabled, featureFlags]);
+
+  useEffect(() => {
+    telemetryRef.current = telemetry;
+  }, [telemetry]);
+
+  useEffect(() => {
+    telemetryTokenRef.current = telemetryToken;
+  }, [telemetryToken]);
+
+  useEffect(() => {
+    const onFirstGesture = () => {
+      void unlockVoiceAudio();
+    };
+    window.addEventListener("pointerdown", onFirstGesture, {
+      passive: true,
+      once: true,
+    });
+    window.addEventListener("keydown", onFirstGesture, { once: true });
+    return () => {
+      window.removeEventListener("pointerdown", onFirstGesture);
+      window.removeEventListener("keydown", onFirstGesture);
+    };
+  }, []);
 
   useEffect(() => {
     configureVoiceEngine({
@@ -1089,7 +1115,7 @@ function App() {
           setDrivingPattern(cfg.driving_view_pattern);
         }
         setVoiceEnabled(cfg.voice_enabled ?? true);
-        setVoiceCabDsp(cfg.voice_cab_dsp ?? true);
+        setVoiceCabDsp(cfg.voice_cab_dsp ?? false);
         if (cfg.in_cab) {
           setInCabConfig(cfg.in_cab);
         }
@@ -1300,10 +1326,6 @@ function App() {
       if (next.is_430_warning && !alerted430WarnRef.current) {
         alerted430WarnRef.current = true;
         playDtsChime("warning", voiceEnabledRef.current);
-        speakJapanese(
-          UNVERIFIED_LEGACY_PHRASES.warn430,
-          voiceEnabledRef.current
-        );
       }
       if (!next.is_430_warning) {
         alerted430WarnRef.current = false;
@@ -1312,10 +1334,6 @@ function App() {
       if (next.is_430_violation && !alerted430ViolRef.current) {
         alerted430ViolRef.current = true;
         playDtsChime("critical", voiceEnabledRef.current);
-        speakJapanese(
-          UNVERIFIED_LEGACY_PHRASES.violation430,
-          voiceEnabledRef.current
-        );
       }
       if (!next.is_430_violation) {
         alerted430ViolRef.current = false;
@@ -1335,12 +1353,7 @@ function App() {
         const p = event.payload;
         const wt = (p.suggested_work_type || "rest") as WorkType;
         playDtsChime("confirm", voiceEnabledRef.current);
-        if (p.auto_applied) {
-          speakJapanese(
-            `${p.reason}。作業ステータスを自動で切り替えました。`,
-            voiceEnabledRef.current
-          );
-        } else {
+        if (!p.auto_applied) {
           setModalProposal({
             open: true,
             workType: wt,
@@ -1359,10 +1372,6 @@ function App() {
         const gev = event.payload;
         if (gev.kind === "impact") {
           playDtsChime("critical", voiceEnabledRef.current);
-          speakJapanese(
-            UNVERIFIED_LEGACY_PHRASES.impact,
-            voiceEnabledRef.current
-          );
           if (featureFlagsRef.current.feat_auto_dashcam && telemetryToken) {
             invoke("capture_dashcam_screenshot", {
               token: telemetryToken,
@@ -1372,16 +1381,8 @@ function App() {
           }
         } else if (gev.kind === "harsh_brake") {
           playDtsChime("warning", voiceEnabledRef.current);
-          speakJapanese(
-            UNVERIFIED_LEGACY_PHRASES.harshBrake,
-            voiceEnabledRef.current
-          );
         } else if (gev.kind === "harsh_corner") {
           playDtsChime("warning", voiceEnabledRef.current);
-          speakJapanese(
-            UNVERIFIED_LEGACY_PHRASES.harshCorner,
-            voiceEnabledRef.current
-          );
         } else if (gev.kind === "harsh_accel") {
           playDtsChime("warning", voiceEnabledRef.current);
         }
@@ -1525,53 +1526,76 @@ function App() {
     officeMessages,
   ]);
 
-  // Phase 6: 1Hz Ignition Power State Machine
+  const evaluatePowerStep = useCallback((elapsedSec: number) => {
+    const cfg = ignitionRef.current;
+    const tel = telemetryRef.current;
+    const connected =
+      tel.timestamp > 0 &&
+      Math.floor(Date.now() / 1000) - tel.timestamp <= 3;
+    const isSettingsOpen = currentViewRef.current === "settings";
+    const powerMet = isIgnitionPowerConditionMet(
+      cfg.mode,
+      connected,
+      Boolean(tel.electric_enabled),
+      Boolean(tel.engine_enabled)
+    );
+
+    // Auto-clear manual override once user leaves settings and ignition condition is satisfied
+    let effectiveManual = cfg.manualOverride;
+    if (effectiveManual && !isSettingsOpen && cfg.mode !== "always_on" && powerMet) {
+      effectiveManual = false;
+      ignitionRef.current = { ...cfg, manualOverride: false };
+      setManualPowerOverride(false);
+    }
+
+    const res = stepPowerState(powerStateRef.current, {
+      mode: cfg.mode,
+      offBehavior: cfg.offBehavior,
+      shutdownDelaySec: cfg.shutdownDelaySec,
+      hasTelemetryToken: Boolean(telemetryTokenRef.current),
+      isTraineeOrTestMode:
+        isTraineeOnlyRef.current || isAcademyTestModeRef.current,
+      isSettingsOpen,
+      manualOverride: effectiveManual,
+      isGameConnected: connected,
+      electricEnabled: Boolean(tel.electric_enabled),
+      engineEnabled: Boolean(tel.engine_enabled),
+      elapsedSec,
+    });
+
+    if (
+      res.next.state !== powerStateRef.current.state ||
+      res.next.shutdownRemainingSec !==
+        powerStateRef.current.shutdownRemainingSec ||
+      res.next.bootRemainingMs !== powerStateRef.current.bootRemainingMs
+    ) {
+      powerStateRef.current = res.next;
+      setPowerMachineState(res.next);
+    }
+
+    if (res.shouldShowWindow) {
+      invoke("set_window_power_visibility", { visible: true }).catch(() => {});
+    }
+    if (res.shouldHideWindow) {
+      invoke("set_window_power_visibility", { visible: false }).catch(() => {});
+    }
+    if (res.shouldPlayBootChime) {
+      playDtsChime("confirm", voiceEnabledRef.current);
+    }
+    if (res.shouldShowSplash && currentViewRef.current !== "splash") {
+      setCurrentView("splash");
+    }
+  }, []);
+
+  // Phase 6: 1Hz Ignition Power State Machine (stable interval independent of 20Hz telemetry)
   useEffect(() => {
     if (!isDesktopTauri) return;
+    evaluatePowerStep(0);
     const timer = setInterval(() => {
-      const cfg = ignitionRef.current;
-      const connected =
-        telemetry.timestamp > 0 &&
-        Math.floor(Date.now() / 1000) - telemetry.timestamp <= 3;
-      const res = stepPowerState(powerStateRef.current, {
-        mode: cfg.mode,
-        offBehavior: cfg.offBehavior,
-        shutdownDelaySec: cfg.shutdownDelaySec,
-        hasTelemetryToken: Boolean(telemetryToken),
-        isTraineeOrTestMode:
-          isTraineeOnlyRef.current || isAcademyTestModeRef.current,
-        manualOverride: cfg.manualOverride,
-        isGameConnected: connected,
-        electricEnabled: Boolean(telemetry.electric_enabled),
-        engineEnabled: Boolean(telemetry.engine_enabled),
-        elapsedSec: 1,
-      });
-
-      if (
-        res.next.state !== powerStateRef.current.state ||
-        res.next.shutdownRemainingSec !==
-          powerStateRef.current.shutdownRemainingSec ||
-        res.next.bootRemainingMs !== powerStateRef.current.bootRemainingMs
-      ) {
-        powerStateRef.current = res.next;
-        setPowerMachineState(res.next);
-      }
-
-      if (res.shouldShowWindow) {
-        invoke("set_window_power_visibility", { visible: true }).catch(() => {});
-      }
-      if (res.shouldHideWindow) {
-        invoke("set_window_power_visibility", { visible: false }).catch(() => {});
-      }
-      if (res.shouldPlayBootChime) {
-        playDtsChime("confirm", voiceEnabledRef.current);
-      }
-      if (res.shouldShowSplash && currentViewRef.current !== "splash") {
-        setCurrentView("splash");
-      }
+      evaluatePowerStep(1);
     }, 1000);
     return () => clearInterval(timer);
-  }, [isDesktopTauri, telemetry, telemetryToken]);
+  }, [isDesktopTauri, evaluatePowerStep]);
 
   // Phase 5: Escape & Kiosk hotkeys (F11 fullscreen, Ctrl+Shift+L lock toggle)
   useEffect(() => {
@@ -1713,7 +1737,23 @@ function App() {
 
     listen<TelemetryData>("telemetry_update", (event) => {
       const ev = event.payload;
+      telemetryRef.current = ev;
       setTelemetry(ev);
+      if (isDesktopTauri) {
+        const cfg = ignitionRef.current;
+        if (
+          cfg.mode !== "always_on" &&
+          powerStateRef.current.state !== "on" &&
+          isIgnitionPowerConditionMet(
+            cfg.mode,
+            true,
+            Boolean(ev.electric_enabled),
+            Boolean(ev.engine_enabled)
+          )
+        ) {
+          evaluatePowerStep(0);
+        }
+      }
 
       const currSpeed = Math.abs(ev.speed || 0);
       const prevSpeed = prevSpeedRef.current;
@@ -1782,10 +1822,6 @@ function App() {
           if (nowMs - lastHazardAlertTimeRef.current > 90000) {
             lastHazardAlertTimeRef.current = nowMs;
             playDtsChime("warning", voiceEnabledRef.current);
-            speakJapanese(
-              UNVERIFIED_LEGACY_PHRASES.hazardHotspot,
-              voiceEnabledRef.current
-            );
           }
         } else {
           setHazardWarningText(null);
@@ -1987,10 +2023,6 @@ function App() {
       if (p.is430Warning && p.recommendedRestStop?.nameJa) {
         if (lastSpoken430StopRef.current !== p.recommendedRestStop.nameJa) {
           lastSpoken430StopRef.current = p.recommendedRestStop.nameJa;
-          speakJapanese(
-            `430連続運転警告。最寄りの休憩所、${p.recommendedRestStop.nameJa}を経由地に提案しています。`,
-            voiceEnabledRef.current
-          );
         }
       } else if (!p.is430Warning) {
         lastSpoken430StopRef.current = null;
@@ -2101,10 +2133,6 @@ function App() {
       setLoginId(checkId);
       setLoginName(resolvedName);
       playDtsChime("confirm", voiceEnabledRef.current);
-      speakJapanese(
-        `${resolvedName}さん、認証を確認しました。`,
-        voiceEnabledRef.current
-      );
       setCurrentView(isTraineeOnlyRef.current ? "academy_exam" : "pre_departure");
     } else {
       playDtsChime("warning", voiceEnabledRef.current);
@@ -2170,9 +2198,6 @@ function App() {
           playDtsPhrase("work_wash", voiceEnabledRef.current);
         } else if (wt === "wait") {
           playDtsPhrase("work_wait", voiceEnabledRef.current);
-        } else {
-          const baseLabel = displayLabel.replace(/中$/, "");
-          speakJapanese(`${baseLabel}を開始します。`, voiceEnabledRef.current);
         }
         setCurrentView("active_work");
       }
@@ -2418,7 +2443,25 @@ function App() {
     setIgnitionOffBehavior(settings.offBehavior);
     setIgnitionShutdownDelaySec(settings.shutdownDelaySec);
     setManualPowerOverride(false);
-    setPowerMachineState(createInitialPowerState(settings.mode));
+    ignitionRef.current = {
+      mode: settings.mode,
+      offBehavior: settings.offBehavior,
+      shutdownDelaySec: settings.shutdownDelaySec,
+      manualOverride: false,
+    };
+    if (currentViewRef.current !== "settings") {
+      const nextPower = createInitialPowerState(settings.mode);
+      powerStateRef.current = nextPower;
+      setPowerMachineState(nextPower);
+    } else {
+      const onPower: PowerMachineState = {
+        state: "on",
+        shutdownRemainingSec: null,
+        bootRemainingMs: 0,
+      };
+      powerStateRef.current = onPower;
+      setPowerMachineState(onPower);
+    }
     if (!isDesktopTauri) return;
     try {
       const cfg = await invoke<AppConfig>("get_config");
@@ -2514,10 +2557,6 @@ function App() {
       setWorkState(ws);
       if (nextActive) {
         playDtsChime("critical", voiceEnabledRef.current);
-        speakJapanese(
-          UNVERIFIED_LEGACY_PHRASES.sosTriggered,
-          voiceEnabledRef.current
-        );
       }
     } catch (e) {
       console.error(e);
@@ -2911,9 +2950,12 @@ function App() {
         </div>
       )}
 
-      {effectivePowerState === "off" && (
+      {effectivePowerState === "off" && !(isDesktopTauri && inCabConfig.enabled) && (
         <PowerOffView
           ignitionMode={ignitionPowerMode === "electric" ? "electric" : "engine"}
+          isGameConnected={isGameConnected}
+          electricEnabled={Boolean(telemetry.electric_enabled)}
+          engineEnabled={Boolean(telemetry.engine_enabled)}
           onManualPowerOn={() => {
             if (isDesktopTauri) {
               setManualPowerOverride(true);
@@ -2954,6 +2996,7 @@ function App() {
       inCabEnabled={isDesktopTauri && inCabConfig.enabled}
       inCabVisible={inCabRuntime.visible}
       inCabPlacementMode={inCabRuntime.placementMode}
+      inCabPoweredOff={isDesktopTauri && inCabConfig.enabled && effectivePowerState === "off"}
       inCabProfile={resolvedInCabProfile}
       telemetry={telemetry}
       shutdownCountdownSec={effectiveShutdownCountdown}
@@ -3205,6 +3248,20 @@ function App() {
           ignitionPowerMode={ignitionPowerMode}
           ignitionOffBehavior={ignitionOffBehavior}
           ignitionShutdownDelaySec={ignitionShutdownDelaySec}
+          isGameConnected={isGameConnected}
+          electricEnabled={Boolean(telemetry.electric_enabled)}
+          engineEnabled={Boolean(telemetry.engine_enabled)}
+          manualPowerOverride={manualPowerOverride}
+          onResumeAutoIgnition={() => {
+            setManualPowerOverride(false);
+            ignitionRef.current = { ...ignitionRef.current, manualOverride: false };
+            setCurrentView(workState.status === "Idle" ? "pre_departure" : "driving");
+          }}
+          onTestVoicePhrase={(id) => {
+            void unlockVoiceAudio().then(() => {
+              void playDtsPhrase(id, true, { interrupt: true });
+            });
+          }}
           onEnterAcademyTestMode={handleEnterAcademyTestMode}
           onToggleSmartAuto={(enabled) => {
             invoke<WorkState>("set_smart_auto_mode", { enabled })

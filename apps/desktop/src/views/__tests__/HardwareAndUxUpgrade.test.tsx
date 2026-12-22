@@ -14,11 +14,17 @@ describe("Hardware & UX upgrade UI components", () => {
     const engineHtml = renderToStaticMarkup(
       React.createElement(PowerOffView, {
         ignitionMode: "engine",
+        isGameConnected: true,
+        electricEnabled: true,
+        engineEnabled: false,
         onManualPowerOn: () => {},
       })
     );
     expect(engineHtml).toContain("電源待機中（エンジン始動待ち）");
     expect(engineHtml).toContain("手動電源ON（設定・整備）");
+    expect(engineHtml).toContain("ゲーム:接続中");
+    expect(engineHtml).toContain("ACC:ON");
+    expect(engineHtml).toContain("ENG:OFF");
     expect(OS_EMOJI_REGEX.test(engineHtml)).toBe(false);
 
     const accHtml = renderToStaticMarkup(
@@ -184,6 +190,12 @@ describe("Hardware & UX upgrade UI components", () => {
         ignitionPowerMode: "engine",
         ignitionOffBehavior: "blackout",
         ignitionShutdownDelaySec: 5,
+        isGameConnected: true,
+        electricEnabled: true,
+        engineEnabled: false,
+        manualPowerOverride: true,
+        onResumeAutoIgnition: () => {},
+        onTestVoicePhrase: () => {},
         onToggleSmartAuto: () => {},
         onToggleVoice: () => {},
         onChangeDrivingPattern: () => {},
@@ -207,7 +219,14 @@ describe("Hardware & UX upgrade UI components", () => {
     expect(html).toContain("ローカル受信ポート設定");
     expect(html).toContain("使用中: 39101 (自動回避)");
     expect(html).toContain("エンジン始動（電源投入）連動");
+    expect(html).toContain("ACC:ON");
+    expect(html).toContain("ENG:OFF");
+    expect(html).toContain("手動電源ON中");
+    expect(html).toContain("車載スピーカー強調 EQ（OFF=試聴基準）");
+    expect(html).toContain("試聴: 出庫");
+    expect(html).toContain("試聴: 帰庫確認");
     expect(html).toContain("インキャブ 3D 直接表示・操作モード");
+    expect(html).toContain("フルスクリーン」を OFF（枠なしウィンドウ）");
     expect(html).toContain("専用ディスプレイ・ウィンドウ固定");
     expect(html).toContain("実機ナビ全画面");
     expect(html).toContain("スマホ・タブレット完全ミラー配信中");

@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, WebviewWindow};
 
-use crate::telemetry::{read_app_config, write_app_config, InCabConfig, InCabProfile, WindowDisplayConfig};
+use crate::telemetry::{
+    read_app_config, write_app_config, InCabConfig, InCabProfile, WindowBounds, WindowDisplayConfig,
+};
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +46,7 @@ pub struct OverlayManager {
     pub state: Arc<Mutex<OverlayState>>,
     pub in_cab_config: Arc<Mutex<InCabConfig>>,
     pub in_cab_runtime: Arc<Mutex<InCabRuntimeState>>,
+    pub pre_in_cab_bounds: Arc<Mutex<Option<WindowBounds>>>,
 }
 
 impl Default for OverlayManager {
@@ -52,7 +55,107 @@ impl Default for OverlayManager {
             state: Arc::new(Mutex::new(OverlayState::default())),
             in_cab_config: Arc::new(Mutex::new(InCabConfig::default())),
             in_cab_runtime: Arc::new(Mutex::new(InCabRuntimeState::default())),
+            pre_in_cab_bounds: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+pub fn compute_in_cab_click_through(visible: bool, placement_mode: bool) -> bool {
+    !visible || !placement_mode
+}
+
+pub fn set_windows_no_activate(window: &WebviewWindow, no_activate: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongPtrW(hwnd: isize, nIndex: i32) -> isize;
+            fn SetWindowLongPtrW(hwnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+            fn SetWindowPos(
+                hwnd: isize,
+                hWndInsertAfter: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                uFlags: u32,
+            ) -> i32;
+        }
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+
+        if let Ok(hwnd_raw) = window.hwnd() {
+            let hwnd = hwnd_raw.0 as isize;
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let next_ex = if no_activate {
+                    ex | WS_EX_NOACTIVATE
+                } else {
+                    ex & !WS_EX_NOACTIVATE
+                };
+                if next_ex != ex {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, no_activate);
+    }
+}
+
+pub fn enforce_windows_topmost(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetWindowPos(
+                hwnd: isize,
+                hWndInsertAfter: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                uFlags: u32,
+            ) -> i32;
+        }
+        const HWND_TOPMOST: isize = -1;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+
+        if let Ok(hwnd_raw) = window.hwnd() {
+            let hwnd = hwnd_raw.0 as isize;
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
     }
 }
 
@@ -240,7 +343,12 @@ pub fn apply_overlay_to_window(app: &AppHandle, next: &OverlayState) -> Result<(
         window
             .set_ignore_cursor_events(next.click_through)
             .map_err(|e| format!("Failed to set ignore_cursor_events: {}", e))?;
+        set_windows_no_activate(&window, next.click_through);
+        if next.always_on_top || wcfg.always_on_top {
+            enforce_windows_topmost(&window);
+        }
     } else {
+        set_windows_no_activate(&window, false);
         window
             .set_ignore_cursor_events(false)
             .map_err(|e| format!("Failed to reset cursor events: {}", e))?;
@@ -437,14 +545,114 @@ pub fn set_in_cab_config(
     write_app_config(&app, &app_cfg)?;
     let _ = app.emit("in_cab_config_changed", &config);
 
-    if config.enabled {
-        let next_ov = {
-            let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
-            guard.enabled = true;
-            guard.always_on_top = true;
-            guard.clone()
-        };
-        let _ = apply_overlay_to_window(&app, &next_ov);
+    if let Some(window) = app.get_webview_window("main") {
+        let wmgr = app.state::<crate::window_mode::WindowModeManager>();
+        if config.enabled {
+            // Save pre-in-cab bounds once so disabling restores the normal window cleanly
+            if let Ok(mut saved_guard) = mgr.pre_in_cab_bounds.lock() {
+                if saved_guard.is_none() {
+                    if let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) {
+                        *saved_guard = Some(WindowBounds {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width,
+                            height: size.height,
+                        });
+                    }
+                }
+            }
+
+            let target_mon = {
+                let target_name = wmgr
+                    .config
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.target_monitor_name.clone());
+                let monitors = window.available_monitors().unwrap_or_default();
+                target_name
+                    .as_ref()
+                    .and_then(|name| {
+                        monitors
+                            .iter()
+                            .find(|m| m.name().map(|n| n == name).unwrap_or(false))
+                            .cloned()
+                    })
+                    .or_else(|| window.current_monitor().ok().flatten())
+                    .or_else(|| window.primary_monitor().ok().flatten())
+                    .or_else(|| monitors.into_iter().next())
+            };
+
+            let next_ov = {
+                let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
+                guard.enabled = true;
+                guard.always_on_top = true;
+                guard.click_through = false;
+                guard.clone()
+            };
+            let next_rt = {
+                let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+                guard.visible = true;
+                guard.placement_mode = true;
+                guard.clone()
+            };
+
+            wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = window.set_fullscreen(false);
+            let _ = window.set_decorations(false);
+            let _ = window.set_shadow(false);
+            if let Some(mon) = target_mon {
+                let mp = *mon.position();
+                let ms = *mon.size();
+                let _ = window.set_position(Position::Physical(PhysicalPosition::new(mp.x, mp.y)));
+                let _ = window.set_size(Size::Physical(PhysicalSize::new(ms.width, ms.height)));
+            }
+            let _ = window.show();
+            let _ = window.set_focus();
+            wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
+
+            let _ = apply_overlay_to_window(&app, &next_ov);
+            let _ = app.emit("in_cab_runtime_changed", &next_rt);
+        } else {
+            let next_ov = {
+                let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
+                guard.enabled = false;
+                guard.click_through = false;
+                guard.always_on_top = false;
+                guard.clone()
+            };
+            let next_rt = {
+                let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+                guard.visible = true;
+                guard.placement_mode = false;
+                guard.clone()
+            };
+            let restore_bounds = mgr
+                .pre_in_cab_bounds
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+
+            wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = apply_overlay_to_window(&app, &next_ov);
+            if let Some(b) = restore_bounds {
+                let _ = window.set_size(Size::Physical(PhysicalSize::new(b.width, b.height)));
+                let _ = window.set_position(Position::Physical(PhysicalPosition::new(b.x, b.y)));
+            } else {
+                let _ = window.set_size(Size::Physical(PhysicalSize::new(800, 480)));
+                if let Ok(Some(primary)) = window.primary_monitor() {
+                    let mp = *primary.position();
+                    let ms = *primary.size();
+                    let cx = mp.x + ((ms.width as i32 - 800) / 2).max(0);
+                    let cy = mp.y + ((ms.height as i32 - 480) / 2).max(0);
+                    let _ = window.set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
+                }
+            }
+            let _ = window.show();
+            let _ = window.set_focus();
+            wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
+
+            let _ = app.emit("in_cab_runtime_changed", &next_rt);
+        }
     }
     Ok(config)
 }
@@ -490,12 +698,18 @@ pub fn set_in_cab_runtime_state(
         let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
         *guard = next.clone();
     }
-    if placement_mode {
+    let in_cab_enabled = mgr
+        .in_cab_config
+        .lock()
+        .map(|g| g.enabled)
+        .unwrap_or(false);
+    if in_cab_enabled || placement_mode {
+        let click_through = compute_in_cab_click_through(visible, placement_mode);
         let next_ov = {
             let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
             guard.enabled = true;
             guard.always_on_top = true;
-            guard.click_through = false;
+            guard.click_through = click_through;
             guard.clone()
         };
         let _ = apply_overlay_to_window(&app, &next_ov);
@@ -540,14 +754,26 @@ pub fn spawn_alt_d_hotkey_listener(
             let mut prev_toggle_vis = false;
             let mut prev_placement = false;
             let mut prev_unlock = false;
+            let mut topmost_tick: u32 = 0;
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(40));
+                topmost_tick = topmost_tick.wrapping_add(1);
 
                 let in_cab_cfg = in_cab_cfg_arc
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+
+                // Re-assert HWND_TOPMOST about once per second while in-cab overlay is visible
+                if topmost_tick % 25 == 0 && in_cab_cfg.enabled {
+                    let is_vis = in_cab_rt_arc.lock().map(|g| g.visible).unwrap_or(false);
+                    if is_vis {
+                        if let Some(win) = app.get_webview_window("main") {
+                            enforce_windows_topmost(&win);
+                        }
+                    }
+                }
 
                 // Alt+D click-through toggle (legacy + always available)
                 let alt_d_now = is_pressed(&alt_d);
@@ -592,6 +818,15 @@ pub fn spawn_alt_d_hotkey_listener(
                         }
                         guard.clone()
                     };
+                    let next_ov = {
+                        let mut guard = state_arc.lock().unwrap();
+                        guard.enabled = true;
+                        guard.always_on_top = true;
+                        guard.click_through =
+                            compute_in_cab_click_through(next_rt.visible, next_rt.placement_mode);
+                        guard.clone()
+                    };
+                    let _ = apply_overlay_to_window(&app, &next_ov);
                     let _ = app.emit("in_cab_runtime_changed", &next_rt);
                 }
                 prev_toggle_vis = vis_now;
@@ -609,16 +844,15 @@ pub fn spawn_alt_d_hotkey_listener(
                         }
                         guard.clone()
                     };
-                    if next_rt.placement_mode {
-                        let next_ov = {
-                            let mut guard = state_arc.lock().unwrap();
-                            guard.enabled = true;
-                            guard.always_on_top = true;
-                            guard.click_through = false;
-                            guard.clone()
-                        };
-                        let _ = apply_overlay_to_window(&app, &next_ov);
-                    }
+                    let next_ov = {
+                        let mut guard = state_arc.lock().unwrap();
+                        guard.enabled = true;
+                        guard.always_on_top = true;
+                        guard.click_through =
+                            compute_in_cab_click_through(next_rt.visible, next_rt.placement_mode);
+                        guard.clone()
+                    };
+                    let _ = apply_overlay_to_window(&app, &next_ov);
                     let _ = app.emit("in_cab_runtime_changed", &next_rt);
                 }
                 prev_placement = place_now;
@@ -716,5 +950,13 @@ mod tests {
         assert_eq!(parse_hotkey(""), None);
         assert_eq!(parse_hotkey("無効"), None);
         assert_eq!(parse_hotkey("Ctrl+InvalidKey"), None);
+    }
+
+    #[test]
+    fn in_cab_click_through_prevents_game_input_blocking() {
+        assert!(!compute_in_cab_click_through(true, true));
+        assert!(compute_in_cab_click_through(true, false));
+        assert!(compute_in_cab_click_through(false, false));
+        assert!(compute_in_cab_click_through(false, true));
     }
 }

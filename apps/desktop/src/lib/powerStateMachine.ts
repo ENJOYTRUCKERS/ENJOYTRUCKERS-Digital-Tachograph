@@ -14,6 +14,7 @@ export interface PowerTransitionInput {
   shutdownDelaySec: number;
   hasTelemetryToken: boolean;
   isTraineeOrTestMode: boolean;
+  isSettingsOpen?: boolean;
   manualOverride: boolean;
   isGameConnected: boolean;
   electricEnabled: boolean;
@@ -67,6 +68,7 @@ export function stepPowerState(
     input.mode === "always_on" ||
     !input.hasTelemetryToken ||
     input.isTraineeOrTestMode ||
+    Boolean(input.isSettingsOpen) ||
     input.manualOverride;
 
   if (bypassActive) {
