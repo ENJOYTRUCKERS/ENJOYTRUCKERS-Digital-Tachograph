@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "desktop"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "aes",
  "aes-gcm",
