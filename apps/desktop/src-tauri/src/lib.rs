@@ -1569,6 +1569,13 @@ pub fn run() {
                 hotkey_in_cab_rt,
             );
 
+            let initial_dx11_enabled = plugin_manager::get_plugin_dx11_enabled().unwrap_or(true);
+            if let Ok(mut opts) = bridge_options.lock() {
+                opts.dx11_plugin_enabled = initial_dx11_enabled;
+            }
+            if let Ok(mut st) = bridge_status.lock() {
+                st.dx11_plugin_enabled = initial_dx11_enabled;
+            }
             in_game_bridge::spawn_in_game_bridge_loop(
                 app.handle().clone(),
                 bridge_options,
@@ -1859,6 +1866,8 @@ pub fn run() {
             plugin_manager::run_system_diagnostics,
             plugin_manager::repair_plugin_installation,
             plugin_manager::install_plugin_to_directory,
+            plugin_manager::get_plugin_dx11_enabled,
+            plugin_manager::set_plugin_dx11_enabled,
             overlay::get_overlay_state,
             overlay::set_overlay_mode,
             overlay::set_overlay_opacity,

@@ -15,6 +15,11 @@ pub const FLAG_EXTRA_SCREEN_HINT: u32 = 1 << 1;
 pub const FLAG_POWERED_OFF: u32 = 1 << 2;
 pub const FLAG_NIGHT_DIMMER: u32 = 1 << 3;
 
+pub const COMPAT_OVERWOLF_DETECTED: u32 = 1 << 0;
+pub const COMPAT_DX11_FAULTED: u32 = 1 << 1;
+pub const COMPAT_HOOK_DELAYED: u32 = 1 << 2;
+pub const COMPAT_WARMUP_DONE: u32 = 1 << 3;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SharedFrameHeader {
@@ -64,6 +69,7 @@ pub struct SharedInputRing {
 #[serde(rename_all = "camelCase")]
 pub struct InGameRenderStatus {
     pub dx11_hook_active: bool,
+    pub dx11_plugin_enabled: bool,
     pub nav_embed_enabled: bool,
     pub detected_rt_count: u32,
     pub active_rt_index: i32,
@@ -77,6 +83,9 @@ pub struct InGameRenderStatus {
     pub nav_draw_count: u32,
     pub frames_sent: u32,
     pub window_minimized: bool,
+    pub overwolf_detected: bool,
+    pub dx11_faulted: bool,
+    pub hook_delayed: bool,
     pub bridge_error: Option<String>,
 }
 
@@ -84,6 +93,7 @@ impl Default for InGameRenderStatus {
     fn default() -> Self {
         Self {
             dx11_hook_active: false,
+            dx11_plugin_enabled: true,
             nav_embed_enabled: true,
             detected_rt_count: 0,
             active_rt_index: -1,
@@ -97,6 +107,9 @@ impl Default for InGameRenderStatus {
             nav_draw_count: 0,
             frames_sent: 0,
             window_minimized: false,
+            overwolf_detected: false,
+            dx11_faulted: false,
+            hook_delayed: false,
             bridge_error: None,
         }
     }
@@ -113,6 +126,7 @@ pub struct InGamePointerEvent {
 }
 
 pub struct InGameRenderOptions {
+    pub dx11_plugin_enabled: bool,
     pub nav_embed_enabled: bool,
     pub powered_off: bool,
     pub night_dimmer: bool,
@@ -123,6 +137,7 @@ pub struct InGameRenderOptions {
 impl Default for InGameRenderOptions {
     fn default() -> Self {
         Self {
+            dx11_plugin_enabled: true,
             nav_embed_enabled: true,
             powered_off: false,
             night_dimmer: true,
@@ -171,15 +186,22 @@ pub fn set_in_game_render_options(
     nav_embed_enabled: bool,
     powered_off: bool,
     night_dimmer: bool,
+    dx11_plugin_enabled: Option<bool>,
 ) -> Result<InGameRenderStatus, String> {
     {
         let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
         opts.nav_embed_enabled = nav_embed_enabled;
         opts.powered_off = powered_off;
         opts.night_dimmer = night_dimmer;
+        if let Some(enabled) = dx11_plugin_enabled {
+            opts.dx11_plugin_enabled = enabled;
+        }
     }
     let mut st = mgr.status.lock().map_err(|e| e.to_string())?;
     st.nav_embed_enabled = nav_embed_enabled;
+    if let Some(enabled) = dx11_plugin_enabled {
+        st.dx11_plugin_enabled = enabled;
+    }
     Ok(st.clone())
 }
 
@@ -631,10 +653,18 @@ pub fn spawn_in_game_bridge_loop(
             };
 
             loop {
-                let (nav_on, powered_off, dimmer, nav_cycle_seq, extra_reset_seq) = options_arc
+                let (
+                    dx11_plugin_enabled,
+                    nav_on,
+                    powered_off,
+                    dimmer,
+                    nav_cycle_seq,
+                    extra_reset_seq,
+                ) = options_arc
                     .lock()
                     .map(|o| {
                         (
+                            o.dx11_plugin_enabled,
                             o.nav_embed_enabled,
                             o.powered_off,
                             o.night_dimmer,
@@ -642,7 +672,7 @@ pub fn spawn_in_game_bridge_loop(
                             o.extra_reset_seq,
                         )
                     })
-                    .unwrap_or((true, false, true, 0, 0));
+                    .unwrap_or((true, true, false, true, 0, 0));
 
                 let (
                     hook_active,
@@ -656,6 +686,7 @@ pub fn spawn_in_game_bridge_loop(
                     touch_mode,
                     om_hook_hits,
                     nav_draw_count,
+                    compat_flags,
                 ) = unsafe {
                     (*hdr).flags = build_render_flags(nav_on, powered_off, dimmer);
                     (*hdr).nav_cycle_seq = nav_cycle_seq;
@@ -676,13 +707,15 @@ pub fn spawn_in_game_bridge_loop(
                         (*hdr).touch_mode != 0,
                         (*hdr).om_hook_hits,
                         (*hdr).nav_draw_count,
+                        (*hdr).reserved[0],
                     )
                 };
 
                 let mut minimized = false;
+                let capture_active = hook_active && dx11_plugin_enabled;
 
                 // Forward game-side touch pointer events when active
-                if hook_active && !input_ptr.is_null() {
+                if capture_active && !input_ptr.is_null() {
                     unsafe {
                         if (*input_ptr).magic == INPUT_MAGIC {
                             let ws = (*input_ptr).write_seq;
@@ -713,7 +746,7 @@ pub fn spawn_in_game_bridge_loop(
                     }
                 }
 
-                if hook_active {
+                if capture_active {
                     // Capture main window client area at ~25 FPS while ETS2/ATS DX11 hook is active
                     if let Some(window) = app.get_webview_window("main") {
                         if let Ok(hwnd_raw) = window.hwnd() {
@@ -788,6 +821,7 @@ pub fn spawn_in_game_bridge_loop(
 
                 if let Ok(mut st) = status_arc.lock() {
                     st.dx11_hook_active = hook_active;
+                    st.dx11_plugin_enabled = dx11_plugin_enabled;
                     st.nav_embed_enabled = nav_on;
                     st.detected_rt_count = detected_rt_count;
                     st.active_rt_index = active_rt_index;
@@ -801,9 +835,12 @@ pub fn spawn_in_game_bridge_loop(
                     st.nav_draw_count = nav_draw_count;
                     st.frames_sent = local_frame_seq;
                     st.window_minimized = minimized;
+                    st.overwolf_detected = (compat_flags & COMPAT_OVERWOLF_DETECTED) != 0;
+                    st.dx11_faulted = (compat_flags & COMPAT_DX11_FAULTED) != 0;
+                    st.hook_delayed = (compat_flags & COMPAT_HOOK_DELAYED) != 0;
                 }
 
-                if !hook_active {
+                if !capture_active {
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
                 }
@@ -858,10 +895,14 @@ mod tests {
     #[test]
     fn default_status_initializes_diagnostics_fields() {
         let st = InGameRenderStatus::default();
+        assert!(st.dx11_plugin_enabled);
         assert_eq!(st.om_hook_hits, 0);
         assert_eq!(st.nav_draw_count, 0);
         assert_eq!(st.frames_sent, 0);
         assert!(!st.window_minimized);
+        assert!(!st.overwolf_detected);
+        assert!(!st.dx11_faulted);
+        assert!(!st.hook_delayed);
         assert!(st.bridge_error.is_none());
     }
 
