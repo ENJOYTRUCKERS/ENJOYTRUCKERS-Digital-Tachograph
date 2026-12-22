@@ -935,6 +935,8 @@ mod stub_impl {
 
 #[cfg(target_os = "windows")]
 pub use win_impl::NativeCaptureManager;
+#[cfg(target_os = "windows")]
+pub(crate) use win_impl::{build_hdr_to_sdr_lut, detect_monitor_hdr_info, find_ets2_window};
 
 #[cfg(not(target_os = "windows"))]
 pub use stub_impl::NativeCaptureManager;
