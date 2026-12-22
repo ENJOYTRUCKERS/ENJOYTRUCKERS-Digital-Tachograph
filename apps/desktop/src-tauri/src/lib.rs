@@ -1822,12 +1822,6 @@ pub fn run() {
                 let _ = window.hide();
                 api.prevent_close();
             }
-            tauri::WindowEvent::Focused(true) => {
-                window
-                    .app_handle()
-                    .state::<auto_updater::AutoUpdaterManager>()
-                    .record_user_activity();
-            }
             tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
                 window_mode::snap_back_if_locked(window.app_handle());
             }
@@ -1838,6 +1832,7 @@ pub fn run() {
             get_work_state,
             auto_updater::get_auto_updater_status,
             auto_updater::notify_user_activity,
+            auto_updater::trigger_update_check,
             set_work_status,
             set_detailed_work_type,
             set_road_type,
