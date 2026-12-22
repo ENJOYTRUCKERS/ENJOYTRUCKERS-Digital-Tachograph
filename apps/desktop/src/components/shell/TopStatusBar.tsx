@@ -1,6 +1,6 @@
 import React from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AlertTriangle, Lock } from "lucide-react";
+import { AlertTriangle, Lock, Mail, Phone } from "lucide-react";
 import type {
   DtsViewId,
   OverlayState,
@@ -22,6 +22,8 @@ interface TopStatusBarProps {
   windowLocked?: boolean;
   interactHotkey?: string;
   currentView?: DtsViewId;
+  activeDestinationLabel?: string | null;
+  unreadMessageCount?: number;
   onToggleOverlay: () => void;
   onExitOverlay?: () => void;
   onToggleSos: () => void;
@@ -37,6 +39,8 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   portStatus,
   windowLocked = false,
   interactHotkey = "Ctrl+1",
+  activeDestinationLabel = null,
+  unreadMessageCount = 0,
   onToggleOverlay,
   onExitOverlay,
   onToggleSos,
@@ -124,6 +128,18 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
         {workState.is_430_violation && (
           <span className="px-2 py-0.5 bg-red-600 text-white text-[11px] font-bold">
             430超過
+          </span>
+        )}
+        {activeDestinationLabel && (
+          <span className="px-2 py-0.5 bg-[#0c6b73]/80 text-white text-[11px] font-bold truncate max-w-[200px]">
+            ▶ {activeDestinationLabel}
+          </span>
+        )}
+        {unreadMessageCount > 0 && (
+          <span className="flex items-center gap-1 text-amber-300 text-[11px] font-bold shrink-0">
+            <Phone className="w-3.5 h-3.5" />
+            <Mail className="w-3.5 h-3.5" />
+            <span className="tabular-nums">{unreadMessageCount}</span>
           </span>
         )}
       </div>

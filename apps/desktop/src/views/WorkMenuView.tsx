@@ -2,24 +2,14 @@ import React, { useState } from "react";
 import {
   Activity,
   Anchor,
-  Bed,
   Bus,
-  ClipboardCheck,
   CloudUpload,
-  Coffee,
-  Compass,
   Database,
-  Droplets,
   Eye,
   FileText,
-  Fuel,
   Gauge,
-  Home,
-  Hourglass,
   Mail,
   Map as MapIcon,
-  Package,
-  PackageOpen,
   Power,
   RefreshCw,
   RotateCcw,
@@ -35,6 +25,20 @@ import {
   Users,
   Volume2,
 } from "lucide-react";
+import {
+  DtsBreakIcon,
+  DtsBusBoardIcon,
+  DtsBusDeadheadIcon,
+  DtsBusTourIcon,
+  DtsInspectIcon,
+  DtsLoadIcon,
+  DtsRefuelIcon,
+  DtsRestIcon,
+  DtsReturnIcon,
+  DtsUnloadIcon,
+  DtsWaitIcon,
+  DtsWashIcon,
+} from "../components/shell/DtsIcons";
 import type { DtsViewId, VehicleMode, WorkType } from "../types/tachograph";
 
 interface WorkMenuTile {
@@ -48,9 +52,11 @@ interface WorkMenuTile {
 interface WorkMenuViewProps {
   canSyncCities: boolean;
   vehicleMode?: VehicleMode;
+  tealTheme?: boolean;
+  customLabels?: Record<string, string>;
   onSelectWorkType: (wt: WorkType, displayLabel: string) => void;
   onNavigate: (view: DtsViewId) => void;
-  onOpenDrivingPattern: (pattern: "A" | "B" | "C") => void;
+  onOpenDrivingPattern: (pattern: "A" | "B" | "C" | "D") => void;
   onToggleOverlay: () => void;
   onToggleVoice: () => void;
   onSyncDlc: () => void;
@@ -64,6 +70,8 @@ interface WorkMenuViewProps {
 export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
   canSyncCities,
   vehicleMode = "truck",
+  tealTheme = true,
+  customLabels = {},
   onSelectWorkType,
   onNavigate,
   onOpenDrivingPattern,
@@ -76,6 +84,8 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
   onTriggerSos,
   onSoftResetUnit,
 }) => {
+  const lbl = (key: string, fallback: string) =>
+    customLabels[key]?.trim() || fallback;
   // Real DTS-G1D lands on Page 2 (index 1, dots: ○ ● ○ ○)
   const [page, setPage] = useState<number>(1);
 
@@ -153,118 +163,118 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
     },
   ];
 
-  // Authentic real DTS-G1D / G1D3 primary 3x3 work menu (Truck / Coach DLC Bus)
+  // Authentic real DTS-G1D3 primary 3x3 work menu (White silhouette SVGs + Truck / Coach DLC Bus)
   const page2Tiles: WorkMenuTile[] =
     vehicleMode === "bus"
       ? [
           {
             key: "bus_boarding",
-            label: "乗降",
-            icon: <Users className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("bus_boarding", "乗降"),
+            icon: <DtsBusBoardIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("bus_boarding", "乗降中"),
           },
           {
             key: "bus_passenger_wait",
-            label: "乗客待機",
-            icon: <Hourglass className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("bus_passenger_wait", "乗客待機"),
+            icon: <DtsWaitIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("bus_passenger_wait", "乗客待機"),
           },
           {
             key: "bus_sightseeing_wait",
-            label: "観光待機",
-            icon: <Compass className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("bus_sightseeing_wait", "観光待機"),
+            icon: <DtsBusTourIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("bus_sightseeing_wait", "観光待機"),
           },
           {
             key: "rest",
-            label: "休憩",
-            icon: <Coffee className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("rest", "休憩"),
+            icon: <DtsRestIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("rest", "休憩中"),
           },
           {
             key: "inspect",
-            label: "点検",
-            icon: <ClipboardCheck className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("inspect", "点検"),
+            icon: <DtsInspectIcon className="w-9 h-9 mb-1" />,
             action: () => onNavigate("diagnostics"),
           },
           {
             key: "refuel",
-            label: "給油",
-            icon: <Fuel className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("refuel", "給油"),
+            icon: <DtsRefuelIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("refuel", "給油中"),
           },
           {
             key: "wash",
-            label: "洗車",
-            icon: <Droplets className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("wash", "洗車"),
+            icon: <DtsWashIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("wash", "洗車中"),
           },
           {
             key: "break",
-            label: "休息",
-            icon: <Bed className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("break", "休息"),
+            icon: <DtsBreakIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("break", "休息中"),
           },
           {
             key: "return",
-            label: "帰庫",
-            icon: <Home className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("return", "帰庫"),
+            icon: <DtsReturnIcon className="w-9 h-9 mb-1" />,
             action: () => onNavigate("return_garage"),
           },
         ]
       : [
           {
             key: "loading",
-            label: "荷積",
-            icon: <Package className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("loading", "荷積"),
+            icon: <DtsLoadIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("loading", "荷積中"),
           },
           {
             key: "wait",
-            label: "待機",
-            icon: <Hourglass className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("wait", "待機"),
+            icon: <DtsWaitIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("wait", "待機中"),
           },
           {
             key: "unloading",
-            label: "荷卸",
-            icon: <PackageOpen className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("unloading", "荷卸"),
+            icon: <DtsUnloadIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("unloading", "荷卸中"),
           },
           {
             key: "rest",
-            label: "休憩",
-            icon: <Coffee className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("rest", "休憩"),
+            icon: <DtsRestIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("rest", "休憩中"),
           },
           {
             key: "inspect",
-            label: "点検",
-            icon: <ClipboardCheck className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("inspect", "点検"),
+            icon: <DtsInspectIcon className="w-9 h-9 mb-1" />,
             action: () => onNavigate("diagnostics"),
           },
           {
             key: "refuel",
-            label: "給油",
-            icon: <Fuel className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("refuel", "給油"),
+            icon: <DtsRefuelIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("refuel", "給油中"),
           },
           {
             key: "wash",
-            label: "洗車",
-            icon: <Droplets className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("wash", "洗車"),
+            icon: <DtsWashIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("wash", "洗車中"),
           },
           {
             key: "break",
-            label: "休息",
-            icon: <Bed className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("break", "休息"),
+            icon: <DtsBreakIcon className="w-9 h-9 mb-1" />,
             action: () => onSelectWorkType("break", "休息中"),
           },
           {
             key: "return",
-            label: "帰庫",
-            icon: <Home className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
+            label: lbl("return", "帰庫"),
+            icon: <DtsReturnIcon className="w-9 h-9 mb-1" />,
             action: () => onNavigate("return_garage"),
           },
         ];
@@ -341,10 +351,24 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
       action: () => onOpenDrivingPattern("B"),
     },
     {
-      key: "law_430",
-      label: "430詳細",
+      key: "drive_d",
+      label: "法令順守",
       icon: <Scale className="w-8 h-8 mb-1.5" strokeWidth={1.8} />,
-      action: () => onOpenDrivingPattern("C"),
+      action: () => onOpenDrivingPattern("D"),
+    },
+    {
+      key: "bus_deadhead_quick",
+      label: vehicleMode === "bus" ? "回送" : "430詳細",
+      icon:
+        vehicleMode === "bus" ? (
+          <DtsBusDeadheadIcon className="w-8 h-8 mb-1.5" />
+        ) : (
+          <Scale className="w-8 h-8 mb-1.5" strokeWidth={1.8} />
+        ),
+      action: () =>
+        vehicleMode === "bus"
+          ? onSelectWorkType("bus_deadhead", "回送中")
+          : onOpenDrivingPattern("C"),
     },
     {
       key: "ai_review",
@@ -402,6 +426,8 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
                 className={`flex flex-col items-center justify-center h-[88px] rounded-[3px] shadow transition-colors text-white ${
                   btn.danger
                     ? "bg-gradient-to-b from-[#b93848] to-[#8e2230] hover:from-[#cc4253] hover:to-[#a12a3a]"
+                    : tealTheme
+                    ? "bg-gradient-to-b from-[#0e7a82] to-[#0a5a61] hover:from-[#128f98] hover:to-[#0c6b73] active:from-[#0a5a61] active:to-[#08464b]"
                     : "bg-gradient-to-b from-[#2f9cc8] to-[#217fa6] hover:from-[#38aad6] hover:to-[#288db7] active:from-[#1f759a] active:to-[#185d7c]"
                 }`}
               >

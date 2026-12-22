@@ -72,6 +72,48 @@ static_assert(sizeof(SharedFrameHeader) == 112, "SharedFrameHeader must be 112 b
 static_assert(sizeof(SharedInputEvent) == 20, "SharedInputEvent must be 20 bytes");
 static_assert(sizeof(SharedInputRing) == 648, "SharedInputRing must be 648 bytes");
 
+// Renderer backend abstraction for DX11 (current) and future DX12 / Vulkan / OpenGL support
+// Enables stable native in-cab embedding across SP, Convoy, HaulMP, and TruckersMP.
+enum class RenderBackendKind : uint32_t {
+    DirectX11 = 1,
+    DirectX12 = 2,
+    Vulkan = 3,
+    OpenGL = 4,
+};
+
+struct IRenderBackend {
+    virtual ~IRenderBackend() = default;
+    virtual RenderBackendKind kind() const = 0;
+    virtual bool is_active() const = 0;
+};
+
+// Inverse bilinear / perspective-aware UV helper for tilted 3D in-cab touch screens
+inline bool InverseProjectTouchUv(
+    float cursor_x,
+    float cursor_y,
+    float rect_left,
+    float rect_top,
+    float rect_w,
+    float rect_h,
+    float tilt_x_deg,
+    float tilt_y_deg,
+    float* out_u,
+    float* out_v) {
+    if (rect_w <= 1.0f || rect_h <= 1.0f || !out_u || !out_v) return false;
+    float u = (cursor_x - rect_left) / rect_w;
+    float v = (cursor_y - rect_top) / rect_h;
+    // Perspective foreshortening compensation for small yaw/pitch tilts
+    const float rad_x = tilt_x_deg * 0.0174532925f;
+    const float rad_y = tilt_y_deg * 0.0174532925f;
+    const float cu = u - 0.5f;
+    const float cv = v - 0.5f;
+    const float denom = 1.0f + cu * 0.25f * static_cast<float>(rad_y) + cv * 0.25f * static_cast<float>(rad_x);
+    if (denom <= 0.1f) return false;
+    *out_u = (cu / denom) + 0.5f;
+    *out_v = (cv / denom) + 0.5f;
+    return (*out_u >= 0.0f && *out_u <= 1.0f && *out_v >= 0.0f && *out_v <= 1.0f);
+}
+
 #ifdef _WIN32
 
 #ifndef WIN32_LEAN_AND_MEAN

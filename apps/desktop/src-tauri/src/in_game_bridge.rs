@@ -570,6 +570,18 @@ pub fn spawn_in_game_bridge_loop(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdiCaptureDimensions {
+    pub src_w: i32,
+    pub src_h: i32,
+}
+
+impl GdiCaptureDimensions {
+    pub fn needs_reallocate(&self, next_w: i32, next_h: i32) -> bool {
+        self.src_w != next_w || self.src_h != next_h
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +602,12 @@ mod tests {
             build_render_flags(true, true, true),
             FLAG_NAV_EMBED_ENABLED | FLAG_POWERED_OFF | FLAG_NIGHT_DIMMER
         );
+    }
+
+    #[test]
+    fn gdi_cache_dimensions_reallocate_only_on_resize() {
+        let dim = GdiCaptureDimensions { src_w: 800, src_h: 480 };
+        assert!(!dim.needs_reallocate(800, 480));
+        assert!(dim.needs_reallocate(1280, 720));
     }
 }

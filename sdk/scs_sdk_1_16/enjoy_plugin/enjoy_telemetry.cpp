@@ -1804,6 +1804,12 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         SCS_TELEMETRY_TRUCK_CHANNEL_navigation_distance,
         SCS_TELEMETRY_TRUCK_CHANNEL_navigation_time,
         SCS_TELEMETRY_TRUCK_CHANNEL_navigation_speed_limit,
+        SCS_TELEMETRY_TRUCK_CHANNEL_dashboard_backlight,
+        SCS_TELEMETRY_TRUCK_CHANNEL_oil_pressure,
+        SCS_TELEMETRY_TRUCK_CHANNEL_oil_temperature,
+        SCS_TELEMETRY_TRUCK_CHANNEL_water_temperature,
+        SCS_TELEMETRY_TRUCK_CHANNEL_battery_voltage,
+        SCS_TELEMETRY_TRUCK_CHANNEL_adblue_average_consumption,
         SCS_TELEMETRY_JOB_CHANNEL_cargo_damage,
     };
     for (const char* ch : floatTruckChannels) {

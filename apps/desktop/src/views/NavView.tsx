@@ -44,6 +44,7 @@ export const NavView: React.FC<NavViewProps> = ({
   onNavigate,
 }) => {
   const [showParkingModal, setShowParkingModal] = useState(false);
+  const [splitDispatchMode, setSplitDispatchMode] = useState(false);
 
   const parkingImageUrl =
     activeOrder?.parkingImageUrl ||
@@ -82,18 +83,71 @@ export const NavView: React.FC<NavViewProps> = ({
         </div>
       )}
 
-      <iframe
-        ref={iframeRef}
-        src={`${portalUrl}/map?embed=desktop`}
-        onLoad={() => {
-          iframeRef.current?.contentWindow?.postMessage(
-            { type: "ENJOY_DESKTOP_VISIBILITY", visible: isVisible },
-            "*"
-          );
-        }}
-        className="w-full flex-1 border-0 min-h-0"
-        title="ENJOYTRUCKERS Live Navigation"
-      />
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <iframe
+          ref={iframeRef}
+          src={`${portalUrl}/map?embed=desktop`}
+          onLoad={() => {
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: "ENJOY_DESKTOP_VISIBILITY", visible: isVisible },
+              "*"
+            );
+          }}
+          className={splitDispatchMode ? "w-[55%] h-full border-0 min-h-0" : "w-full flex-1 border-0 min-h-0"}
+          title="ENJOYTRUCKERS Live Navigation"
+        />
+
+        {/* DTS-G1D3 運行指示書＋駐車場/観光地画像スプリット表示 (g1d3_img08.jpg) */}
+        {splitDispatchMode && (
+          <div className="w-[45%] h-full bg-[#101422] border-l border-[#2d334d] flex flex-col p-2 gap-2 text-xs text-white overflow-y-auto shrink-0">
+            <div className="flex items-center justify-between border-b border-[#252b42] pb-1">
+              <span className="font-bold text-[#64c4ed] truncate">
+                {activeOrder?.title || upcomingEvent?.title || "運行指示書・停車地"}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSplitDispatchMode(false)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {parkingImageUrl ? (
+              <div className="bg-[#090c14] border border-[#252b42] rounded overflow-hidden">
+                <img
+                  src={parkingImageUrl}
+                  alt="停車地・駐車場案内"
+                  className="w-full h-32 object-cover cursor-pointer"
+                  onClick={() => setShowParkingModal(true)}
+                />
+                <div className="px-2 py-1 text-[10px] text-zinc-300 flex items-center justify-between">
+                  <span>タップで拡大表示</span>
+                  <span className="text-[#64c4ed] font-bold">駐車場/観光地</span>
+                </div>
+              </div>
+            ) : (
+              <div className="h-28 bg-[#090c14] border border-dashed border-[#2d334d] rounded flex items-center justify-center text-[11px] text-zinc-400">
+                駐車場・停車地画像は未配信です
+              </div>
+            )}
+            <div className="flex gap-1.5 overflow-x-auto pb-1">
+              {[
+                { label: "出発", city: srcCity || "未設定" },
+                { label: "経由", city: activeOrder?.notes || "直行" },
+                { label: "到着", city: dstCity || "未設定" },
+              ].map((step) => (
+                <div
+                  key={step.label}
+                  className="min-w-[84px] bg-[#181d30] border border-[#2e3552] rounded-[2px] p-1.5 shrink-0"
+                >
+                  <div className="text-[9px] text-[#64c4ed] font-bold">{step.label}</div>
+                  <div className="text-[11px] font-bold truncate">{step.city}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Real DTS-G1D Nav Sub-Footer Bar (231702.png / 233209.png / 233220.png) */}
       <div className="h-8 bg-[#121520] border-t border-[#262a3d] px-2.5 flex items-center justify-between text-xs text-white shrink-0 select-none">
@@ -107,6 +161,15 @@ export const NavView: React.FC<NavViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0 ml-2">
+          <button
+            type="button"
+            onClick={() => setSplitDispatchMode((v) => !v)}
+            className={`px-2 py-0.5 text-white text-[11px] font-bold rounded-[2px] ${
+              splitDispatchMode ? "bg-[#0c6b73]" : "bg-[#2f3550] hover:bg-[#3f4668]"
+            }`}
+          >
+            指示書分割
+          </button>
           {featureFlags.feat_parking_image_push && parkingImageUrl && (
             <button
               type="button"

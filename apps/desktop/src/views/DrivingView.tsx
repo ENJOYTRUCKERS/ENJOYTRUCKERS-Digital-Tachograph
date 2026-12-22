@@ -20,13 +20,13 @@ import type {
 } from "../types/tachograph";
 
 interface DrivingViewProps {
-  pattern: "A" | "B" | "C";
+  pattern: "A" | "B" | "C" | "D";
   loginName: string;
   telemetry: TelemetryData;
   workState: WorkState;
   featureFlags: DesktopFeatureFlags;
   hazardWarningText: string | null;
-  onChangePattern: (p: "A" | "B" | "C") => void;
+  onChangePattern: (p: "A" | "B" | "C" | "D") => void;
   onSetRoadType: (roadType: RoadType) => void;
   onNavigate: (view: DtsViewId) => void;
   onScsInputCommand: (cmd: string) => void;
@@ -130,12 +130,176 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const gzPx = Math.max(-34, Math.min(34, -workState.live_g_long * 76));
 
   const cyclePattern = () => {
-    const next = pattern === "A" ? "B" : pattern === "B" ? "C" : "A";
+    const next =
+      pattern === "D"
+        ? "A"
+        : pattern === "A"
+        ? "B"
+        : pattern === "B"
+        ? "C"
+        : "D";
     onChangePattern(next);
   };
 
+  const ringRadius = 64;
+  const ringCircumference = 2 * Math.PI * ringRadius;
+  const ringOffset = ringCircumference * (1 - breakPct / 100);
+  const remainDriveMin = Math.max(0, Math.ceil((14400 - continuousSec) / 60));
+
   return (
     <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between overflow-hidden min-h-0">
+      {/* PATTERN D: DTS-G1D3 最新標準「法令順守通知画面」(ITP-WebServiceV3-DTS-G1D3.pdf p.2) */}
+      {pattern === "D" && (
+        <div className="flex-1 flex flex-col justify-between px-5 py-3 min-h-0">
+          <div className="flex items-center justify-between text-xs text-zinc-300">
+            <span className="font-bold text-[#64c4ed]">
+              DTS-G1D3 法令順守モニター（{workState.vehicle_mode === "bus" ? "バスモード" : "トラックモード"}）
+            </span>
+            <span className="tabular-nums font-bold text-white">
+              速度 {speedKmh} km/h{limitKmh > 0 ? ` / 制限 ${limitKmh}` : ""}
+            </span>
+          </div>
+
+          <div className="flex-1 grid grid-cols-12 gap-4 items-center min-h-0 py-1">
+            {/* Left: 連続走行横バー + 違反件数 */}
+            <div className="col-span-7 bg-[#121626] border border-[#2a2e45] rounded p-4 space-y-3">
+              <div className="flex items-baseline justify-between">
+                <span className="text-sm font-bold text-zinc-300">連続走行</span>
+                <div className="flex items-baseline gap-1 text-white">
+                  <span className="text-4xl font-bold tabular-nums leading-none">
+                    {contHrs}
+                  </span>
+                  <span className="text-sm font-bold text-zinc-300">時間</span>
+                  <span className="text-4xl font-bold tabular-nums leading-none ml-1">
+                    {String(contMins).padStart(2, "0")}
+                  </span>
+                  <span className="text-sm font-bold text-zinc-300">分</span>
+                </div>
+              </div>
+
+              <div className="w-full h-5 bg-[#090c14] border border-[#2e344e] rounded-[2px] overflow-hidden relative">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    workState.is_430_violation
+                      ? "bg-red-500"
+                      : workState.is_430_warning
+                      ? "bg-amber-400"
+                      : "bg-[#22b8cf]"
+                  }`}
+                  style={{ width: `${drivePct}%` }}
+                />
+                <div
+                  className="absolute top-0 bottom-0 w-[2px] bg-amber-300/80"
+                  style={{ left: "87.5%" }}
+                  title="3時間30分 警告ライン"
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-zinc-400 tabular-nums">
+                  残り運転可能: <strong className="text-white">{remainDriveMin}分</strong> / 4:00
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 font-bold rounded-[2px] tabular-nums ${
+                    totalViolations === 0
+                      ? "bg-[#0c6b73] text-white"
+                      : "bg-red-600 text-white"
+                  }`}
+                >
+                  違反 {totalViolations}
+                </span>
+              </div>
+            </div>
+
+            {/* Right: 休憩取得円形リングゲージ */}
+            <div className="col-span-5 bg-[#121626] border border-[#2a2e45] rounded p-3 flex flex-col items-center justify-center">
+              <div className="text-xs font-bold text-zinc-300 mb-1">休憩取得</div>
+              <svg width="152" height="152" viewBox="0 0 160 160">
+                <circle
+                  cx="80"
+                  cy="80"
+                  r={ringRadius}
+                  fill="none"
+                  stroke="#252a3f"
+                  strokeWidth="14"
+                />
+                <circle
+                  cx="80"
+                  cy="80"
+                  r={ringRadius}
+                  fill="none"
+                  stroke={breakPct >= 100 ? "#4ee05c" : "#26b5c4"}
+                  strokeWidth="14"
+                  strokeLinecap="round"
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={ringOffset}
+                  transform="rotate(-90 80 80)"
+                />
+                <text
+                  x="80"
+                  y="78"
+                  textAnchor="middle"
+                  fontSize="30"
+                  fontWeight="700"
+                  fill="#ffffff"
+                >
+                  {Math.floor(effectiveBreakSec / 60)}
+                  <tspan fontSize="14" fill="#cbd5e1">
+                    分
+                  </tspan>
+                </text>
+                <text
+                  x="80"
+                  y="102"
+                  textAnchor="middle"
+                  fontSize="11"
+                  fontWeight="600"
+                  fill="#94a3b8"
+                >
+                  目標 30分
+                </text>
+              </svg>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSetRoadType("local")}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[2px] flex items-center gap-1.5 ${
+                  !isHighwaySelected
+                    ? "bg-[#0c6b73] text-white"
+                    : "bg-[#22263a] text-zinc-300"
+                }`}
+              >
+                <DtsLocalRoadIcon className="w-4 h-4" />
+                一般道
+              </button>
+              <button
+                type="button"
+                onClick={() => onSetRoadType("highway")}
+                className={`px-3 py-1.5 text-xs font-bold rounded-[2px] flex items-center gap-1.5 ${
+                  isHighwaySelected
+                    ? "bg-[#0c6b73] text-white"
+                    : "bg-[#22263a] text-zinc-300"
+                }`}
+              >
+                <DtsHighwayIcon className="w-4 h-4" />
+                高速道
+              </button>
+            </div>
+            <div className="text-xs text-zinc-300 font-bold">
+              {workState.is_430_violation
+                ? "速やかに安全な場所で休憩を取得してください"
+                : workState.is_430_warning
+                ? "まもなく連続運転上限です。休憩場所をご計画ください"
+                : "法令順守良好・安全運転を継続してください"}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* PATTERN A: Authentic Fujitsu DTS-G1D Dual-Arc Gauges (231651.png) */}
       {pattern === "A" && (
         <div className="flex-1 flex flex-col justify-between px-5 pt-2 pb-1 min-h-0">
