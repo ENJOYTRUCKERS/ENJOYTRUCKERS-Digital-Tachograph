@@ -33,30 +33,88 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
     baseOffsets: [[number, number], [number, number], [number, number], [number, number]];
   } | null>(null);
 
-  // WASD micro-adjustment for precise dashboard placement
+  // YMN One 1.1.0 compatible keyboard placement controls
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
       const step = e.shiftKey ? 10 : 2;
-      if (e.key === "w" || e.key === "W" || e.key === "ArrowUp") {
+      if (e.altKey && (e.key === "q" || e.key === "Q")) {
+        e.preventDefault();
+        onResetProfile();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        onSaveProfile(truckId.trim() || "default", profile);
+        onClose();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === "ArrowUp") {
         e.preventDefault();
         onChangeProfile({ ...profile, y: profile.y - step });
-      } else if (e.key === "s" || e.key === "S" || e.key === "ArrowDown") {
+      } else if (e.key === "ArrowDown") {
         e.preventDefault();
         onChangeProfile({ ...profile, y: profile.y + step });
-      } else if (e.key === "a" || e.key === "A" || e.key === "ArrowLeft") {
+      } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         onChangeProfile({ ...profile, x: profile.x - step });
-      } else if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") {
+      } else if (e.key === "ArrowRight") {
         e.preventDefault();
         onChangeProfile({ ...profile, x: profile.x + step });
+      } else if (e.key === "a" || e.key === "A") {
+        e.preventDefault();
+        onChangeProfile({
+          ...profile,
+          tilt_y_deg: Math.max(-35, profile.tilt_y_deg - 2),
+        });
+      } else if (e.key === "d" || e.key === "D") {
+        e.preventDefault();
+        onChangeProfile({
+          ...profile,
+          tilt_y_deg: Math.min(35, profile.tilt_y_deg + 2),
+        });
+      } else if (e.key === "w" || e.key === "W") {
+        e.preventDefault();
+        onChangeProfile({
+          ...profile,
+          tilt_x_deg: Math.min(35, profile.tilt_x_deg + 2),
+        });
+      } else if (e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        onChangeProfile({
+          ...profile,
+          tilt_x_deg: Math.max(-35, profile.tilt_x_deg - 2),
+        });
+      } else if (e.key === "q" || e.key === "Q") {
+        e.preventDefault();
+        const nextW = Math.min(1200, Math.round(profile.width * 1.04));
+        const nextH = Math.round((nextW * 480) / 800);
+        onChangeProfile({ ...profile, width: nextW, height: nextH });
+      } else if (e.key === "e" || e.key === "E") {
+        e.preventDefault();
+        const nextW = Math.max(240, Math.round(profile.width * 0.96));
+        const nextH = Math.round((nextW * 480) / 800);
+        onChangeProfile({ ...profile, width: nextW, height: nextH });
       }
     };
+    const onWheel = (e: WheelEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+        return;
+      }
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.04 : 0.96;
+      const nextW = Math.max(240, Math.min(1200, Math.round(profile.width * factor)));
+      const nextH = Math.round((nextW * 480) / 800);
+      onChangeProfile({ ...profile, width: nextW, height: nextH });
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [profile, onChangeProfile]);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, [profile, truckId, onChangeProfile, onSaveProfile, onResetProfile, onClose]);
 
   useEffect(() => {
     if (draggingCorner === null || !dragStart) return;
@@ -146,9 +204,9 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
               {effectiveTruckKey}
             </span>
           </div>
-          <span className="text-[10px] text-zinc-400 inline-flex items-center gap-1">
+          <span className="text-[10px] text-zinc-300 inline-flex items-center gap-1">
             <Move className="w-3 h-3" />
-            WASD/矢印で微調整 (Shift高速)
+            ホイール:サイズ / A・D:回転 / W・S:傾き / Q・E:遠近 / 矢印:移動 / Enter:確定 / Esc:戻す / Alt+Q:初期位置
           </span>
         </div>
 

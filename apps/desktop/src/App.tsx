@@ -49,6 +49,7 @@ import {
   type InCabConfig,
   type InCabProfile,
   type InCabRuntimeState,
+  type InGameRenderStatus,
   type MonitorInfo,
   type OverlayState,
   type RoadType,
@@ -321,6 +322,8 @@ function App() {
     placementMode: false,
   });
   const [draftInCabProfile, setDraftInCabProfile] = useState<InCabProfile | null>(null);
+  const [inGameStatus, setInGameStatus] = useState<InGameRenderStatus | null>(null);
+  const [inGameNavEmbedEnabled, setInGameNavEmbedEnabled] = useState<boolean>(true);
   const prevTruckIdRef = useRef<string>("");
 
   const [windowDisplayConfig, setWindowDisplayConfig] = useState<WindowDisplayConfig>(
@@ -1115,7 +1118,7 @@ function App() {
           setDrivingPattern(cfg.driving_view_pattern);
         }
         setVoiceEnabled(cfg.voice_enabled ?? true);
-        setVoiceCabDsp(cfg.voice_cab_dsp ?? false);
+        setVoiceCabDsp(cfg.voice_extra_cab_eq ?? false);
         if (cfg.in_cab) {
           setInCabConfig(cfg.in_cab);
         }
@@ -1190,6 +1193,31 @@ function App() {
         setWindowDisplayConfig(event.payload);
       }
     );
+
+    const unlistenInGamePointer = listen<{
+      seq: number;
+      kind: number;
+      xNorm: number;
+      yNorm: number;
+      wheelDelta: number;
+    }>("in_game_pointer", (event) => {
+      const ev = event.payload;
+      if (!ev) return;
+      const clientX = Math.max(0, Math.min(window.innerWidth - 1, Math.round(ev.xNorm * window.innerWidth)));
+      const clientY = Math.max(0, Math.min(window.innerHeight - 1, Math.round(ev.yNorm * window.innerHeight)));
+      const target = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
+      if (!target) return;
+      if (ev.kind === 1) {
+        target.dispatchEvent(new MouseEvent("mousemove", { clientX, clientY, bubbles: true }));
+      } else if (ev.kind === 2) {
+        target.dispatchEvent(new MouseEvent("mousedown", { clientX, clientY, button: 0, bubbles: true }));
+      } else if (ev.kind === 3) {
+        target.dispatchEvent(new MouseEvent("mouseup", { clientX, clientY, button: 0, bubbles: true }));
+        target.click();
+      } else if (ev.kind === 4) {
+        target.dispatchEvent(new WheelEvent("wheel", { clientX, clientY, deltaY: -ev.wheelDelta, bubbles: true }));
+      }
+    });
 
     const unlistenManualPower = listen<boolean>(
       "manual_power_override",
@@ -1439,6 +1467,7 @@ function App() {
       unlistenPortStatus.then((f) => f());
       unlistenInCabCfg.then((f) => f());
       unlistenInCabRt.then((f) => f());
+      unlistenInGamePointer.then((f) => f());
       unlistenWindowDisplay.then((f) => f());
       unlistenManualPower.then((f) => f());
       unlistenCompanionAction.then((f) => f());
@@ -1596,6 +1625,40 @@ function App() {
     }, 1000);
     return () => clearInterval(timer);
   }, [isDesktopTauri, evaluatePowerStep]);
+
+  // Poll DX11 in-game bridge status (2s) and keep nav-embed / power / dimmer options synced
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    const poll = () => {
+      invoke<InGameRenderStatus>("get_in_game_render_status")
+        .then((st) => setInGameStatus(st))
+        .catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 2000);
+    return () => clearInterval(id);
+  }, [isDesktopTauri]);
+
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    const key = (telemetry.truck_id || "").trim() || "default";
+    const profile =
+      inCabConfig.profiles[key] ??
+      inCabConfig.profiles["default"] ??
+      DEFAULT_IN_CAB_PROFILE;
+    invoke<InGameRenderStatus>("set_in_game_render_options", {
+      navEmbedEnabled: inGameNavEmbedEnabled,
+      poweredOff: powerMachineState.state === "off",
+      nightDimmer: Boolean(profile.dimmer_enabled && telemetry.low_beam),
+    }).catch(() => {});
+  }, [
+    isDesktopTauri,
+    inGameNavEmbedEnabled,
+    powerMachineState.state,
+    telemetry.low_beam,
+    telemetry.truck_id,
+    inCabConfig.profiles,
+  ]);
 
   // Phase 5: Escape & Kiosk hotkeys (F11 fullscreen, Ctrl+Shift+L lock toggle)
   useEffect(() => {
@@ -2540,7 +2603,7 @@ function App() {
     try {
       const cfg = await invoke<AppConfig>("get_config");
       await invoke("save_app_preferences", {
-        preferences: { ...cfg, voice_cab_dsp: enabled },
+        preferences: { ...cfg, voice_extra_cab_eq: enabled },
       });
     } catch {
       // Ignore
@@ -2607,7 +2670,6 @@ function App() {
           const reviewText = data.aiReviewText || data.review;
           if (reviewText) {
             setAiReviewText(reviewText);
-            speakJapanese(reviewText, voiceEnabledRef.current);
           }
         }
       } catch {
@@ -3011,6 +3073,7 @@ function App() {
             overlayState={overlayState}
             portStatus={portStatus}
             windowLocked={windowDisplayConfig.windowLocked}
+            interactHotkey={inCabConfig.interact_hotkey || "Ctrl+1"}
             currentView={currentView}
             onToggleOverlay={handleToggleOverlay}
             onExitOverlay={handleToggleOverlayMode}
@@ -3261,6 +3324,19 @@ function App() {
             void unlockVoiceAudio().then(() => {
               void playDtsPhrase(id, true, { interrupt: true });
             });
+          }}
+          inGameStatus={inGameStatus}
+          inGameNavEmbedEnabled={inGameNavEmbedEnabled}
+          onToggleInGameNavEmbed={(enabled) => setInGameNavEmbedEnabled(enabled)}
+          onCycleInGameNavTarget={() => {
+            invoke<InGameRenderStatus>("cycle_in_game_nav_target")
+              .then((st) => setInGameStatus(st))
+              .catch(() => {});
+          }}
+          onResetInGameExtraScreen={() => {
+            invoke<InGameRenderStatus>("reset_in_game_extra_screen")
+              .then((st) => setInGameStatus(st))
+              .catch(() => {});
           }}
           onEnterAcademyTestMode={handleEnterAcademyTestMode}
           onToggleSmartAuto={(enabled) => {

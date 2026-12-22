@@ -1,0 +1,1294 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+
+namespace enjoy_dx11 {
+
+constexpr uint32_t kFrameMagic = 0x454A5453u; // "EJTS"
+constexpr uint32_t kInputMagic = 0x454A494Eu; // "EJIN"
+constexpr uint32_t kIpcVersion = 1u;
+constexpr uint32_t kFrameWidth = 800u;
+constexpr uint32_t kFrameHeight = 480u;
+constexpr uint32_t kFrameStride = kFrameWidth * 4u;
+constexpr uint32_t kFrameBytes = kFrameWidth * kFrameHeight * 4u;
+constexpr uint32_t kInputRingSize = 32u;
+
+constexpr uint32_t kFlagNavEmbedEnabled = 1u << 0;
+constexpr uint32_t kFlagExtraScreenHint = 1u << 1;
+constexpr uint32_t kFlagPoweredOff = 1u << 2;
+constexpr uint32_t kFlagNightDimmer = 1u << 3;
+
+constexpr uint32_t kInputMove = 1u;
+constexpr uint32_t kInputDown = 2u;
+constexpr uint32_t kInputUp = 3u;
+constexpr uint32_t kInputWheel = 4u;
+
+#pragma pack(push, 1)
+struct SharedFrameHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t frame_seq;
+    uint32_t active_slot;
+    uint32_t flags;
+    int32_t desired_rt_index;
+    uint64_t game_heartbeat_ms;
+    uint32_t dx11_hook_active;
+    uint32_t detected_rt_count;
+    uint32_t active_rt_width;
+    uint32_t active_rt_height;
+    int32_t active_rt_index;
+    uint32_t extra_visible;
+    uint32_t placement_mode;
+    uint32_t touch_mode;
+    uint32_t nav_cycle_seq;
+    uint32_t extra_reset_seq;
+    uint32_t reserved[8];
+};
+
+struct SharedFrameBuffer {
+    SharedFrameHeader header;
+    uint8_t pixels[2][kFrameBytes];
+};
+
+struct SharedInputEvent {
+    uint32_t seq;
+    uint32_t kind;
+    float x_norm;
+    float y_norm;
+    int32_t wheel_delta;
+};
+
+struct SharedInputRing {
+    uint32_t magic;
+    uint32_t write_seq;
+    SharedInputEvent events[kInputRingSize];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(SharedFrameHeader) == 112, "SharedFrameHeader must be 112 bytes");
+static_assert(sizeof(SharedInputEvent) == 20, "SharedInputEvent must be 20 bytes");
+static_assert(sizeof(SharedInputRing) == 648, "SharedInputRing must be 648 bytes");
+
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <windowsx.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <d3dcompiler.h>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "d3dcompiler.lib")
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace detail {
+
+constexpr const wchar_t* kFrameMapName = L"Local\\ENJOY_DTS_FRAME_V1";
+constexpr const wchar_t* kInputMapName = L"Local\\ENJOY_DTS_INPUT_V1";
+constexpr size_t kMaxRtCandidates = 32;
+
+struct ScreenProfile {
+    float pos_x = 0.0f;       // NDC center X (-1..1)
+    float pos_y = -0.15f;     // NDC center Y (-1..1)
+    float scale = 0.56f;      // screen scale
+    float distance = 1.0f;    // nearer / farther factor (0.55..2.0)
+    float yaw_deg = 0.0f;     // A / D Turn (-45..45)
+    float pitch_deg = 0.0f;   // W / S Tilt (-35..35)
+    int32_t desired_rt_index = -1; // -1=auto, -2=off, >=0 manual
+};
+
+struct RtCandidate {
+    ID3D11RenderTargetView* rtv = nullptr;
+    UINT width = 0;
+    UINT height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT score = 0;
+};
+
+struct ShaderConstants {
+    float pos_x;
+    float pos_y;
+    float scale_x;
+    float scale_y;
+    float yaw_rad;
+    float pitch_rad;
+    float distance;
+    float aspect;
+    float shake_x;
+    float shake_y;
+    float dimmer;
+    float powered_off;
+    float is_extra_screen;
+    float pad[3];
+};
+
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using OMSetRenderTargetsFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
+
+static const char* kHlslSource = R"(
+cbuffer EnjoyCb : register(b0) {
+    float pos_x;
+    float pos_y;
+    float scale_x;
+    float scale_y;
+    float yaw_rad;
+    float pitch_rad;
+    float distance;
+    float aspect;
+    float shake_x;
+    float shake_y;
+    float dimmer;
+    float powered_off;
+    float is_extra_screen;
+    float3 pad;
+};
+
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 corner;
+    if (vid == 0) corner = float2(-1.0,  1.0);
+    else if (vid == 1) corner = float2( 1.0,  1.0);
+    else if (vid == 2) corner = float2(-1.0, -1.0);
+    else corner = float2( 1.0, -1.0);
+
+    o.uv = float2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+
+    if (is_extra_screen < 0.5) {
+        // Fit 800x480 cleanly inside target GPS render target
+        o.pos = float4(corner.x * scale_x, corner.y * scale_y, 0.0, 1.0);
+        return o;
+    }
+
+    // 3D rotated quad with perspective projection for YMN-style extra screen
+    float3 p = float3(corner.x * scale_x, corner.y * scale_y, 0.0);
+    float cy = cos(yaw_rad);
+    float sy = sin(yaw_rad);
+    float cx = cos(pitch_rad);
+    float sx = sin(pitch_rad);
+
+    // Pitch around X
+    float3 p1 = float3(p.x, p.y * cx - p.z * sx, p.y * sx + p.z * cx);
+    // Yaw around Y
+    float3 p2 = float3(p1.x * cy + p1.z * sy, p1.y, -p1.x * sy + p1.z * cy);
+
+    float z = max(0.35, distance + p2.z * 0.45);
+    float inv_z = 1.0 / z;
+    float ndc_x = pos_x + shake_x + (p2.x * inv_z) / max(0.5, aspect);
+    float ndc_y = pos_y + shake_y + (p2.y * inv_z);
+    o.pos = float4(ndc_x, ndc_y, 0.0, 1.0);
+    return o;
+}
+
+Texture2D gTex : register(t0);
+SamplerState gSamp : register(s0);
+
+float4 PSMain(VSOut i) : SV_TARGET {
+    if (powered_off > 0.5) {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+    if (is_extra_screen > 0.5) {
+        // Subtle rounded bezel border on extra screen
+        float2 d = abs(i.uv - 0.5) * 2.0;
+        float2 edge = max(d - float2(0.96, 0.94), 0.0);
+        if (length(edge) > 0.032) {
+            discard;
+        }
+        if (d.x > 0.975 || d.y > 0.965) {
+            return float4(0.11, 0.12, 0.16, 0.96);
+        }
+    }
+    float4 c = gTex.Sample(gSamp, i.uv);
+    float mult = max(0.45, dimmer);
+    return float4(c.rgb * mult, is_extra_screen > 0.5 ? 0.97 : 1.0);
+}
+)";
+
+// Global state
+std::atomic<bool> g_running(false);
+std::atomic<bool> g_hooks_installed(false);
+std::atomic<bool> g_shutting_down(false);
+std::thread g_init_thread;
+
+std::mutex g_profile_mutex;
+char g_profiles_ini_path[MAX_PATH] = {};
+char g_current_truck_id[128] = "default";
+ScreenProfile g_profile;
+ScreenProfile g_profile_backup;
+
+std::atomic<float> g_cabin_offset_x(0.0f);
+std::atomic<float> g_cabin_offset_y(0.0f);
+std::atomic<float> g_cabin_offset_z(0.0f);
+std::atomic<bool> g_low_beam(false);
+std::atomic<bool> g_electric_on(false);
+std::atomic<bool> g_engine_on(false);
+
+std::atomic<bool> g_extra_visible(false);
+std::atomic<bool> g_placement_mode(false);
+std::atomic<bool> g_touch_mode(false);
+
+uint32_t g_last_nav_cycle_seq = 0;
+uint32_t g_last_extra_reset_seq = 0;
+
+// Shared memory handles
+HANDLE g_frame_map = NULL;
+SharedFrameBuffer* g_frame_buf = nullptr;
+HANDLE g_input_map = NULL;
+SharedInputRing* g_input_ring = nullptr;
+
+// VTable hook pointers
+void** g_swapchain_vtable = nullptr;
+void** g_context_vtable = nullptr;
+PresentFn g_orig_present = nullptr;
+ResizeBuffersFn g_orig_resize = nullptr;
+OMSetRenderTargetsFn g_orig_om_set_rt = nullptr;
+
+// Game window subclass
+HWND g_game_hwnd = NULL;
+WNDPROC g_orig_wndproc = nullptr;
+bool g_dragging = false;
+int g_drag_last_x = 0;
+int g_drag_last_y = 0;
+UINT g_bb_width = 1920;
+UINT g_bb_height = 1080;
+
+// D3D11 resources owned by the hook
+ID3D11Device* g_device = nullptr;
+ID3D11DeviceContext* g_context = nullptr;
+ID3D11Texture2D* g_frame_tex = nullptr;
+ID3D11ShaderResourceView* g_frame_srv = nullptr;
+ID3D11VertexShader* g_vs = nullptr;
+ID3D11PixelShader* g_ps = nullptr;
+ID3D11Buffer* g_cb = nullptr;
+ID3D11SamplerState* g_sampler = nullptr;
+ID3D11BlendState* g_blend = nullptr;
+ID3D11RasterizerState* g_raster = nullptr;
+ID3D11DepthStencilState* g_depth = nullptr;
+uint32_t g_uploaded_seq = 0;
+
+// Per-frame GPS RT candidate tracking
+std::mutex g_rt_mutex;
+std::vector<RtCandidate> g_rt_candidates;
+ID3D11RenderTargetView* g_last_bound_rtv = nullptr;
+bool g_rendered_nav_this_frame = false;
+bool g_in_internal_draw = false;
+
+// Hotkey edge detection
+bool g_prev_f8 = false;
+bool g_prev_f9 = false;
+bool g_prev_alt_q = false;
+bool g_prev_alt_n = false;
+bool g_prev_ctrl_1 = false;
+bool g_prev_enter = false;
+bool g_prev_esc = false;
+
+struct D3D11StateGuard {
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11Buffer* vs_cb = nullptr;
+    ID3D11Buffer* ps_cb = nullptr;
+    ID3D11ShaderResourceView* ps_srv = nullptr;
+    ID3D11SamplerState* ps_samp = nullptr;
+    ID3D11InputLayout* il = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11BlendState* blend = nullptr;
+    FLOAT blend_factor[4] = {};
+    UINT sample_mask = 0xFFFFFFFFu;
+    ID3D11DepthStencilState* depth = nullptr;
+    UINT stencil_ref = 0;
+    ID3D11RasterizerState* raster = nullptr;
+    D3D11_VIEWPORT vp = {};
+    UINT vp_count = 1;
+
+    explicit D3D11StateGuard(ID3D11DeviceContext* c) : ctx(c) {
+        if (!ctx) return;
+        ctx->OMGetRenderTargets(1, &rtv, &dsv);
+        ctx->VSGetShader(&vs, nullptr, nullptr);
+        ctx->PSGetShader(&ps, nullptr, nullptr);
+        ctx->VSGetConstantBuffers(0, 1, &vs_cb);
+        ctx->PSGetConstantBuffers(0, 1, &ps_cb);
+        ctx->PSGetShaderResources(0, 1, &ps_srv);
+        ctx->PSGetSamplers(0, 1, &ps_samp);
+        ctx->IAGetInputLayout(&il);
+        ctx->IAGetPrimitiveTopology(&topo);
+        ctx->OMGetBlendState(&blend, blend_factor, &sample_mask);
+        ctx->OMGetDepthStencilState(&depth, &stencil_ref);
+        ctx->RSGetState(&raster);
+        ctx->RSGetViewports(&vp_count, &vp);
+    }
+
+    ~D3D11StateGuard() {
+        if (!ctx) return;
+        g_in_internal_draw = true;
+        if (g_orig_om_set_rt) {
+            g_orig_om_set_rt(ctx, 1, &rtv, dsv);
+        } else {
+            ctx->OMSetRenderTargets(1, &rtv, dsv);
+        }
+        g_in_internal_draw = false;
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->VSSetConstantBuffers(0, 1, &vs_cb);
+        ctx->PSSetConstantBuffers(0, 1, &ps_cb);
+        ctx->PSSetShaderResources(0, 1, &ps_srv);
+        ctx->PSSetSamplers(0, 1, &ps_samp);
+        ctx->IASetInputLayout(il);
+        ctx->IASetPrimitiveTopology(topo);
+        ctx->OMSetBlendState(blend, blend_factor, sample_mask);
+        ctx->OMSetDepthStencilState(depth, stencil_ref);
+        ctx->RSSetState(raster);
+        if (vp_count > 0) ctx->RSSetViewports(vp_count, &vp);
+
+        auto rel = [](IUnknown* p) { if (p) p->Release(); };
+        rel(rtv); rel(dsv); rel(vs); rel(ps); rel(vs_cb); rel(ps_cb);
+        rel(ps_srv); rel(ps_samp); rel(il); rel(blend); rel(depth); rel(raster);
+    }
+};
+
+void BuildProfilesIniPath(const char* telemetry_ini_path) {
+    g_profiles_ini_path[0] = '\0';
+    if (!telemetry_ini_path || telemetry_ini_path[0] == '\0') return;
+    std::strncpy(g_profiles_ini_path, telemetry_ini_path, MAX_PATH - 1);
+    g_profiles_ini_path[MAX_PATH - 1] = '\0';
+    char* slash = std::strrchr(g_profiles_ini_path, '\\');
+    if (!slash) slash = std::strrchr(g_profiles_ini_path, '/');
+    if (slash) {
+        std::strncpy(slash + 1, "enjoy_incab_profiles.ini", MAX_PATH - static_cast<size_t>((slash + 1) - g_profiles_ini_path) - 1);
+        g_profiles_ini_path[MAX_PATH - 1] = '\0';
+    }
+}
+
+float ReadIniFloat(const char* section, const char* key, float def_val) {
+    if (g_profiles_ini_path[0] == '\0') return def_val;
+    char buf[64] = {};
+    char def_buf[64] = {};
+    std::snprintf(def_buf, sizeof(def_buf), "%.4f", def_val);
+    GetPrivateProfileStringA(section, key, def_buf, buf, sizeof(buf), g_profiles_ini_path);
+    return static_cast<float>(std::atof(buf));
+}
+
+void WriteIniFloat(const char* section, const char* key, float val) {
+    if (g_profiles_ini_path[0] == '\0') return;
+    char buf[64] = {};
+    std::snprintf(buf, sizeof(buf), "%.4f", val);
+    WritePrivateProfileStringA(section, key, buf, g_profiles_ini_path);
+}
+
+void LoadProfileLocked(const char* truck_id) {
+    const char* sec = (truck_id && truck_id[0] != '\0') ? truck_id : "default";
+    ScreenProfile def;
+    g_profile.pos_x = std::clamp(ReadIniFloat(sec, "pos_x", def.pos_x), -1.2f, 1.2f);
+    g_profile.pos_y = std::clamp(ReadIniFloat(sec, "pos_y", def.pos_y), -1.2f, 1.2f);
+    g_profile.scale = std::clamp(ReadIniFloat(sec, "scale", def.scale), 0.22f, 1.35f);
+    g_profile.distance = std::clamp(ReadIniFloat(sec, "distance", def.distance), 0.55f, 2.0f);
+    g_profile.yaw_deg = std::clamp(ReadIniFloat(sec, "yaw_deg", def.yaw_deg), -45.0f, 45.0f);
+    g_profile.pitch_deg = std::clamp(ReadIniFloat(sec, "pitch_deg", def.pitch_deg), -35.0f, 35.0f);
+    g_profile.desired_rt_index = GetPrivateProfileIntA(sec, "desired_rt_index", -1, g_profiles_ini_path);
+}
+
+void SaveProfileLocked() {
+    if (g_profiles_ini_path[0] == '\0') return;
+    const char* sec = (g_current_truck_id[0] != '\0') ? g_current_truck_id : "default";
+    WriteIniFloat(sec, "pos_x", g_profile.pos_x);
+    WriteIniFloat(sec, "pos_y", g_profile.pos_y);
+    WriteIniFloat(sec, "scale", g_profile.scale);
+    WriteIniFloat(sec, "distance", g_profile.distance);
+    WriteIniFloat(sec, "yaw_deg", g_profile.yaw_deg);
+    WriteIniFloat(sec, "pitch_deg", g_profile.pitch_deg);
+    char rt_buf[32] = {};
+    std::snprintf(rt_buf, sizeof(rt_buf), "%d", static_cast<int>(g_profile.desired_rt_index));
+    WritePrivateProfileStringA(sec, "desired_rt_index", rt_buf, g_profiles_ini_path);
+}
+
+void OpenSharedMemory() {
+    if (!g_frame_map) {
+        g_frame_map = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE,
+            0,
+            static_cast<DWORD>(sizeof(SharedFrameBuffer)),
+            kFrameMapName);
+        if (g_frame_map) {
+            g_frame_buf = static_cast<SharedFrameBuffer*>(
+                MapViewOfFile(g_frame_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedFrameBuffer)));
+            if (g_frame_buf && g_frame_buf->header.magic != kFrameMagic) {
+                std::memset(&g_frame_buf->header, 0, sizeof(SharedFrameHeader));
+                g_frame_buf->header.magic = kFrameMagic;
+                g_frame_buf->header.version = kIpcVersion;
+                g_frame_buf->header.width = kFrameWidth;
+                g_frame_buf->header.height = kFrameHeight;
+                g_frame_buf->header.flags = kFlagNavEmbedEnabled;
+                g_frame_buf->header.desired_rt_index = -1;
+                g_frame_buf->header.active_rt_index = -1;
+            }
+        }
+    }
+    if (!g_input_map) {
+        g_input_map = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            nullptr,
+            PAGE_READWRITE,
+            0,
+            static_cast<DWORD>(sizeof(SharedInputRing)),
+            kInputMapName);
+        if (g_input_map) {
+            g_input_ring = static_cast<SharedInputRing*>(
+                MapViewOfFile(g_input_map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedInputRing)));
+            if (g_input_ring && g_input_ring->magic != kInputMagic) {
+                std::memset(g_input_ring, 0, sizeof(SharedInputRing));
+                g_input_ring->magic = kInputMagic;
+            }
+        }
+    }
+}
+
+void CloseSharedMemory() {
+    if (g_frame_buf) {
+        g_frame_buf->header.dx11_hook_active = 0;
+        g_frame_buf->header.extra_visible = 0;
+        g_frame_buf->header.placement_mode = 0;
+        g_frame_buf->header.touch_mode = 0;
+        UnmapViewOfFile(g_frame_buf);
+        g_frame_buf = nullptr;
+    }
+    if (g_frame_map) {
+        CloseHandle(g_frame_map);
+        g_frame_map = NULL;
+    }
+    if (g_input_ring) {
+        UnmapViewOfFile(g_input_ring);
+        g_input_ring = nullptr;
+    }
+    if (g_input_map) {
+        CloseHandle(g_input_map);
+        g_input_map = NULL;
+    }
+}
+
+void PushInputEvent(uint32_t kind, float x_norm, float y_norm, int32_t wheel_delta) {
+    if (!g_input_ring || g_input_ring->magic != kInputMagic) return;
+    const uint32_t seq = g_input_ring->write_seq + 1;
+    const uint32_t idx = seq % kInputRingSize;
+    g_input_ring->events[idx].seq = seq;
+    g_input_ring->events[idx].kind = kind;
+    g_input_ring->events[idx].x_norm = std::clamp(x_norm, 0.0f, 1.0f);
+    g_input_ring->events[idx].y_norm = std::clamp(y_norm, 0.0f, 1.0f);
+    g_input_ring->events[idx].wheel_delta = wheel_delta;
+    MemoryBarrier();
+    g_input_ring->write_seq = seq;
+}
+
+void ComputeExtraScreenBounds(float& out_left, float& out_top, float& out_right, float& out_bottom) {
+    ScreenProfile p;
+    {
+        std::lock_guard<std::mutex> lock(g_profile_mutex);
+        p = g_profile;
+    }
+    const float aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
+    const float sx = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
+    const float sy = p.scale;
+    const float inv_z = 1.0f / std::max(0.35f, p.distance);
+    const float half_w = (sx * inv_z) / std::max(0.5f, aspect);
+    const float half_h = sy * inv_z;
+    out_left = p.pos_x - half_w;
+    out_right = p.pos_x + half_w;
+    out_bottom = p.pos_y - half_h;
+    out_top = p.pos_y + half_h;
+}
+
+bool MapClientToExtraScreenUv(int cx, int cy, float& u, float& v) {
+    if (g_bb_width == 0 || g_bb_height == 0) return false;
+    const float nx = (static_cast<float>(cx) / static_cast<float>(g_bb_width)) * 2.0f - 1.0f;
+    const float ny = 1.0f - (static_cast<float>(cy) / static_cast<float>(g_bb_height)) * 2.0f;
+    float l = 0, t = 0, r = 0, b = 0;
+    ComputeExtraScreenBounds(l, t, r, b);
+    if (nx < l || nx > r || ny < b || ny > t) return false;
+    u = (nx - l) / std::max(0.0001f, r - l);
+    v = (t - ny) / std::max(0.0001f, t - b);
+    return true;
+}
+
+void CycleNavTarget() {
+    std::lock_guard<std::mutex> p_lock(g_profile_mutex);
+    int32_t count = 0;
+    {
+        std::lock_guard<std::mutex> r_lock(g_rt_mutex);
+        count = static_cast<int32_t>(g_rt_candidates.size());
+    }
+    if (g_profile.desired_rt_index == -1) {
+        g_profile.desired_rt_index = (count > 0) ? 0 : -2;
+    } else if (g_profile.desired_rt_index >= 0) {
+        if (g_profile.desired_rt_index + 1 < count) {
+            g_profile.desired_rt_index += 1;
+        } else {
+            g_profile.desired_rt_index = -2;
+        }
+    } else {
+        g_profile.desired_rt_index = -1;
+    }
+    SaveProfileLocked();
+    if (g_frame_buf) {
+        g_frame_buf->header.desired_rt_index = g_profile.desired_rt_index;
+    }
+}
+
+void ResetExtraScreenProfile() {
+    std::lock_guard<std::mutex> lock(g_profile_mutex);
+    const int32_t keep_rt = g_profile.desired_rt_index;
+    g_profile = ScreenProfile{};
+    g_profile.desired_rt_index = keep_rt;
+    SaveProfileLocked();
+}
+
+LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_extra_visible.load() && g_placement_mode.load()) {
+        switch (msg) {
+            case WM_MOUSEWHEEL: {
+                const short delta = GET_WHEEL_DELTA_WPARAM(wp);
+                std::lock_guard<std::mutex> lock(g_profile_mutex);
+                g_profile.scale = std::clamp(g_profile.scale + (delta > 0 ? 0.03f : -0.03f), 0.22f, 1.35f);
+                return 0;
+            }
+            case WM_LBUTTONDOWN: {
+                g_dragging = true;
+                g_drag_last_x = GET_X_LPARAM(lp);
+                g_drag_last_y = GET_Y_LPARAM(lp);
+                return 0;
+            }
+            case WM_LBUTTONUP: {
+                g_dragging = false;
+                return 0;
+            }
+            case WM_MOUSEMOVE: {
+                if (g_dragging && g_bb_width > 0 && g_bb_height > 0) {
+                    const int x = GET_X_LPARAM(lp);
+                    const int y = GET_Y_LPARAM(lp);
+                    const float dx = static_cast<float>(x - g_drag_last_x) / static_cast<float>(g_bb_width) * 2.0f;
+                    const float dy = static_cast<float>(y - g_drag_last_y) / static_cast<float>(g_bb_height) * 2.0f;
+                    g_drag_last_x = x;
+                    g_drag_last_y = y;
+                    std::lock_guard<std::mutex> lock(g_profile_mutex);
+                    g_profile.pos_x = std::clamp(g_profile.pos_x + dx, -1.2f, 1.2f);
+                    g_profile.pos_y = std::clamp(g_profile.pos_y - dy, -1.2f, 1.2f);
+                    return 0;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    } else if (g_extra_visible.load() && g_touch_mode.load()) {
+        switch (msg) {
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_MOUSEWHEEL: {
+                POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+                if (msg == WM_MOUSEWHEEL) {
+                    ScreenToClient(hwnd, &pt);
+                }
+                float u = 0.0f, v = 0.0f;
+                if (MapClientToExtraScreenUv(pt.x, pt.y, u, v)) {
+                    uint32_t kind = kInputMove;
+                    int32_t wheel = 0;
+                    if (msg == WM_LBUTTONDOWN) kind = kInputDown;
+                    else if (msg == WM_LBUTTONUP) kind = kInputUp;
+                    else if (msg == WM_MOUSEWHEEL) {
+                        kind = kInputWheel;
+                        wheel = GET_WHEEL_DELTA_WPARAM(wp);
+                    }
+                    PushInputEvent(kind, u, v, wheel);
+                    return 0;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
+    if (g_orig_wndproc) {
+        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ReleaseD3DResources() {
+    auto rel = [](auto*& p) {
+        if (p) {
+            p->Release();
+            p = nullptr;
+        }
+    };
+    rel(g_frame_srv);
+    rel(g_frame_tex);
+    rel(g_vs);
+    rel(g_ps);
+    rel(g_cb);
+    rel(g_sampler);
+    rel(g_blend);
+    rel(g_raster);
+    rel(g_depth);
+    rel(g_context);
+    rel(g_device);
+    g_uploaded_seq = 0;
+}
+
+bool EnsureD3DResources(IDXGISwapChain* sc) {
+    if (g_device && g_vs && g_ps && g_frame_tex && g_frame_srv) return true;
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    if (FAILED(sc->GetDesc(&sd))) return false;
+    g_bb_width = sd.BufferDesc.Width;
+    g_bb_height = sd.BufferDesc.Height;
+
+    if (!g_game_hwnd && sd.OutputWindow) {
+        g_game_hwnd = sd.OutputWindow;
+        g_orig_wndproc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(HookedWndProc)));
+    }
+
+    if (!g_device) {
+        if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_device)))) {
+            return false;
+        }
+        g_device->GetImmediateContext(&g_context);
+    }
+
+    // Dynamic 800x480 BGRA texture for DTS-G1D3 framebuffer
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = kFrameWidth;
+    td.Height = kFrameHeight;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DYNAMIC;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_frame_tex))) {
+        return false;
+    }
+    if (FAILED(g_device->CreateShaderResourceView(g_frame_tex, nullptr, &g_frame_srv))) {
+        return false;
+    }
+
+    ID3DBlob* vs_blob = nullptr;
+    ID3DBlob* ps_blob = nullptr;
+    ID3DBlob* err_blob = nullptr;
+    const size_t src_len = std::strlen(kHlslSource);
+    if (FAILED(D3DCompile(kHlslSource, src_len, "enjoy_incab.hlsl", nullptr, nullptr, "VSMain", "vs_4_0", 0, 0, &vs_blob, &err_blob))) {
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    if (FAILED(D3DCompile(kHlslSource, src_len, "enjoy_incab.hlsl", nullptr, nullptr, "PSMain", "ps_4_0", 0, 0, &ps_blob, &err_blob))) {
+        vs_blob->Release();
+        if (err_blob) err_blob->Release();
+        return false;
+    }
+    g_device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &g_vs);
+    g_device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &g_ps);
+    vs_blob->Release();
+    ps_blob->Release();
+
+    D3D11_BUFFER_DESC cbd = {};
+    cbd.ByteWidth = sizeof(ShaderConstants);
+    cbd.Usage = D3D11_USAGE_DYNAMIC;
+    cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    g_device->CreateBuffer(&cbd, nullptr, &g_cb);
+
+    D3D11_SAMPLER_DESC sampd = {};
+    sampd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    g_device->CreateSamplerState(&sampd, &g_sampler);
+
+    D3D11_BLEND_DESC bd = {};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    g_device->CreateBlendState(&bd, &g_blend);
+
+    D3D11_RASTERIZER_DESC rd = {};
+    rd.FillMode = D3D11_FILL_SOLID;
+    rd.CullMode = D3D11_CULL_NONE;
+    rd.DepthClipEnable = TRUE;
+    g_device->CreateRasterizerState(&rd, &g_raster);
+
+    D3D11_DEPTH_STENCIL_DESC dd = {};
+    dd.DepthEnable = FALSE;
+    dd.StencilEnable = FALSE;
+    g_device->CreateDepthStencilState(&dd, &g_depth);
+
+    return (g_vs && g_ps && g_cb && g_sampler && g_blend && g_raster && g_depth);
+}
+
+void UploadLatestFrameIfNeeded() {
+    if (!g_context || !g_frame_tex || !g_frame_buf) return;
+    if (g_frame_buf->header.magic != kFrameMagic) return;
+    const uint32_t seq = g_frame_buf->header.frame_seq;
+    if (seq == 0 || seq == g_uploaded_seq) return;
+    const uint32_t slot = g_frame_buf->header.active_slot & 1u;
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(g_context->Map(g_frame_tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        const uint8_t* src = g_frame_buf->pixels[slot];
+        uint8_t* dst = static_cast<uint8_t*>(mapped.pData);
+        for (uint32_t y = 0; y < kFrameHeight; ++y) {
+            std::memcpy(dst + y * mapped.RowPitch, src + y * kFrameStride, kFrameStride);
+        }
+        g_context->Unmap(g_frame_tex, 0);
+        g_uploaded_seq = seq;
+    }
+}
+
+void DrawQuadToCurrentTarget(const ShaderConstants& sc, float vp_w, float vp_h) {
+    if (!g_context || !g_vs || !g_ps || !g_cb || !g_frame_srv) return;
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (SUCCEEDED(g_context->Map(g_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        std::memcpy(mapped.pData, &sc, sizeof(sc));
+        g_context->Unmap(g_cb, 0);
+    }
+
+    D3D11_VIEWPORT vp = {};
+    vp.Width = vp_w;
+    vp.Height = vp_h;
+    vp.MinDepth = 0.0f;
+    vp.MaxDepth = 1.0f;
+    g_context->RSSetViewports(1, &vp);
+    g_context->RSSetState(g_raster);
+    const FLOAT bf[4] = { 0, 0, 0, 0 };
+    g_context->OMSetBlendState(g_blend, bf, 0xFFFFFFFFu);
+    g_context->OMSetDepthStencilState(g_depth, 0);
+    g_context->IASetInputLayout(nullptr);
+    g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g_context->VSSetShader(g_vs, nullptr, 0);
+    g_context->PSSetShader(g_ps, nullptr, 0);
+    g_context->VSSetConstantBuffers(0, 1, &g_cb);
+    g_context->PSSetConstantBuffers(0, 1, &g_cb);
+    g_context->PSSetShaderResources(0, 1, &g_frame_srv);
+    g_context->PSSetSamplers(0, 1, &g_sampler);
+    g_context->Draw(4, 0);
+}
+
+void DrawNavReplacement(ID3D11DeviceContext* ctx, const RtCandidate& cand) {
+    if (!ctx || !cand.rtv || g_uploaded_seq == 0) return;
+    D3D11StateGuard guard(ctx);
+
+    g_in_internal_draw = true;
+    g_orig_om_set_rt(ctx, 1, &cand.rtv, nullptr);
+    g_in_internal_draw = false;
+
+    const float target_aspect = static_cast<float>(cand.width) / std::max(1.0f, static_cast<float>(cand.height));
+    const float src_aspect = static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight);
+    float sx = 1.0f;
+    float sy = 1.0f;
+    if (target_aspect > src_aspect) {
+        sx = src_aspect / target_aspect;
+    } else {
+        sy = target_aspect / src_aspect;
+    }
+
+    const uint32_t flags = g_frame_buf ? g_frame_buf->header.flags : 0u;
+    const bool powered_off = (flags & kFlagPoweredOff) != 0;
+    const bool dimmer = (flags & kFlagNightDimmer) != 0 && g_low_beam.load();
+
+    ShaderConstants sc = {};
+    sc.scale_x = sx;
+    sc.scale_y = sy;
+    sc.dimmer = dimmer ? 0.72f : 1.0f;
+    sc.powered_off = powered_off ? 1.0f : 0.0f;
+    sc.is_extra_screen = 0.0f;
+    DrawQuadToCurrentTarget(sc, static_cast<float>(cand.width), static_cast<float>(cand.height));
+}
+
+void PollHotkeysAndPlacement() {
+    auto key_down = [](int vk) -> bool {
+        return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    };
+    const bool alt = key_down(VK_LMENU) || key_down(VK_MENU);
+    const bool ctrl = key_down(VK_CONTROL);
+
+    // F8: extra screen On / off (YMN One 1.1.0 compatible)
+    const bool f8 = key_down(VK_F8);
+    if (f8 && !g_prev_f8) {
+        const bool next = !g_extra_visible.load();
+        g_extra_visible.store(next);
+        if (!next) {
+            g_placement_mode.store(false);
+            g_touch_mode.store(false);
+        }
+    }
+    g_prev_f8 = f8;
+
+    // F9: placement mode Place (YMN One 1.1.0 compatible)
+    const bool f9 = key_down(VK_F9);
+    if (f9 && !g_prev_f9) {
+        if (!g_placement_mode.load()) {
+            g_extra_visible.store(true);
+            g_touch_mode.store(false);
+            {
+                std::lock_guard<std::mutex> lock(g_profile_mutex);
+                g_profile_backup = g_profile;
+            }
+            g_placement_mode.store(true);
+        } else {
+            {
+                std::lock_guard<std::mutex> lock(g_profile_mutex);
+                SaveProfileLocked();
+            }
+            g_placement_mode.store(false);
+        }
+    }
+    g_prev_f9 = f9;
+
+    // Left Alt + Q: Bring it back to default position (YMN One 1.1.0 compatible)
+    const bool alt_q = alt && key_down('Q');
+    if (alt_q && !g_prev_alt_q) {
+        g_extra_visible.store(true);
+        ResetExtraScreenProfile();
+    }
+    g_prev_alt_q = alt_q;
+
+    // Left Alt + N: Cycle detected native GPS render targets
+    const bool alt_n = alt && key_down('N');
+    if (alt_n && !g_prev_alt_n) {
+        CycleNavTarget();
+    }
+    g_prev_alt_n = alt_n;
+
+    // Ctrl + 1: Touch interaction mode On / off (YMN One compatible; Alt+D never used)
+    const bool ctrl_1 = ctrl && key_down('1');
+    if (ctrl_1 && !g_prev_ctrl_1) {
+        if (g_extra_visible.load()) {
+            g_placement_mode.store(false);
+            g_touch_mode.store(!g_touch_mode.load());
+        }
+    }
+    g_prev_ctrl_1 = ctrl_1;
+
+    // Continuous keys while in placement mode (YMN One 1.1.0)
+    if (g_placement_mode.load()) {
+        const bool enter = key_down(VK_RETURN);
+        if (enter && !g_prev_enter) {
+            std::lock_guard<std::mutex> lock(g_profile_mutex);
+            SaveProfileLocked();
+            g_placement_mode.store(false);
+        }
+        g_prev_enter = enter;
+
+        const bool esc = key_down(VK_ESCAPE);
+        if (esc && !g_prev_esc) {
+            std::lock_guard<std::mutex> lock(g_profile_mutex);
+            g_profile = g_profile_backup;
+            g_placement_mode.store(false);
+        }
+        g_prev_esc = esc;
+
+        std::lock_guard<std::mutex> lock(g_profile_mutex);
+        if (key_down('A')) g_profile.yaw_deg = std::clamp(g_profile.yaw_deg - 1.2f, -45.0f, 45.0f);
+        if (key_down('D')) g_profile.yaw_deg = std::clamp(g_profile.yaw_deg + 1.2f, -45.0f, 45.0f);
+        if (key_down('W')) g_profile.pitch_deg = std::clamp(g_profile.pitch_deg + 1.0f, -35.0f, 35.0f);
+        if (key_down('S')) g_profile.pitch_deg = std::clamp(g_profile.pitch_deg - 1.0f, -35.0f, 35.0f);
+        if (key_down('Q')) g_profile.distance = std::clamp(g_profile.distance - 0.015f, 0.55f, 2.0f);
+        if (key_down('E')) g_profile.distance = std::clamp(g_profile.distance + 0.015f, 0.55f, 2.0f);
+        if (key_down(VK_LEFT)) g_profile.pos_x = std::clamp(g_profile.pos_x - 0.01f, -1.2f, 1.2f);
+        if (key_down(VK_RIGHT)) g_profile.pos_x = std::clamp(g_profile.pos_x + 0.01f, -1.2f, 1.2f);
+        if (key_down(VK_UP)) g_profile.pos_y = std::clamp(g_profile.pos_y + 0.01f, -1.2f, 1.2f);
+        if (key_down(VK_DOWN)) g_profile.pos_y = std::clamp(g_profile.pos_y - 0.01f, -1.2f, 1.2f);
+    } else {
+        g_prev_enter = key_down(VK_RETURN);
+        g_prev_esc = key_down(VK_ESCAPE);
+    }
+}
+
+void STDMETHODCALLTYPE HookedOMSetRenderTargets(
+    ID3D11DeviceContext* ctx,
+    UINT num_views,
+    ID3D11RenderTargetView* const* rtvs,
+    ID3D11DepthStencilView* dsv) {
+    if (!g_in_internal_draw && g_context == ctx && !g_shutting_down.load()) {
+        // When ETS2 switches away from a tracked GPS RT, blit DTS-G1D3 onto it
+        const uint32_t flags = g_frame_buf ? g_frame_buf->header.flags : kFlagNavEmbedEnabled;
+        const bool nav_enabled = (flags & kFlagNavEmbedEnabled) != 0;
+        if (nav_enabled && g_last_bound_rtv && !g_rendered_nav_this_frame) {
+            int32_t chosen_idx = -1;
+            {
+                std::lock_guard<std::mutex> pl(g_profile_mutex);
+                chosen_idx = g_profile.desired_rt_index;
+            }
+            if (chosen_idx != -2) {
+                RtCandidate matched;
+                int32_t matched_idx = -1;
+                {
+                    std::lock_guard<std::mutex> rl(g_rt_mutex);
+                    if (chosen_idx >= 0 && static_cast<size_t>(chosen_idx) < g_rt_candidates.size()) {
+                        if (g_rt_candidates[chosen_idx].rtv == g_last_bound_rtv) {
+                            matched = g_rt_candidates[chosen_idx];
+                            matched_idx = chosen_idx;
+                        }
+                    } else if (chosen_idx == -1 && !g_rt_candidates.empty()) {
+                        UINT best_score = 0;
+                        int32_t best_i = -1;
+                        for (size_t i = 0; i < g_rt_candidates.size(); ++i) {
+                            if (g_rt_candidates[i].score > best_score) {
+                                best_score = g_rt_candidates[i].score;
+                                best_i = static_cast<int32_t>(i);
+                            }
+                        }
+                        if (best_i >= 0 && g_rt_candidates[best_i].rtv == g_last_bound_rtv) {
+                            matched = g_rt_candidates[best_i];
+                            matched_idx = best_i;
+                        }
+                    }
+                }
+                if (matched.rtv) {
+                    UploadLatestFrameIfNeeded();
+                    DrawNavReplacement(ctx, matched);
+                    g_rendered_nav_this_frame = true;
+                    if (g_frame_buf) {
+                        g_frame_buf->header.active_rt_index = matched_idx;
+                        g_frame_buf->header.active_rt_width = matched.width;
+                        g_frame_buf->header.active_rt_height = matched.height;
+                    }
+                }
+            }
+        }
+
+        g_last_bound_rtv = (num_views == 1 && rtvs && rtvs[0] && dsv == nullptr) ? rtvs[0] : nullptr;
+
+        // Track 2D offscreen dashboard/GPS RT candidates
+        if (num_views == 1 && rtvs && rtvs[0] && dsv == nullptr) {
+            ID3D11Resource* res = nullptr;
+            rtvs[0]->GetResource(&res);
+            if (res) {
+                ID3D11Texture2D* tex = nullptr;
+                if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+                    D3D11_TEXTURE2D_DESC td = {};
+                    tex->GetDesc(&td);
+                    const bool fmt_ok =
+                        td.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                        td.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                        td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                        td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+                    const bool size_ok =
+                        td.Width >= 256 && td.Width <= 2048 &&
+                        td.Height >= 128 && td.Height <= 1024 &&
+                        !(td.Width == g_bb_width && td.Height == g_bb_height);
+                    if (fmt_ok && size_ok && td.MipLevels == 1 && td.SampleDesc.Count == 1) {
+                        UINT score = 10;
+                        if (td.Width > td.Height) score += 40;
+                        if ((td.Width == 512 && td.Height == 256) || (td.Width == 1024 && td.Height == 512)) score += 60;
+                        if (td.Width == 512 && td.Height == 512) score += 20;
+                        std::lock_guard<std::mutex> rl(g_rt_mutex);
+                        bool exists = false;
+                        for (auto& c : g_rt_candidates) {
+                            if (c.rtv == rtvs[0]) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists && g_rt_candidates.size() < kMaxRtCandidates) {
+                            rtvs[0]->AddRef();
+                            g_rt_candidates.push_back(RtCandidate{ rtvs[0], td.Width, td.Height, td.Format, score });
+                        }
+                    }
+                    tex->Release();
+                }
+                res->Release();
+            }
+        }
+    }
+
+    if (g_orig_om_set_rt) {
+        g_orig_om_set_rt(ctx, num_views, rtvs, dsv);
+    }
+}
+
+HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
+    IDXGISwapChain* sc,
+    UINT count,
+    UINT w,
+    UINT h,
+    DXGI_FORMAT fmt,
+    UINT flags) {
+    {
+        std::lock_guard<std::mutex> rl(g_rt_mutex);
+        for (auto& c : g_rt_candidates) {
+            if (c.rtv) c.rtv->Release();
+        }
+        g_rt_candidates.clear();
+        g_last_bound_rtv = nullptr;
+    }
+    ReleaseD3DResources();
+    return g_orig_resize ? g_orig_resize(sc, count, w, h, fmt, flags) : E_FAIL;
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* sc, UINT sync_interval, UINT flags) {
+    if (!g_shutting_down.load() && EnsureD3DResources(sc)) {
+        OpenSharedMemory();
+
+        if (g_frame_buf && g_frame_buf->header.magic == kFrameMagic) {
+            // Handle commands sent from Desktop UI
+            if (g_frame_buf->header.nav_cycle_seq != g_last_nav_cycle_seq) {
+                g_last_nav_cycle_seq = g_frame_buf->header.nav_cycle_seq;
+                CycleNavTarget();
+            }
+            if (g_frame_buf->header.extra_reset_seq != g_last_extra_reset_seq) {
+                g_last_extra_reset_seq = g_frame_buf->header.extra_reset_seq;
+                g_extra_visible.store(true);
+                ResetExtraScreenProfile();
+            }
+
+            g_frame_buf->header.game_heartbeat_ms = GetTickCount64();
+            g_frame_buf->header.dx11_hook_active = 1;
+            {
+                std::lock_guard<std::mutex> rl(g_rt_mutex);
+                g_frame_buf->header.detected_rt_count = static_cast<uint32_t>(g_rt_candidates.size());
+            }
+            g_frame_buf->header.extra_visible = g_extra_visible.load() ? 1u : 0u;
+            g_frame_buf->header.placement_mode = g_placement_mode.load() ? 1u : 0u;
+            g_frame_buf->header.touch_mode = g_touch_mode.load() ? 1u : 0u;
+        }
+
+        PollHotkeysAndPlacement();
+        UploadLatestFrameIfNeeded();
+
+        if (g_extra_visible.load() && g_uploaded_seq != 0) {
+            ID3D11Texture2D* bb = nullptr;
+            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
+                ID3D11RenderTargetView* bb_rtv = nullptr;
+                if (SUCCEEDED(g_device->CreateRenderTargetView(bb, nullptr, &bb_rtv)) && bb_rtv) {
+                    D3D11StateGuard guard(g_context);
+                    g_in_internal_draw = true;
+                    g_orig_om_set_rt(g_context, 1, &bb_rtv, nullptr);
+                    g_in_internal_draw = false;
+
+                    ScreenProfile p;
+                    {
+                        std::lock_guard<std::mutex> lock(g_profile_mutex);
+                        p = g_profile;
+                    }
+                    const uint32_t frame_flags = g_frame_buf ? g_frame_buf->header.flags : 0u;
+                    const bool powered_off = (frame_flags & kFlagPoweredOff) != 0;
+                    const bool dimmer = (frame_flags & kFlagNightDimmer) != 0 && g_low_beam.load();
+
+                    ShaderConstants sc_data = {};
+                    sc_data.pos_x = p.pos_x;
+                    sc_data.pos_y = p.pos_y;
+                    sc_data.scale_x = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
+                    sc_data.scale_y = p.scale;
+                    sc_data.yaw_rad = p.yaw_deg * 0.0174532925f;
+                    sc_data.pitch_rad = p.pitch_deg * 0.0174532925f;
+                    sc_data.distance = p.distance;
+                    sc_data.aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
+                    sc_data.shake_x = std::clamp(g_cabin_offset_x.load() * 0.08f, -0.015f, 0.015f);
+                    sc_data.shake_y = std::clamp(g_cabin_offset_y.load() * 0.08f, -0.015f, 0.015f);
+                    sc_data.dimmer = dimmer ? 0.72f : 1.0f;
+                    sc_data.powered_off = powered_off ? 1.0f : 0.0f;
+                    sc_data.is_extra_screen = 1.0f;
+
+                    DrawQuadToCurrentTarget(sc_data, static_cast<float>(g_bb_width), static_cast<float>(g_bb_height));
+                    bb_rtv->Release();
+                }
+                bb->Release();
+            }
+        }
+
+        // Reset per-frame RT candidates safely for next frame
+        {
+            std::lock_guard<std::mutex> rl(g_rt_mutex);
+            for (auto& c : g_rt_candidates) {
+                if (c.rtv) c.rtv->Release();
+            }
+            g_rt_candidates.clear();
+        }
+        g_rendered_nav_this_frame = false;
+        g_last_bound_rtv = nullptr;
+    }
+
+    return g_orig_present ? g_orig_present(sc, sync_interval, flags) : E_FAIL;
+}
+
+void PatchVTableEntry(void** vtable, size_t index, void* hook_fn, void** orig_out) {
+    if (!vtable || !hook_fn) return;
+    DWORD old_prot = 0;
+    if (VirtualProtect(&vtable[index], sizeof(void*), PAGE_EXECUTE_READWRITE, &old_prot)) {
+        if (orig_out && !*orig_out) {
+            *orig_out = vtable[index];
+        }
+        vtable[index] = hook_fn;
+        VirtualProtect(&vtable[index], sizeof(void*), old_prot, &old_prot);
+    }
+}
+
+void InstallDx11HooksThread() {
+    // Wait up to 30 seconds for d3d11.dll and dxgi.dll (gracefully skip on OpenGL/Vulkan)
+    for (int i = 0; i < 60 && g_running.load(); ++i) {
+        if (GetModuleHandleW(L"d3d11.dll") && GetModuleHandleW(L"dxgi.dll")) {
+            break;
+        }
+        Sleep(500);
+    }
+    if (!g_running.load() || !GetModuleHandleW(L"d3d11.dll") || !GetModuleHandleW(L"dxgi.dll")) {
+        return;
+    }
+
+    OpenSharedMemory();
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"EnjoyDtsDummyDx11";
+    RegisterClassExW(&wc);
+    HWND dummy = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 8, 8, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!dummy) return;
+
+    DXGI_SWAP_CHAIN_DESC sd = {};
+    sd.BufferCount = 1;
+    sd.BufferDesc.Width = 8;
+    sd.BufferDesc.Height = 8;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = dummy;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    IDXGISwapChain* sc = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    const HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+        D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
+
+    if (SUCCEEDED(hr) && sc && ctx) {
+        g_swapchain_vtable = *reinterpret_cast<void***>(sc);
+        g_context_vtable = *reinterpret_cast<void***>(ctx);
+        PatchVTableEntry(g_swapchain_vtable, 8, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_orig_present));
+        PatchVTableEntry(g_swapchain_vtable, 13, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_orig_resize));
+        PatchVTableEntry(g_context_vtable, 33, reinterpret_cast<void*>(&HookedOMSetRenderTargets), reinterpret_cast<void**>(&g_orig_om_set_rt));
+        g_hooks_installed.store(true);
+    }
+
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    if (sc) sc->Release();
+    DestroyWindow(dummy);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+}
+
+} // namespace detail
+
+inline void Init(const char* telemetry_ini_path, bool enabled) {
+    if (!enabled || detail::g_running.exchange(true)) return;
+    detail::g_shutting_down.store(false);
+    {
+        std::lock_guard<std::mutex> lock(detail::g_profile_mutex);
+        detail::BuildProfilesIniPath(telemetry_ini_path);
+        detail::LoadProfileLocked("default");
+    }
+    detail::g_init_thread = std::thread(detail::InstallDx11HooksThread);
+}
+
+inline void UpdateTelemetry(
+    const char* truck_id,
+    float cabin_offset_x,
+    float cabin_offset_y,
+    float cabin_offset_z,
+    bool low_beam,
+    bool electric_enabled,
+    bool engine_enabled) {
+    detail::g_cabin_offset_x.store(cabin_offset_x);
+    detail::g_cabin_offset_y.store(cabin_offset_y);
+    detail::g_cabin_offset_z.store(cabin_offset_z);
+    detail::g_low_beam.store(low_beam);
+    detail::g_electric_on.store(electric_enabled);
+    detail::g_engine_on.store(engine_enabled);
+
+    const char* id = (truck_id && truck_id[0] != '\0') ? truck_id : "default";
+    std::lock_guard<std::mutex> lock(detail::g_profile_mutex);
+    if (std::strcmp(detail::g_current_truck_id, id) != 0) {
+        std::strncpy(detail::g_current_truck_id, id, sizeof(detail::g_current_truck_id) - 1);
+        detail::g_current_truck_id[sizeof(detail::g_current_truck_id) - 1] = '\0';
+        detail::LoadProfileLocked(id);
+        if (detail::g_frame_buf) {
+            detail::g_frame_buf->header.desired_rt_index = detail::g_profile.desired_rt_index;
+        }
+    }
+}
+
+inline void Shutdown() {
+    detail::g_shutting_down.store(true);
+    if (!detail::g_running.exchange(false)) return;
+    if (detail::g_init_thread.joinable()) {
+        detail::g_init_thread.join();
+    }
+    if (detail::g_hooks_installed.exchange(false)) {
+        if (detail::g_swapchain_vtable && detail::g_orig_present) {
+            detail::PatchVTableEntry(detail::g_swapchain_vtable, 8, reinterpret_cast<void*>(detail::g_orig_present), nullptr);
+        }
+        if (detail::g_swapchain_vtable && detail::g_orig_resize) {
+            detail::PatchVTableEntry(detail::g_swapchain_vtable, 13, reinterpret_cast<void*>(detail::g_orig_resize), nullptr);
+        }
+        if (detail::g_context_vtable && detail::g_orig_om_set_rt) {
+            detail::PatchVTableEntry(detail::g_context_vtable, 33, reinterpret_cast<void*>(detail::g_orig_om_set_rt), nullptr);
+        }
+    }
+    if (detail::g_game_hwnd && detail::g_orig_wndproc) {
+        SetWindowLongPtrW(detail::g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(detail::g_orig_wndproc));
+        detail::g_orig_wndproc = nullptr;
+        detail::g_game_hwnd = NULL;
+    }
+    detail::ReleaseD3DResources();
+    detail::CloseSharedMemory();
+}
+
+#else
+
+inline void Init(const char*, bool) {}
+inline void UpdateTelemetry(const char*, float, float, float, bool, bool, bool) {}
+inline void Shutdown() {}
+
+#endif
+
+} // namespace enjoy_dx11

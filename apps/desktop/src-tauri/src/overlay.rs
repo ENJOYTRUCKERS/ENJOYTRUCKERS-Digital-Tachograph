@@ -747,9 +747,7 @@ pub fn spawn_alt_d_hotkey_listener(
         };
 
         std::thread::spawn(move || {
-            let alt_d = parse_hotkey("Alt+D").unwrap();
             let ctrl_shift_l = parse_hotkey("Ctrl+Shift+L").unwrap();
-            let mut prev_alt_d = false;
             let mut prev_interact = false;
             let mut prev_toggle_vis = false;
             let mut prev_placement = false;
@@ -774,24 +772,6 @@ pub fn spawn_alt_d_hotkey_listener(
                         }
                     }
                 }
-
-                // Alt+D click-through toggle (legacy + always available)
-                let alt_d_now = is_pressed(&alt_d);
-                if alt_d_now && !prev_alt_d {
-                    let next_opt = {
-                        let mut guard = state_arc.lock().unwrap();
-                        if guard.enabled {
-                            guard.click_through = !guard.click_through;
-                            Some(guard.clone())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(next) = next_opt {
-                        let _ = apply_overlay_to_window(&app, &next);
-                    }
-                }
-                prev_alt_d = alt_d_now;
 
                 // Configurable interact hotkey (default Ctrl+1)
                 let interact_now = parse_hotkey(&in_cab_cfg.interact_hotkey)
@@ -929,12 +909,12 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_hotkey("Alt+D"),
+            parse_hotkey("Alt+Q"),
             Some(ParsedHotkey {
                 ctrl: false,
                 alt: true,
                 shift: false,
-                vk: b'D' as i32,
+                vk: b'Q' as i32,
             })
         );
         assert_eq!(

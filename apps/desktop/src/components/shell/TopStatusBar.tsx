@@ -20,6 +20,7 @@ interface TopStatusBarProps {
   overlayState: OverlayState;
   portStatus?: TelemetryPortStatus | null;
   windowLocked?: boolean;
+  interactHotkey?: string;
   currentView?: DtsViewId;
   onToggleOverlay: () => void;
   onExitOverlay?: () => void;
@@ -35,6 +36,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
   overlayState,
   portStatus,
   windowLocked = false,
+  interactHotkey = "Ctrl+1",
   onToggleOverlay,
   onExitOverlay,
   onToggleSos,
@@ -85,9 +87,9 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
               type="button"
               onClick={onToggleOverlay}
               className="px-2 py-0.5 bg-[#4e4c73]/90 hover:bg-[#5c5a86] text-white text-[11px] font-bold"
-              title="Alt+D / Ctrl+1 でクリック透過切替"
+              title={`${interactHotkey} でクリック透過切替`}
             >
-              {overlayState.clickThrough ? "透過中 (Alt+D)" : "操作可能"}
+              {overlayState.clickThrough ? `透過中 (${interactHotkey})` : "操作可能"}
             </button>
           </>
         )}

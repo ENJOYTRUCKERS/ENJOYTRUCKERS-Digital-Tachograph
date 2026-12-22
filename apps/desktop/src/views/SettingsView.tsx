@@ -34,6 +34,7 @@ import type {
   EarthSyncProgressEvent,
   EarthSyncReport,
   InCabConfig,
+  InGameRenderStatus,
   MonitorInfo,
   OverlayState,
   TelemetryPortStatus,
@@ -717,7 +718,12 @@ interface SettingsViewProps {
   engineEnabled?: boolean;
   manualPowerOverride?: boolean;
   onResumeAutoIgnition?: () => void;
-  onTestVoicePhrase?: (id: "depart" | "return_confirm") => void;
+  onTestVoicePhrase?: (id: "boot_prompt" | "depart" | "return_confirm" | "road_highway" | "work_loading") => void;
+  inGameStatus?: InGameRenderStatus | null;
+  inGameNavEmbedEnabled?: boolean;
+  onToggleInGameNavEmbed?: (enabled: boolean) => void;
+  onCycleInGameNavTarget?: () => void;
+  onResetInGameExtraScreen?: () => void;
   onEnterAcademyTestMode?: () => void;
   onToggleSmartAuto: (enabled: boolean) => void;
   onToggleVoice: (enabled: boolean) => void;
@@ -789,6 +795,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   manualPowerOverride = false,
   onResumeAutoIgnition,
   onTestVoicePhrase,
+  inGameStatus = null,
+  inGameNavEmbedEnabled = true,
+  onToggleInGameNavEmbed,
+  onCycleInGameNavTarget,
+  onResetInGameExtraScreen,
   onEnterAcademyTestMode,
   onToggleSmartAuto,
   onToggleVoice,
@@ -897,23 +908,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
             {onTestVoicePhrase && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] text-zinc-400">同梱音声テスト</span>
-                <div className="flex gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onTestVoicePhrase("depart")}
-                    className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-100 text-[10px] font-bold rounded-[2px]"
-                  >
-                    試聴: 出庫
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onTestVoicePhrase("return_confirm")}
-                    className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-100 text-[10px] font-bold rounded-[2px]"
-                  >
-                    試聴: 帰庫確認
-                  </button>
+              <div className="space-y-1">
+                <span className="text-[10px] text-zinc-400">同梱音声テスト（実機動画01〜20準拠）</span>
+                <div className="flex flex-wrap gap-1">
+                  {(
+                    [
+                      { id: "boot_prompt", label: "起動案内" },
+                      { id: "depart", label: "出庫" },
+                      { id: "return_confirm", label: "帰庫確認" },
+                      { id: "road_highway", label: "高速道" },
+                      { id: "work_loading", label: "荷積み" },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onTestVoicePhrase(p.id)}
+                      className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-100 text-[10px] font-bold rounded-[2px]"
+                    >
+                      試聴: {p.label}
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -941,7 +956,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
             <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
               <span className="font-bold text-[#64c4ed]">
-                透過オーバーレイ (Alt+D)
+                透過オーバーレイ ({inCabConfig?.interact_hotkey || "Ctrl+1"})
               </span>
               <button
                 type="button"
@@ -1187,90 +1202,103 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {onUpdateInCabConfig && inCabConfig && (
           <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-            <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#2a2e45] pb-1">
               <span className="font-bold text-[#64c4ed]">
-                インキャブ 3D 直接表示・操作モード（追加ソフト不要）
+                ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン（YMN One 共通操作）
               </span>
               <div className="flex items-center gap-1.5">
-                {inCabConfig.enabled && onOpenInCabPlacement && (
-                  <button
-                    type="button"
-                    onClick={onOpenInCabPlacement}
-                    className="px-2 py-0.5 bg-[#ff1155] hover:bg-[#e00e4b] text-white text-[10px] font-bold rounded-[2px]"
-                  >
-                    配置調整を開く ({inCabConfig.placement_mode_hotkey || "F9"})
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateInCabConfig({
-                      ...inCabConfig,
-                      enabled: !inCabConfig.enabled,
-                    })
-                  }
-                  className={`px-2.5 py-0.5 font-bold rounded-[2px] ${
-                    inCabConfig.enabled
-                      ? "bg-[#3ca4d4] text-white"
-                      : "bg-[#2d2f45] text-zinc-300"
+                <span
+                  className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-[2px] ${
+                    inGameStatus?.dx11HookActive
+                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                      : "bg-white/5 text-zinc-400 border border-white/10"
                   }`}
                 >
-                  {inCabConfig.enabled ? "有効" : "無効"}
-                </button>
+                  {inGameStatus?.dx11HookActive
+                    ? `DX11稼働中 (候補:${inGameStatus.detectedRtCount})`
+                    : "DX11ゲーム起動待ち"}
+                </span>
+                {onToggleInGameNavEmbed && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleInGameNavEmbed(!inGameNavEmbedEnabled)}
+                    className={`px-2 py-0.5 text-[10px] font-bold rounded-[2px] ${
+                      inGameNavEmbedEnabled
+                        ? "bg-[#3ca4d4] text-white"
+                        : "bg-[#2d2f45] text-zinc-300"
+                    }`}
+                  >
+                    純正ナビ埋込 {inGameNavEmbedEnabled ? "ON" : "OFF"}
+                  </button>
+                )}
               </div>
             </div>
-            <div className="grid grid-cols-3 gap-2 text-[10px]">
-              <label className="space-y-0.5">
-                <span className="text-zinc-400">表示切替キー</span>
-                <input
-                  type="text"
-                  value={inCabConfig.toggle_visible_hotkey}
-                  onChange={(e) =>
-                    onUpdateInCabConfig({
-                      ...inCabConfig,
-                      toggle_visible_hotkey: e.target.value,
-                    })
-                  }
-                  placeholder="F8 / none"
-                  className="w-full bg-[#0e101c] border border-[#2a2e45] px-1.5 py-1 font-mono text-white rounded-[2px]"
-                />
-              </label>
-              <label className="space-y-0.5">
-                <span className="text-zinc-400">配置調整キー</span>
-                <input
-                  type="text"
-                  value={inCabConfig.placement_mode_hotkey}
-                  onChange={(e) =>
-                    onUpdateInCabConfig({
-                      ...inCabConfig,
-                      placement_mode_hotkey: e.target.value,
-                    })
-                  }
-                  placeholder="F9 / none"
-                  className="w-full bg-[#0e101c] border border-[#2a2e45] px-1.5 py-1 font-mono text-white rounded-[2px]"
-                />
-              </label>
-              <label className="space-y-0.5">
-                <span className="text-zinc-400">タッチ操作切替キー</span>
-                <input
-                  type="text"
-                  value={inCabConfig.interact_hotkey}
-                  onChange={(e) =>
-                    onUpdateInCabConfig({
-                      ...inCabConfig,
-                      interact_hotkey: e.target.value,
-                    })
-                  }
-                  placeholder="Ctrl+1 / none"
-                  className="w-full bg-[#0e101c] border border-[#2a2e45] px-1.5 py-1 font-mono text-white rounded-[2px]"
-                />
-              </label>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              {onCycleInGameNavTarget && (
+                <button
+                  type="button"
+                  onClick={onCycleInGameNavTarget}
+                  className="px-2 py-1 bg-[#2d2f45] hover:bg-[#3d3f5a] text-white font-bold rounded-[2px]"
+                >
+                  ナビ枠切替 (Left Alt+N)
+                  {inGameStatus && inGameStatus.activeRtIndex >= 0
+                    ? ` [${inGameStatus.activeRtIndex}: ${inGameStatus.activeRtWidth}x${inGameStatus.activeRtHeight}]`
+                    : ""}
+                </button>
+              )}
+              {onResetInGameExtraScreen && (
+                <button
+                  type="button"
+                  onClick={onResetInGameExtraScreen}
+                  className="px-2 py-1 bg-[#2d2f45] hover:bg-[#3d3f5a] text-white font-bold rounded-[2px]"
+                >
+                  追加スクリーン初期位置 (Left Alt+Q)
+                </button>
+              )}
+              {inCabConfig.enabled && onOpenInCabPlacement && (
+                <button
+                  type="button"
+                  onClick={onOpenInCabPlacement}
+                  className="px-2 py-1 bg-[#ff1155] hover:bg-[#e00e4b] text-white font-bold rounded-[2px]"
+                >
+                  デスクトップ配置調整を開く ({inCabConfig.placement_mode_hotkey || "F9"})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateInCabConfig({
+                    ...inCabConfig,
+                    enabled: !inCabConfig.enabled,
+                  })
+                }
+                className={`px-2 py-1 font-bold rounded-[2px] ${
+                  inCabConfig.enabled
+                    ? "bg-[#3ca4d4] text-white"
+                    : "bg-[#2d2f45] text-zinc-300"
+                }`}
+              >
+                別ウィンドウ透過フォールバック: {inCabConfig.enabled ? "有効" : "無効"}
+              </button>
             </div>
+
+            <div className="bg-[#0e101c] border border-[#2a2e45] p-2 rounded-[2px] grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-[10px] text-zinc-300">
+              <div><kbd className="font-mono text-white font-bold">F8</kbd> 追加スクリーン ON/OFF</div>
+              <div><kbd className="font-mono text-white font-bold">F9</kbd> 配置モード ON/OFF</div>
+              <div><kbd className="font-mono text-white font-bold">ホイール</kbd> サイズ変更</div>
+              <div><kbd className="font-mono text-white font-bold">A / D</kbd> 左右回転</div>
+              <div><kbd className="font-mono text-white font-bold">W / S</kbd> 上下傾き</div>
+              <div><kbd className="font-mono text-white font-bold">Q / E</kbd> 手前 / 奥</div>
+              <div><kbd className="font-mono text-white font-bold">Enter</kbd> 配置を確定・保存</div>
+              <div><kbd className="font-mono text-white font-bold">Esc</kbd> 変更を戻す</div>
+              <div><kbd className="font-mono text-white font-bold">Left Alt+Q</kbd> 初期位置へ戻す</div>
+              <div><kbd className="font-mono text-white font-bold">Left Alt+N</kbd> 純正ナビ枠切替</div>
+              <div><kbd className="font-mono text-white font-bold">Ctrl+1</kbd> タッチ操作 ON/OFF</div>
+            </div>
+
             <p className="text-[10px] text-zinc-400 leading-snug">
-              有効化するとモニター全体へ枠なし透過オーバーレイとして展開され、自動で配置調整が開きます（車種ごとに自動記憶・キーを none にすると無効化）。
-            </p>
-            <p className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-400/30 px-2 py-1 rounded-[2px] leading-snug">
-              重要: ETS2 / ATS 側のグラフィック設定で「フルスクリーン」を OFF（枠なしウィンドウ）にしてください。Windows 仕様上、排他フルスクリーン上には重ねられません。
+              ETS2 / ATS (DirectX 11) 起動中は追加ソフト不要で純正ナビ画面へ自動埋め込みされます。位置・ナビ枠は車種ごとに自動保存され、Trucky と競合する旧ショートカットは廃止して上記キーへ統一済みです。
             </p>
           </div>
         )}
