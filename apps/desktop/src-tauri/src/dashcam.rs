@@ -641,7 +641,6 @@ mod win_ring {
     };
     use std::sync::mpsc;
     use sysinfo::System;
-    use tauri::Manager;
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     };
@@ -714,7 +713,7 @@ mod win_ring {
 
             let width = frame.width().max(320);
             let height = frame.height().max(240);
-            let Ok(mut buf) = frame.buffer() else {
+            let Ok(buf) = frame.buffer() else {
                 self.flags.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             };
