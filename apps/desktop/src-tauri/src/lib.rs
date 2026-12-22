@@ -14,6 +14,7 @@ pub mod safety_analyzer;
 pub mod telemetry;
 pub mod window_mode;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,10 +26,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use academy_exam::AcademyExamRecorder;
 use plugin_manager::{fix_plugin_config, update_plugin_token};
 use recorder::{SessionRecorder, TachographEventEntry};
-use safety_analyzer::{DetectedGEvent, SafetyAnalyzer};
+use safety_analyzer::{DetectedGEvent, DetectedSafetyAlert, SafetyAnalyzer};
 use telemetry::{
-    now_unix_secs, read_app_config, unix_secs_to_iso8601, write_app_config, AppConfig, RoadType,
-    TelemetryData, WorkState, WorkStatus, WorkType, PORTAL_BASE_URL,
+    detect_vehicle_mode_from_telemetry, now_unix_secs, read_app_config, unix_secs_to_iso8601,
+    write_app_config, AppConfig, RoadType, TelemetryData, VehicleMode, WorkState, WorkStatus,
+    WorkType, PORTAL_BASE_URL,
 };
 
 pub const DEFAULT_TELEMETRY_PORT: u16 = 3001;
@@ -97,7 +99,8 @@ pub struct AppState {
     pub telemetry_port_fallback: Arc<AtomicBool>,
     pub telemetry_listener_running: Arc<AtomicBool>,
     pub telemetry_bind_error: Arc<Mutex<Option<String>>>,
-    pub telemetry_listener_stop: Arc<AtomicBool>,
+    pub telemetry_listener_stop: Mutex<Arc<AtomicBool>>,
+    pub pending_scs_inputs: Arc<Mutex<VecDeque<String>>>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -137,7 +140,7 @@ fn sync_work_state_from_safety(ws: &mut WorkState, safety: &SafetyAnalyzer, curr
     ws.max_continuous_driving_sec = safety.max_continuous_driving_sec;
     ws.is_430_warning = safety.is_430_warning;
     ws.is_430_violation = safety.is_430_violation;
-    ws.violation_430_count = if safety.is_430_violation { 1 } else { 0 };
+    ws.violation_430_count = safety.violation_430_count;
     ws.live_g_lat = safety.smoothed_g_lat;
     ws.live_g_vert = safety.smoothed_g_vert;
     ws.live_g_long = safety.smoothed_g_long;
@@ -191,9 +194,13 @@ fn apply_work_transition(
             safety.reset();
             let keep_smart = ws.is_smart_auto_mode;
             let keep_road = ws.road_type.clone();
+            let keep_mode = ws.vehicle_mode.clone();
+            let keep_mode_auto = ws.vehicle_mode_auto;
             *ws = WorkState::default();
             ws.is_smart_auto_mode = keep_smart;
             ws.road_type = keep_road;
+            ws.vehicle_mode = keep_mode;
+            ws.vehicle_mode_auto = keep_mode_auto;
             ws.pending_queue_count = recorder::count_pending_queue_files(app);
         } else {
             if !rec.active {
@@ -201,6 +208,10 @@ fn apply_work_transition(
                 ws.max_speed = 0.0;
                 ws.work_seconds = 0;
                 ws.rest_seconds = 0;
+                rec.two_man_mode = ws.two_man_mode;
+                rec.co_driver_id = ws.co_driver_id.clone();
+                rec.co_driver_name = ws.co_driver_name.clone();
+                rec.daily_inspection_done = ws.daily_inspection_done;
                 let sid = rec.begin_session(
                     app,
                     &tel_snapshot,
@@ -208,6 +219,7 @@ fn apply_work_transition(
                     ws.road_type.clone(),
                     ws.is_loaded,
                     ws.is_smart_auto_mode,
+                    ws.vehicle_mode.clone(),
                 );
                 ws.active_session_id = sid;
             } else if ws.work_type != new_work_type {
@@ -490,10 +502,14 @@ fn rebind_telemetry_port(
     }
 
     // Stop the previous listener cleanly before binding the new port
-    state.telemetry_listener_stop.store(true, Ordering::SeqCst);
-    thread::sleep(Duration::from_millis(300));
+    if let Ok(stop_guard) = state.telemetry_listener_stop.lock() {
+        stop_guard.store(true, Ordering::SeqCst);
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while state.telemetry_listener_running.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
 
-    let next_stop = Arc::new(AtomicBool::new(false));
     let (server, bound_port, fallback_used) = match bind_telemetry_server(port) {
         Ok(v) => v,
         Err(e) => {
@@ -519,9 +535,10 @@ fn rebind_telemetry_port(
         *g = None;
     }
 
-    // Replace stop signal flag by resetting the shared flag for the new listener
-    state.telemetry_listener_stop.store(false, Ordering::SeqCst);
-    let _ = next_stop;
+    let next_stop = Arc::new(AtomicBool::new(false));
+    if let Ok(mut stop_guard) = state.telemetry_listener_stop.lock() {
+        *stop_guard = Arc::clone(&next_stop);
+    }
 
     let status = build_telemetry_port_status(&state);
     spawn_telemetry_listener(
@@ -532,9 +549,10 @@ fn rebind_telemetry_port(
         Arc::clone(&state.safety),
         Arc::clone(&state.recorder),
         Arc::clone(&state.academy_recorder),
+        Arc::clone(&state.pending_scs_inputs),
         Arc::clone(&state.active_telemetry_port),
         Arc::clone(&state.telemetry_listener_running),
-        Arc::clone(&state.telemetry_listener_stop),
+        next_stop,
     );
 
     let tok = cfg.telemetry_token.clone();
@@ -618,14 +636,211 @@ fn flush_offline_queue(app: AppHandle, state: State<'_, AppState>) -> Result<usi
 }
 
 #[tauri::command]
-fn send_scs_input_command(command: String) -> Result<String, String> {
+fn send_scs_input_command(
+    command: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
     let normalized = command.trim().to_ascii_lowercase();
     match normalized.as_str() {
-        "hazard_warning" | "beacon" | "parking_brake" | "engine_toggle" | "horn" => {
-            Ok(format!("input_dispatched:{}", normalized))
+        "hazard_warning" | "beacon" | "parking_brake" | "engine_toggle" | "horn" | "wipers"
+        | "lights" | "high_beam" | "door_toggle" => {
+            if let Ok(mut q) = state.pending_scs_inputs.lock() {
+                if q.len() >= 16 {
+                    q.pop_front();
+                }
+                q.push_back(normalized.clone());
+            }
+            Ok(format!("input_queued:{}", normalized))
         }
         _ => Err(format!("未対応の入力コマンドです: {}", command)),
     }
+}
+
+#[tauri::command]
+fn record_fuel_entry(
+    station_type: String,
+    liters: f64,
+    oil_checked: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let tel_snapshot = state
+        .telemetry
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default();
+    let mut rec = state.recorder.lock().map_err(|e| e.to_string())?;
+    rec.record_fuel_entry(&app, &tel_snapshot, &station_type, liters, oil_checked);
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn record_cargo_detail(
+    cargo_code: String,
+    cargo_name: String,
+    quantity: Option<f64>,
+    weight_tons: Option<f64>,
+    shipper_code: Option<String>,
+    order_no: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let tel_snapshot = state
+        .telemetry
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default();
+    let mut rec = state.recorder.lock().map_err(|e| e.to_string())?;
+    rec.record_cargo_detail(
+        &app,
+        &tel_snapshot,
+        &cargo_code,
+        &cargo_name,
+        quantity,
+        weight_tons,
+        shipper_code.as_deref(),
+        order_no.as_deref(),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn record_daily_inspection(
+    items: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkState, String> {
+    let tel_snapshot = state
+        .telemetry
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default();
+    let snapshot = {
+        let mut ws = state.work_state.lock().map_err(|e| e.to_string())?;
+        ws.daily_inspection_done = true;
+        if let Ok(mut rec) = state.recorder.lock() {
+            rec.record_daily_inspection(&app, &tel_snapshot, &items);
+        }
+        ws.clone()
+    };
+    let _ = app.emit("work_state_update", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_co_driver(
+    enabled: bool,
+    co_driver_id: String,
+    co_driver_name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkState, String> {
+    let snapshot = {
+        let mut ws = state.work_state.lock().map_err(|e| e.to_string())?;
+        ws.two_man_mode = enabled;
+        ws.co_driver_id = if enabled {
+            co_driver_id.trim().to_string()
+        } else {
+            String::new()
+        };
+        ws.co_driver_name = if enabled {
+            co_driver_name.trim().to_string()
+        } else {
+            String::new()
+        };
+        if let Ok(mut rec) = state.recorder.lock() {
+            rec.two_man_mode = ws.two_man_mode;
+            rec.co_driver_id = ws.co_driver_id.clone();
+            rec.co_driver_name = ws.co_driver_name.clone();
+        }
+        ws.clone()
+    };
+    let _ = app.emit("work_state_update", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn record_alcohol_check(
+    timing: String,
+    mg_l: f64,
+    passed: bool,
+    device_name: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkState, String> {
+    let tel_snapshot = state
+        .telemetry
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default();
+    let norm_timing = timing.trim().to_ascii_lowercase();
+    let snapshot = {
+        let mut ws = state.work_state.lock().map_err(|e| e.to_string())?;
+        ws.last_alcohol_mg_l = Some((mg_l * 1000.0).round() / 1000.0);
+        if norm_timing == "pre" || norm_timing == "pre_departure" {
+            ws.alcohol_pre_checked = passed;
+        } else if norm_timing == "post" || norm_timing == "post_return" {
+            ws.alcohol_post_checked = passed;
+        }
+        if let Ok(mut rec) = state.recorder.lock() {
+            rec.record_alcohol_check(
+                &app,
+                &tel_snapshot,
+                &norm_timing,
+                mg_l,
+                passed,
+                device_name.as_deref(),
+            );
+        }
+        ws.clone()
+    };
+    let _ = app.emit("work_state_update", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_vehicle_mode(
+    mode: String,
+    auto_detect: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WorkState, String> {
+    let parsed = VehicleMode::from_str_lossy(&mode);
+    let mut cfg = read_app_config(&app);
+    cfg.vehicle_mode = parsed.clone();
+    cfg.vehicle_mode_auto = auto_detect;
+    write_app_config(&app, &cfg)?;
+
+    let snapshot = {
+        let mut ws = state.work_state.lock().map_err(|e| e.to_string())?;
+        ws.vehicle_mode = parsed.clone();
+        ws.vehicle_mode_auto = auto_detect;
+        if let Ok(mut rec) = state.recorder.lock() {
+            if rec.active {
+                rec.vehicle_mode = parsed;
+            }
+        }
+        ws.clone()
+    };
+    let _ = app.emit("work_state_update", &snapshot);
+    Ok(snapshot)
+}
+
+/// DTS-G1D/G1D3 Video 11: Soft-reset unit preserving active session, WAL, and work state.
+#[tauri::command]
+fn soft_reset_unit(app: AppHandle, state: State<'_, AppState>) -> Result<WorkState, String> {
+    if let Ok(mut q) = state.pending_scs_inputs.lock() {
+        q.clear();
+    }
+    let snapshot = {
+        let mut ws = state.work_state.lock().map_err(|e| e.to_string())?;
+        ws.pending_queue_count = recorder::count_pending_queue_files(&app);
+        ws.clone()
+    };
+    let _ = app.emit("unit_soft_reset", &snapshot);
+    let _ = app.emit("work_state_update", &snapshot);
+    Ok(snapshot)
 }
 
 fn g_event_to_recorder_entry(ev: &DetectedGEvent, data: &TelemetryData) -> TachographEventEntry {
@@ -663,6 +878,7 @@ fn spawn_telemetry_listener(
     server_safety: Arc<Mutex<SafetyAnalyzer>>,
     server_recorder: Arc<Mutex<SessionRecorder>>,
     server_academy_recorder: Arc<Mutex<AcademyExamRecorder>>,
+    pending_inputs_arc: Arc<Mutex<VecDeque<String>>>,
     active_port_arc: Arc<AtomicU16>,
     running_arc: Arc<AtomicBool>,
     stop_arc: Arc<AtomicBool>,
@@ -808,13 +1024,28 @@ fn spawn_telemetry_listener(
                     let mut detected_g_events: Vec<DetectedGEvent> = Vec::new();
                     let mut recorder_g_entries: Vec<TachographEventEntry> = Vec::new();
                     let mut ws_updated: Option<WorkState> = None;
-                    let mut smart_proposal: Option<SmartWorkProposal> = None;
+                    let mut smart_proposals: Vec<SmartWorkProposal> = Vec::new();
+                    let mut fine_emits: Vec<serde_json::Value> = Vec::new();
 
                     {
                         let mut ws = match server_work_state.lock() {
                             Ok(g) => g,
                             Err(_) => continue,
                         };
+
+                        if ws.vehicle_mode_auto {
+                            if let Some(detected_mode) = detect_vehicle_mode_from_telemetry(&parsed) {
+                                if ws.vehicle_mode != detected_mode {
+                                    ws.vehicle_mode = detected_mode.clone();
+                                    if let Ok(mut rec) = server_recorder.lock() {
+                                        if rec.active {
+                                            rec.vehicle_mode = detected_mode;
+                                        }
+                                    }
+                                    ws_updated = Some(ws.clone());
+                                }
+                            }
+                        }
 
                         if parsed.cargo_loaded && !ws.is_loaded {
                             ws.is_loaded = true;
@@ -864,29 +1095,111 @@ fn spawn_telemetry_listener(
                         }
 
                         for gev in &new_gameplay_events {
-                            if gev.id.contains("ferry") {
-                                smart_proposal = Some(SmartWorkProposal {
+                            if gev.id.contains("player.fined") {
+                                let offence = gev
+                                    .attributes
+                                    .get("fine.offence")
+                                    .or_else(|| gev.attributes.get("offence"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("traffic_offence");
+                                let amount = gev
+                                    .attributes
+                                    .get("fine.amount")
+                                    .or_else(|| gev.attributes.get("amount"))
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                if let Ok(mut rec) = server_recorder.lock() {
+                                    if rec.active {
+                                        rec.record_fine(&app_handle, &parsed, offence, amount);
+                                    }
+                                }
+                                fine_emits.push(serde_json::json!({
+                                    "offence": offence,
+                                    "amount": amount,
+                                    "x": parsed.x,
+                                    "y": parsed.z,
+                                    "speedKmh": parsed.speed.abs(),
+                                }));
+                            } else if gev.id.contains("player.tollgate.paid") {
+                                let amount = gev
+                                    .attributes
+                                    .get("pay.amount")
+                                    .or_else(|| gev.attributes.get("amount"))
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                if let Ok(mut rec) = server_recorder.lock() {
+                                    if rec.active {
+                                        rec.record_toll(&app_handle, &parsed, amount);
+                                    }
+                                }
+                            } else if gev.id.contains("ferry") {
+                                let amount = gev
+                                    .attributes
+                                    .get("pay.amount")
+                                    .or_else(|| gev.attributes.get("amount"))
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                if amount > 0.0 {
+                                    if let Ok(mut rec) = server_recorder.lock() {
+                                        if rec.active {
+                                            rec.record_ferry_cost(&app_handle, &parsed, amount);
+                                        }
+                                    }
+                                }
+                                smart_proposals.push(SmartWorkProposal {
                                     suggested_work_type: "ferry".to_string(),
                                     reason: "フェリー乗船を検知しました".to_string(),
                                     auto_applied: ws.is_smart_auto_mode,
                                 });
                             } else if gev.id.contains("train") {
-                                smart_proposal = Some(SmartWorkProposal {
+                                let amount = gev
+                                    .attributes
+                                    .get("pay.amount")
+                                    .or_else(|| gev.attributes.get("amount"))
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(0.0);
+                                if amount > 0.0 {
+                                    if let Ok(mut rec) = server_recorder.lock() {
+                                        if rec.active {
+                                            rec.record_ferry_cost(&app_handle, &parsed, amount);
+                                        }
+                                    }
+                                }
+                                smart_proposals.push(SmartWorkProposal {
                                     suggested_work_type: "train".to_string(),
                                     reason: "ユーロトンネル・鉄道乗車を検知しました".to_string(),
                                     auto_applied: ws.is_smart_auto_mode,
                                 });
                             } else if gev.id.contains("job.delivered") {
-                                smart_proposal = Some(SmartWorkProposal {
+                                smart_proposals.push(SmartWorkProposal {
                                     suggested_work_type: "unloading".to_string(),
-                                    reason: "配送完了（荷卸）を検知しました".to_string(),
+                                    reason: if ws.vehicle_mode == VehicleMode::Bus {
+                                        "到着・降車完了を検知しました".to_string()
+                                    } else {
+                                        "配送完了（荷卸）を検知しました".to_string()
+                                    },
+                                    auto_applied: ws.is_smart_auto_mode,
+                                });
+                            } else if gev.id.contains("job.started") {
+                                let is_bus = ws.vehicle_mode == VehicleMode::Bus;
+                                smart_proposals.push(SmartWorkProposal {
+                                    suggested_work_type: if is_bus {
+                                        "bus_boarding".to_string()
+                                    } else {
+                                        "loading".to_string()
+                                    },
+                                    reason: if is_bus {
+                                        "運行開始（乗客乗車）を検知しました".to_string()
+                                    } else {
+                                        "ジョブ開始（荷積）を検知しました".to_string()
+                                    },
                                     auto_applied: ws.is_smart_auto_mode,
                                 });
                             }
                         }
                     }
 
-                    if let Some(ref prop) = smart_proposal {
+                    if !smart_proposals.is_empty() {
                         let should_emit = {
                             if let Ok(mut last_p) = state.last_smart_proposal_unix.lock() {
                                 if now_secs.saturating_sub(*last_p) >= 10 {
@@ -900,14 +1213,19 @@ fn spawn_telemetry_listener(
                             }
                         };
                         if should_emit {
-                            if prop.auto_applied {
-                                let wt = WorkType::from_str_lossy(&prop.suggested_work_type);
-                                let _ = apply_work_transition(&app_handle, &state, wt);
+                            for prop in &smart_proposals {
+                                if prop.auto_applied {
+                                    let wt = WorkType::from_str_lossy(&prop.suggested_work_type);
+                                    let _ = apply_work_transition(&app_handle, &state, wt);
+                                }
+                                let _ = app_handle.emit("smart_work_proposal", prop);
                             }
-                            let _ = app_handle.emit("smart_work_proposal", prop);
                         }
                     }
 
+                    for fine in &fine_emits {
+                        let _ = app_handle.emit("tachograph_fine", fine);
+                    }
                     let _ = app_handle.emit("telemetry_update", &parsed);
                     for gev in &detected_g_events {
                         let _ = app_handle.emit("tachograph_g_event", gev);
@@ -918,7 +1236,14 @@ fn spawn_telemetry_listener(
                 }
             }
 
-            let response = tiny_http::Response::from_string("OK");
+            let mut resp_body = String::from("OK");
+            if let Ok(mut q) = pending_inputs_arc.lock() {
+                while let Some(cmd) = q.pop_front() {
+                    resp_body.push_str("\nCMD:");
+                    resp_body.push_str(&cmd);
+                }
+            }
+            let response = tiny_http::Response::from_string(resp_body);
             let _ = request.respond(response);
         }
         running_arc.store(false, Ordering::SeqCst);
@@ -960,6 +1285,7 @@ pub fn run() {
     let tel_listener_running = Arc::new(AtomicBool::new(false));
     let tel_bind_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let tel_listener_stop = Arc::new(AtomicBool::new(false));
+    let pending_scs_inputs: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
 
     let setup_active_port = Arc::clone(&active_tel_port);
     let setup_preferred_port = Arc::clone(&preferred_tel_port);
@@ -967,6 +1293,7 @@ pub fn run() {
     let setup_running = Arc::clone(&tel_listener_running);
     let setup_bind_err = Arc::clone(&tel_bind_error);
     let setup_stop = Arc::clone(&tel_listener_stop);
+    let setup_pending_inputs = Arc::clone(&pending_scs_inputs);
 
     let in_game_bridge_mgr = in_game_bridge::InGameBridgeManager::default();
     let bridge_options = Arc::clone(&in_game_bridge_mgr.options);
@@ -1015,7 +1342,8 @@ pub fn run() {
             telemetry_port_fallback: tel_port_fallback,
             telemetry_listener_running: tel_listener_running,
             telemetry_bind_error: tel_bind_error,
-            telemetry_listener_stop: tel_listener_stop,
+            telemetry_listener_stop: Mutex::new(tel_listener_stop),
+            pending_scs_inputs,
         })
         .manage(overlay_manager)
         .manage(in_game_bridge_mgr)
@@ -1174,13 +1502,25 @@ pub fn run() {
                 }
                 if let Ok(mut ws) = app_state.work_state.lock() {
                     ws.is_smart_auto_mode = init_cfg.smart_auto_mode;
+                    ws.vehicle_mode = init_cfg.vehicle_mode.clone();
+                    ws.vehicle_mode_auto = init_cfg.vehicle_mode_auto;
                     ws.pending_queue_count = recorder::count_pending_queue_files(&app.handle());
                     if let Ok(rec) = app_state.recorder.lock() {
                         ws.active_session_id = rec.session_id.clone();
                         if rec.active {
-                            ws.status = WorkStatus::Working;
-                            ws.work_type = WorkType::Driving;
-                            ws.work_status_label = WorkType::Driving.ja_label().to_string();
+                            ws.vehicle_mode = rec.vehicle_mode.clone();
+                            if let Some(ref cur) = rec.current_work {
+                                ws.work_type = cur.work_type.clone();
+                                ws.road_type = cur.road_type.clone();
+                                ws.is_loaded = cur.is_loaded;
+                                ws.status = work_type_to_status(&cur.work_type);
+                                ws.work_status_label = cur.work_type.ja_label().to_string();
+                            } else {
+                                ws.status = WorkStatus::Working;
+                                ws.work_type = WorkType::Driving;
+                                ws.work_status_label = WorkType::Driving.ja_label().to_string();
+                            }
+                            ws.start_odometer = rec.start_odometer;
                         }
                     };
                 };
@@ -1256,6 +1596,7 @@ pub fn run() {
                         server_safety,
                         server_recorder,
                         server_academy_recorder,
+                        Arc::clone(&setup_pending_inputs),
                         Arc::clone(&setup_active_port),
                         Arc::clone(&setup_running),
                         Arc::clone(&setup_stop),
@@ -1324,6 +1665,7 @@ pub fn run() {
                         .unwrap_or_default();
 
                     let mut new_430_violation: Option<TachographEventEntry> = None;
+                    let mut new_safety_alerts: Vec<DetectedSafetyAlert> = Vec::new();
                     let mut ws_emit_snapshot: Option<WorkState> = None;
 
                     {
@@ -1346,8 +1688,8 @@ pub fn run() {
                             if let Ok(mut safety) = ticker_safety.lock() {
                                 let was_violation = safety.is_430_violation;
                                 let is_working = ws.status != WorkStatus::Idle;
-                                let is_driving_work = ws.work_type == WorkType::Driving;
-                                safety.on_1hz_tick(
+                                let is_driving_work = ws.work_type.is_driving_work();
+                                new_safety_alerts = safety.on_1hz_tick(
                                     is_working,
                                     tel_snapshot.paused,
                                     is_driving_work,
@@ -1384,6 +1726,7 @@ pub fn run() {
                                         details: Some(serde_json::json!({
                                             "continuous_driving_sec": safety.continuous_driving_sec,
                                             "break_bank_sec": safety.break_bank_sec,
+                                            "violation_430_count": safety.violation_430_count,
                                         })),
                                     });
                                 }
@@ -1399,8 +1742,36 @@ pub fn run() {
                                         g_vert,
                                         g_long,
                                     );
+                                    rec.flush_trace_batch_if_needed(&ticker_handle);
                                     if let Some(ref ev) = new_430_violation {
                                         rec.push_event(&ticker_handle, ev.clone());
+                                    }
+                                    for alert in &new_safety_alerts {
+                                        rec.push_event(
+                                            &ticker_handle,
+                                            TachographEventEntry {
+                                                timestamp: unix_secs_to_iso8601(now_unix_secs()),
+                                                game_time: Some(tel_snapshot.game_time),
+                                                event_type: alert.kind.as_event_type().to_string(),
+                                                severity: alert.severity.clone(),
+                                                x: Some(tel_snapshot.x),
+                                                y: Some(tel_snapshot.z),
+                                                speed_kmh: Some(alert.speed_kmh),
+                                                speed_limit_kmh: if alert.speed_limit_kmh > 0.0 {
+                                                    Some(alert.speed_limit_kmh)
+                                                } else {
+                                                    None
+                                                },
+                                                g_force: None,
+                                                fine_offence: None,
+                                                fine_amount: None,
+                                                details: Some(serde_json::json!({
+                                                    "message": alert.message,
+                                                    "value": alert.value,
+                                                    "threshold": alert.threshold,
+                                                })),
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -1411,6 +1782,9 @@ pub fn run() {
 
                     if let Some(ref ev) = new_430_violation {
                         let _ = ticker_handle.emit("tachograph_430_violation", ev);
+                    }
+                    for alert in &new_safety_alerts {
+                        let _ = ticker_handle.emit("tachograph_safety_alert", alert);
                     }
                     if let Some(snapshot) = ws_emit_snapshot {
                         let _ = ticker_handle.emit("work_state_update", snapshot);
@@ -1464,6 +1838,13 @@ pub fn run() {
             save_app_preferences,
             flush_offline_queue,
             send_scs_input_command,
+            record_fuel_entry,
+            record_cargo_detail,
+            record_daily_inspection,
+            set_co_driver,
+            record_alcohol_check,
+            set_vehicle_mode,
+            soft_reset_unit,
             get_telemetry_port_status,
             rebind_telemetry_port,
             set_window_power_visibility,

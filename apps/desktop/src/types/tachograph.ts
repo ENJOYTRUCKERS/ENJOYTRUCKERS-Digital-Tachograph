@@ -22,10 +22,32 @@ export interface GameplayEventData {
   attributes: Record<string, unknown>;
 }
 
+export type VehicleMode = "truck" | "bus";
+
+export interface CargoDetailInput {
+  cargoCode: string;
+  cargoName: string;
+  quantity?: number | null;
+  weightTons?: number | null;
+  shipperCode?: string | null;
+  orderNo?: string | null;
+}
+
+export interface SafetyAlertEvent {
+  kind: "speeding" | "high_rpm" | "long_idle" | "shoulder_offroad";
+  severity: string;
+  message: string;
+  value: number;
+  threshold: number;
+  speedKmh: number;
+  speedLimitKmh: number;
+}
+
 export interface TelemetryData {
   sdk_version: number;
   token: string;
   game: string;
+  server?: string;
   paused: boolean;
   simulation_time: number;
   paused_simulation_time: number;
@@ -50,9 +72,27 @@ export interface TelemetryData {
   g_longitudinal: number;
   g_jerk: number;
 
+  vel_angular_x?: number;
+  vel_angular_y?: number;
+  vel_angular_z?: number;
+  cabin_angular_vel_x?: number;
+  cabin_angular_vel_y?: number;
+  cabin_angular_vel_z?: number;
+
   cabin_offset_x?: number;
   cabin_offset_y?: number;
   cabin_offset_z?: number;
+
+  temp_ch1?: number | null;
+  temp_ch2?: number | null;
+  temp_ch3?: number | null;
+  temp_ch4?: number | null;
+  door_cargo_open?: boolean;
+  door_passenger_open?: boolean;
+  alcohol_mg_l?: number | null;
+  bp_sys?: number | null;
+  bp_dia?: number | null;
+  body_temp_c?: number | null;
 
   speed: number;
   engine_rpm: number;
@@ -167,12 +207,25 @@ export type WorkType =
   | "driving"
   | "loading"
   | "unloading"
+  | "load_arrive"
+  | "unload_arrive"
   | "rest"
   | "break"
   | "ferry"
   | "train"
   | "refuel"
+  | "wash"
+  | "inspect"
   | "wait"
+  | "cargo_wait"
+  | "cargo_aux"
+  | "vehicle_aux"
+  | "other_work"
+  | "bus_deadhead"
+  | "bus_passenger_wait"
+  | "bus_sightseeing_wait"
+  | "bus_boarding"
+  | "bus_guide_meeting"
   | "idle";
 export type RoadType = "city" | "local" | "highway" | "private";
 
@@ -215,6 +268,15 @@ export interface WorkState {
   distance_driven_km: number;
   work_status_label: string;
   pending_queue_count: number;
+  vehicle_mode?: VehicleMode;
+  vehicle_mode_auto?: boolean;
+  two_man_mode?: boolean;
+  co_driver_id?: string;
+  co_driver_name?: string;
+  daily_inspection_done?: boolean;
+  alcohol_pre_checked?: boolean;
+  alcohol_post_checked?: boolean;
+  last_alcohol_mg_l?: number | null;
 }
 
 export interface DesktopFeatureFlags {
@@ -354,6 +416,9 @@ export interface AppConfig {
   ignition_power_mode?: "always_on" | "electric" | "engine";
   ignition_off_behavior?: "blackout" | "hide_window";
   ignition_shutdown_delay_sec?: number;
+  vehicle_mode?: VehicleMode;
+  vehicle_mode_auto?: boolean;
+  auto_empty_after_unload?: boolean;
   feature_flags: Record<string, boolean>;
 }
 

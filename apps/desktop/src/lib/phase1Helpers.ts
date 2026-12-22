@@ -1,0 +1,71 @@
+import type { VehicleMode, WorkType } from "../types/tachograph";
+
+export const DAILY_INSPECTION_ITEMS = [
+  "ブレーキの効き・エア圧",
+  "タイヤ溝・空気圧・損傷",
+  "灯火類・方向指示器・ハザード",
+  "エンジンオイル・冷却水量",
+  "ミラー・ガラス視界・ワイパー",
+  "非常信号用具・消火器",
+  "免許証・車検証・保険証携帯",
+  "乗務前アルコール検知確認",
+] as const;
+
+export const ALCOHOL_PASS_THRESHOLD_MG_L = 0.00;
+
+export function getUnloadedLabel(vehicleMode: VehicleMode = "truck"): string {
+  return vehicleMode === "bus" ? "回送" : "空車";
+}
+
+export function getLoadedStateLabel(
+  isLoaded: boolean,
+  vehicleMode: VehicleMode = "truck"
+): string {
+  return isLoaded ? "実車" : getUnloadedLabel(vehicleMode);
+}
+
+/**
+ * DTS-G1D / G1D3 動画08 実機非対称ルール:
+ * - 荷積（loading）終了時は自動で実車（is_loaded=true）へ切り替える
+ * - 荷卸（unloading）終了時は autoEmptyAfterUnload=true でない限り自動で空車にしない
+ */
+export function resolveLoadedStateOnWorkFinish(
+  finishedWorkType: WorkType,
+  currentIsLoaded: boolean,
+  autoEmptyAfterUnload = false
+): boolean {
+  if (finishedWorkType === "loading" || finishedWorkType === "bus_boarding") {
+    return true;
+  }
+  if (finishedWorkType === "unloading" && autoEmptyAfterUnload) {
+    return false;
+  }
+  return currentIsLoaded;
+}
+
+export function evaluateAlcoholCheck(mgL: number): {
+  mgL: number;
+  passed: boolean;
+  label: string;
+} {
+  const safe = Number.isFinite(mgL) && mgL >= 0 ? Math.round(mgL * 1000) / 1000 : 0;
+  const passed = safe <= ALCOHOL_PASS_THRESHOLD_MG_L;
+  return {
+    mgL: safe,
+    passed,
+    label: passed ? "異常なし (0.00 mg/L)" : `検知あり (${safe.toFixed(2)} mg/L)`,
+  };
+}
+
+export function formatCargoDetailSummary(input: {
+  orderNo?: string;
+  shipperName?: string;
+  quantity?: string;
+  tons?: string;
+}): string {
+  const parts: string[] = [];
+  if (input.shipperName?.trim()) parts.push(input.shipperName.trim());
+  if (input.orderNo?.trim()) parts.push(`オーダー:${input.orderNo.trim()}`);
+  parts.push(`${input.quantity?.trim() || "0"}個 / ${input.tons?.trim() || "0"}t`);
+  return parts.join(" ");
+}

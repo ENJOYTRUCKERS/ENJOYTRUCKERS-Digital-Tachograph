@@ -469,12 +469,97 @@ pub fn detect_installed_dlcs() -> DlcDetectionResult {
 pub fn write_plugin_ini_checked(plugin_dir: &Path, token: &str, port: u16) -> Result<(), String> {
     let ini_path = plugin_dir.join("enjoy_telemetry.ini");
     let effective_port = if port >= 1024 { port } else { 3001 };
-    let new_content = format!(
-        "[Settings]\nToken={}\nServerIP=127.0.0.1\nServerPort={}\n",
-        token, effective_port
-    );
-    fs::write(&ini_path, new_content)
+    let existing = fs::read_to_string(&ini_path).unwrap_or_default();
+    let merged = merge_plugin_ini_content(&existing, token, effective_port);
+    fs::write(&ini_path, merged)
         .map_err(|e| format!("{} の書き込みに失敗しました: {}", ini_path.display(), e))
+}
+
+fn merge_plugin_ini_content(existing: &str, token: &str, port: u16) -> String {
+    if existing.trim().is_empty() {
+        return format!(
+            "[Settings]\nToken={}\nServerIP=127.0.0.1\nServerPort={}\n",
+            token, port
+        );
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut in_settings = false;
+    let mut saw_settings = false;
+    let mut wrote_token = false;
+    let mut wrote_ip = false;
+    let mut wrote_port = false;
+
+    for raw_line in existing.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_settings {
+                if !wrote_token {
+                    out.push(format!("Token={}", token));
+                    wrote_token = true;
+                }
+                if !wrote_ip {
+                    out.push("ServerIP=127.0.0.1".to_string());
+                    wrote_ip = true;
+                }
+                if !wrote_port {
+                    out.push(format!("ServerPort={}", port));
+                    wrote_port = true;
+                }
+            }
+            in_settings = trimmed.eq_ignore_ascii_case("[Settings]");
+            if in_settings {
+                saw_settings = true;
+            }
+            out.push(raw_line.to_string());
+            continue;
+        }
+
+        if in_settings {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                let key_norm = k.trim().to_ascii_lowercase();
+                if key_norm == "token" {
+                    out.push(format!("Token={}", token));
+                    wrote_token = true;
+                    continue;
+                }
+                if key_norm == "serverip" {
+                    out.push("ServerIP=127.0.0.1".to_string());
+                    wrote_ip = true;
+                    continue;
+                }
+                if key_norm == "serverport" {
+                    out.push(format!("ServerPort={}", port));
+                    wrote_port = true;
+                    continue;
+                }
+            }
+        }
+        out.push(raw_line.to_string());
+    }
+
+    if in_settings {
+        if !wrote_token {
+            out.push(format!("Token={}", token));
+        }
+        if !wrote_ip {
+            out.push("ServerIP=127.0.0.1".to_string());
+        }
+        if !wrote_port {
+            out.push(format!("ServerPort={}", port));
+        }
+    } else if !saw_settings {
+        out.push("[Settings]".to_string());
+        out.push(format!("Token={}", token));
+        out.push("ServerIP=127.0.0.1".to_string());
+        out.push(format!("ServerPort={}", port));
+    }
+
+    let mut result = out.join("\n");
+    if !result.ends_with('\n') {
+        result.push('\n');
+    }
+    result
 }
 
 pub fn write_plugin_ini(plugin_dir: &Path, token: &str, port: u16) {
@@ -777,4 +862,37 @@ pub fn install_plugin_to_directory(
         .load(std::sync::atomic::Ordering::Relaxed);
     install_plugin_into_dir(&plugin_dir, &cfg.telemetry_token, port, dll_bytes.as_deref())?;
     Ok(build_diagnostics_report(&app, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_plugin_ini_preserves_existing_keys_and_sections() {
+        let existing = "\
+# Custom comment
+[Settings]
+Token=OLD_TOKEN
+ServerIP=127.0.0.1
+ServerPort=3001
+InGameDx11=1
+PortalHost=portal.truckers.jp
+PortalPort=443
+
+[Advanced]
+CustomFlag=true
+";
+        let merged = merge_plugin_ini_content(existing, "NEW_TOKEN", 39105);
+        assert!(merged.contains("# Custom comment"));
+        assert!(merged.contains("Token=NEW_TOKEN"));
+        assert!(merged.contains("ServerIP=127.0.0.1"));
+        assert!(merged.contains("ServerPort=39105"));
+        assert!(merged.contains("InGameDx11=1"));
+        assert!(merged.contains("PortalHost=portal.truckers.jp"));
+        assert!(merged.contains("PortalPort=443"));
+        assert!(merged.contains("[Advanced]\nCustomFlag=true"));
+        assert!(!merged.contains("OLD_TOKEN"));
+        assert!(!merged.contains("ServerPort=3001"));
+    }
 }

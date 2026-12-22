@@ -39,6 +39,7 @@ import {
   DEFAULT_FEATURE_FLAGS,
   type AppConfig,
   type AutoUpdaterStatus,
+  type CargoDetailInput,
   type CitySyncSummary,
   type CompanionInfo,
   type DesktopFeatureFlags,
@@ -53,16 +54,19 @@ import {
   type MonitorInfo,
   type OverlayState,
   type RoadType,
+  type SafetyAlertEvent,
   type SessionUploadSummary,
   type SmartWorkProposal,
   type SystemDiagnosticsReport,
   type TachographMessageItem,
   type TelemetryData,
   type TelemetryPortStatus,
+  type VehicleMode,
   type WindowDisplayConfig,
   type WorkState,
   type WorkType,
 } from "./types/tachograph";
+import { resolveLoadedStateOnWorkFinish } from "./lib/phase1Helpers";
 import { ActiveWorkView } from "./views/ActiveWorkView";
 import { AcademyExamView } from "./views/AcademyExamView";
 import { ContactView } from "./views/ContactView";
@@ -292,6 +296,15 @@ const INITIAL_WORK_STATE: WorkState = {
   distance_driven_km: 0,
   work_status_label: "業務終了",
   pending_queue_count: 0,
+  vehicle_mode: "truck",
+  vehicle_mode_auto: true,
+  two_man_mode: false,
+  co_driver_id: "",
+  co_driver_name: "",
+  daily_inspection_done: false,
+  alcohol_pre_checked: false,
+  alcohol_post_checked: false,
+  last_alcohol_mg_l: null,
 };
 
 const ROAD_CYCLE: RoadType[] = ["city", "local", "highway", "private"];
@@ -387,6 +400,7 @@ function App() {
   const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C">("A");
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceCabDsp, setVoiceCabDsp] = useState(false);
+  const [autoEmptyAfterUnload, setAutoEmptyAfterUnload] = useState(false);
   const [featureFlags, setFeatureFlags] = useState<DesktopFeatureFlags>(
     DEFAULT_FEATURE_FLAGS
   );
@@ -1119,6 +1133,7 @@ function App() {
         }
         setVoiceEnabled(cfg.voice_enabled ?? true);
         setVoiceCabDsp(cfg.voice_extra_cab_eq ?? false);
+        setAutoEmptyAfterUnload(cfg.auto_empty_after_unload ?? false);
         if (cfg.in_cab) {
           setInCabConfig(cfg.in_cab);
         }
@@ -1451,6 +1466,37 @@ function App() {
       }
     );
 
+    const unlistenSafetyAlert = listen<SafetyAlertEvent>(
+      "tachograph_safety_alert",
+      (event) => {
+        const alert = event.payload;
+        playDtsChime(
+          alert.severity === "critical" ? "critical" : "warning",
+          voiceEnabledRef.current
+        );
+        if (voiceEnabledRef.current && alert.message) {
+          speakJapanese(alert.message, false);
+        }
+      }
+    );
+
+    const unlistenFine = listen<{ offence?: string; amount?: number }>(
+      "tachograph_fine",
+      () => {
+        playDtsChime("warning", voiceEnabledRef.current);
+      }
+    );
+
+    const unlistenSoftReset = listen<WorkState>("unit_soft_reset", (event) => {
+      setWorkState(event.payload);
+      setCurrentView("splash");
+      setTimeout(() => {
+        setCurrentView(
+          event.payload.status === "Idle" ? "pre_departure" : "work_menu"
+        );
+      }, 900);
+    });
+
     const unlistenReset = listen("reset_view", () => {
       if (isTraineeOnlyRef.current) {
         setCurrentView("academy_exam");
@@ -1479,6 +1525,9 @@ function App() {
       unlistenCompanionWork.then((f) => f());
       unlistenCompanionSos.then((f) => f());
       unlistenUploaded.then((f) => f());
+      unlistenSafetyAlert.then((f) => f());
+      unlistenFine.then((f) => f());
+      unlistenSoftReset.then((f) => f());
       unlistenReset.then((f) => f());
     };
   }, [isDesktopTauri, fetchProfileWithToken, telemetryToken]);
@@ -2244,7 +2293,7 @@ function App() {
       });
       setWorkState(ws);
       setActiveWorkDisplayLabel(displayLabel || ws.work_status_label || "");
-      if (wt === "driving") {
+      if (wt === "driving" || wt === "bus_deadhead") {
         playDtsChime("confirm", voiceEnabledRef.current);
         setCurrentView("driving");
       } else {
@@ -2257,9 +2306,13 @@ function App() {
           playDtsPhrase("work_refuel", voiceEnabledRef.current);
         } else if (wt === "rest") {
           playDtsPhrase("work_rest", voiceEnabledRef.current);
-        } else if (wt === "wait" && displayLabel.includes("洗車")) {
+        } else if (wt === "wash" || (wt === "wait" && displayLabel.includes("洗車"))) {
           playDtsPhrase("work_wash", voiceEnabledRef.current);
-        } else if (wt === "wait") {
+        } else if (
+          wt === "wait" ||
+          wt === "bus_passenger_wait" ||
+          wt === "bus_sightseeing_wait"
+        ) {
           playDtsPhrase("work_wait", voiceEnabledRef.current);
         }
         setCurrentView("active_work");
@@ -2271,11 +2324,18 @@ function App() {
 
   const handleFinishActiveWork = async () => {
     try {
-      const wasLoading = workStateRef.current.work_type === "loading";
+      const finishedType = workStateRef.current.work_type;
+      const currentLoaded = workStateRef.current.is_loaded;
       setAlarmTargetMs(null);
       setAlarmMinutesRemaining(null);
-      if (wasLoading && !workStateRef.current.is_loaded) {
-        await invoke<WorkState>("set_loaded_state", { isLoaded: true });
+      // 動画08 非対称ルール: 荷積終了は自動で実車、荷卸終了は設定がONでない限り手動空車
+      const nextLoaded = resolveLoadedStateOnWorkFinish(
+        finishedType,
+        currentLoaded,
+        autoEmptyAfterUnload
+      );
+      if (nextLoaded !== currentLoaded) {
+        await invoke<WorkState>("set_loaded_state", { isLoaded: nextLoaded });
       }
       const ws = await invoke<WorkState>("set_detailed_work_type", {
         workType: "driving",
@@ -2285,6 +2345,112 @@ function App() {
       playDtsChime("confirm", voiceEnabledRef.current);
       const movingNow = Math.abs(telemetry.speed || 0) > 5;
       setCurrentView(movingNow ? "driving" : "work_menu");
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSaveFuelEntry = async (
+    stationType: string,
+    liters: number,
+    oilChecked: boolean
+  ) => {
+    try {
+      await invoke("record_fuel_entry", { stationType, liters, oilChecked });
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSaveCargoDetail = async (detail: CargoDetailInput) => {
+    try {
+      await invoke("record_cargo_detail", {
+        cargoCode: detail.cargoCode,
+        cargoName: detail.cargoName,
+        quantity: detail.quantity ?? null,
+        weightTons: detail.weightTons ?? null,
+        shipperCode: detail.shipperCode ?? null,
+        orderNo: detail.orderNo ?? null,
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleCompleteDailyInspection = async (items: string[]) => {
+    try {
+      const ws = await invoke<WorkState>("record_daily_inspection", { items });
+      setWorkState(ws);
+      playDtsChime("confirm", voiceEnabledRef.current);
+      playDtsPhrase("setting_saved", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSetCoDriver = async (
+    enabled: boolean,
+    coDriverId: string,
+    coDriverName: string
+  ) => {
+    try {
+      const ws = await invoke<WorkState>("set_co_driver", {
+        enabled,
+        coDriverId,
+        coDriverName,
+      });
+      setWorkState(ws);
+      playDtsChime("confirm", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleRecordAlcoholCheck = async (
+    timing: string,
+    mgL: number,
+    passed: boolean
+  ) => {
+    try {
+      const ws = await invoke<WorkState>("record_alcohol_check", {
+        timing,
+        mgL,
+        passed,
+        deviceName: "virtual",
+      });
+      setWorkState(ws);
+      playDtsChime(passed ? "confirm" : "critical", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleChangeVehicleMode = async (
+    mode: VehicleMode,
+    autoDetect: boolean
+  ) => {
+    try {
+      const ws = await invoke<WorkState>("set_vehicle_mode", {
+        mode,
+        autoDetect,
+      });
+      setWorkState(ws);
+      playDtsChime("beep", voiceEnabledRef.current);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  // DTS-G1D / G1D3 動画11: 本体リセット（稼働中状態・WALを保持したまま再起動）
+  const handleSoftResetUnit = async () => {
+    try {
+      playDtsPhrase("card_cover", voiceEnabledRef.current);
+      const ws = await invoke<WorkState>("soft_reset_unit");
+      setWorkState(ws);
+      setCurrentView("splash");
+      setTimeout(() => {
+        setCurrentView(ws.status === "Idle" ? "pre_departure" : "work_menu");
+      }, 900);
     } catch (e) {
       console.error(e);
     }
@@ -3149,9 +3315,21 @@ function App() {
           loginName={loginName}
           citySyncResult={citySyncResult}
           activeDispatchCount={activeDispatchCount}
+          vehicleMode={workState.vehicle_mode || "truck"}
+          vehicleModeAuto={workState.vehicle_mode_auto ?? true}
+          dailyInspectionDone={Boolean(workState.daily_inspection_done)}
+          twoManMode={Boolean(workState.two_man_mode)}
+          coDriverId={workState.co_driver_id || ""}
+          coDriverName={workState.co_driver_name || ""}
+          alcoholPreChecked={Boolean(workState.alcohol_pre_checked)}
+          lastAlcoholMgL={workState.last_alcohol_mg_l ?? null}
           onDepart={handleDepart}
           onBackToLogin={() => navigateTo("login")}
           onNavigate={navigateTo}
+          onChangeVehicleMode={handleChangeVehicleMode}
+          onCompleteDailyInspection={handleCompleteDailyInspection}
+          onSetCoDriver={handleSetCoDriver}
+          onRecordAlcoholCheck={handleRecordAlcoholCheck}
         />
       )}
 
@@ -3176,6 +3354,7 @@ function App() {
       {currentView === "work_menu" && (
         <WorkMenuView
           canSyncCities={canSyncCities}
+          vehicleMode={workState.vehicle_mode || "truck"}
           onSelectWorkType={handleSelectWorkType}
           onNavigate={navigateTo}
           onOpenDrivingPattern={(p) => {
@@ -3192,6 +3371,7 @@ function App() {
             playDtsChime("beep", voiceEnabledRef.current);
           }}
           onTriggerSos={handleToggleSos}
+          onSoftResetUnit={handleSoftResetUnit}
         />
       )}
 
@@ -3200,6 +3380,7 @@ function App() {
           workState={workState}
           telemetry={telemetry}
           displayLabel={activeWorkDisplayLabel}
+          vehicleMode={workState.vehicle_mode || "truck"}
           alarmMinutesRemaining={alarmMinutesRemaining}
           onSetAlarmMinutes={handleSetAlarmMinutes}
           onToggleLoaded={handleToggleLoaded}
@@ -3211,6 +3392,9 @@ function App() {
           onNavigate={navigateTo}
           onSpeakPhrase={(id) => playDtsPhrase(id, voiceEnabledRef.current)}
           onPlayBeep={() => playDtsChime("beep", voiceEnabledRef.current)}
+          onSaveFuelEntry={handleSaveFuelEntry}
+          onSaveCargoDetail={handleSaveCargoDetail}
+          onRecordAlcoholCheck={handleRecordAlcoholCheck}
         />
       )}
 
@@ -3259,6 +3443,9 @@ function App() {
       {currentView === "return_garage" && (
         <ReturnGarageView
           workState={workState}
+          vehicleMode={workState.vehicle_mode || "truck"}
+          alcoholPostChecked={Boolean(workState.alcohol_post_checked)}
+          lastAlcoholMgL={workState.last_alcohol_mg_l ?? null}
           aiReviewEnabled={featureFlags.feat_ai_review}
           aiReviewText={aiReviewText}
           isRequestingAiReview={isRequestingAiReview}
@@ -3266,6 +3453,7 @@ function App() {
           lastFinishedSummary={lastFinishedSummary}
           onConfirmReturnGarage={handleConfirmReturnGarage}
           onRequestAiReview={() => handleRequestAiReview()}
+          onRecordAlcoholCheck={handleRecordAlcoholCheck}
           onBack={navigateBack}
           onNavigate={navigateTo}
         />

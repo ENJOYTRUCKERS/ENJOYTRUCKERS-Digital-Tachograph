@@ -1,10 +1,14 @@
-import React from "react";
-import { Home } from "lucide-react";
+import React, { useState } from "react";
+import { Home, ShieldCheck } from "lucide-react";
 import { formatHm } from "../components/shell/BottomTelemetryBar";
-import type { DtsViewId, RoadType, WorkState } from "../types/tachograph";
+import { evaluateAlcoholCheck, getLoadedStateLabel } from "../lib/phase1Helpers";
+import type { DtsViewId, RoadType, VehicleMode, WorkState } from "../types/tachograph";
 
 interface ReturnGarageViewProps {
   workState: WorkState;
+  vehicleMode?: VehicleMode;
+  alcoholPostChecked?: boolean;
+  lastAlcoholMgL?: number | null;
   aiReviewEnabled: boolean;
   aiReviewText: string | null;
   isRequestingAiReview: boolean;
@@ -19,6 +23,7 @@ interface ReturnGarageViewProps {
   } | null;
   onConfirmReturnGarage: () => void;
   onRequestAiReview: () => void;
+  onRecordAlcoholCheck?: (timing: string, mgL: number, passed: boolean) => void;
   onBack: () => void;
   onNavigate: (view: DtsViewId) => void;
 }
@@ -32,6 +37,9 @@ const ROAD_LABELS: Record<RoadType, string> = {
 
 export const ReturnGarageView: React.FC<ReturnGarageViewProps> = ({
   workState,
+  vehicleMode = "truck",
+  alcoholPostChecked = false,
+  lastAlcoholMgL = null,
   aiReviewEnabled,
   aiReviewText,
   isRequestingAiReview,
@@ -39,9 +47,12 @@ export const ReturnGarageView: React.FC<ReturnGarageViewProps> = ({
   lastFinishedSummary,
   onConfirmReturnGarage,
   onRequestAiReview,
+  onRecordAlcoholCheck,
   onBack,
   onNavigate,
 }) => {
+  const [showAlcoholModal, setShowAlcoholModal] = useState(false);
+  const [alcoholInput, setAlcoholInput] = useState("0.00");
   const summary = lastFinishedSummary || {
     distanceKm: workState.distance_driven_km,
     gScore: workState.g_score,
@@ -67,7 +78,7 @@ export const ReturnGarageView: React.FC<ReturnGarageViewProps> = ({
         </span>
         <span className="text-xs font-bold">
           {ROAD_LABELS[workState.road_type] || "一般道"} /{" "}
-          {workState.is_loaded ? "実車" : "空車"}
+          {getLoadedStateLabel(workState.is_loaded, vehicleMode)}
         </span>
       </div>
 
@@ -144,13 +155,32 @@ export const ReturnGarageView: React.FC<ReturnGarageViewProps> = ({
       <div className="bg-[#222436] px-3 py-2 border-t border-[#32344a] flex items-center justify-between shrink-0">
         {!isCompleted ? (
           <>
-            <button
-              type="button"
-              onClick={onBack}
-              className="bg-[#525074] hover:bg-[#62608a] text-white h-10 px-6 text-sm font-bold rounded-[2px]"
-            >
-              戻る
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onBack}
+                className="bg-[#525074] hover:bg-[#62608a] text-white h-10 px-6 text-sm font-bold rounded-[2px]"
+              >
+                戻る
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAlcoholInput("0.00");
+                  setShowAlcoholModal(true);
+                }}
+                className={`h-10 px-4 text-xs font-bold rounded-[2px] flex items-center gap-1.5 border ${
+                  alcoholPostChecked
+                    ? "bg-emerald-900/70 border-emerald-500 text-emerald-200"
+                    : "bg-[#3a3e5c] border-[#585f8a] text-amber-300 hover:bg-[#464b6e]"
+                }`}
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {alcoholPostChecked
+                  ? `帰庫ALC済 (${(lastAlcoholMgL ?? 0).toFixed(2)})`
+                  : "帰庫後アルコール"}
+              </button>
+            </div>
             <button
               type="button"
               onClick={onConfirmReturnGarage}
@@ -179,6 +209,50 @@ export const ReturnGarageView: React.FC<ReturnGarageViewProps> = ({
           </>
         )}
       </div>
+
+      {showAlcoholModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+          <div className="bg-[#121626] border border-[#3fa7da] rounded p-4 w-full max-w-sm space-y-3">
+            <div className="flex items-center gap-2 text-[#64c4ed] font-bold text-sm">
+              <ShieldCheck className="w-4 h-4" />
+              <span>帰庫後アルコール測定（エンジン停止前）</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={alcoholInput}
+                onChange={(e) => setAlcoholInput(e.target.value)}
+                className="flex-1 bg-white text-black h-9 px-3 font-bold tabular-nums rounded-[2px]"
+              />
+              <span className="text-xs font-bold text-white">mg/L</span>
+            </div>
+            <div className="flex items-center justify-between pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAlcoholModal(false)}
+                className="bg-[#525074] text-white h-8 px-4 text-xs font-bold rounded-[2px]"
+              >
+                戻る
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const res = evaluateAlcoholCheck(
+                    Number.parseFloat(alcoholInput)
+                  );
+                  onRecordAlcoholCheck?.("post_return", res.mgL, res.passed);
+                  setShowAlcoholModal(false);
+                }}
+                className="bg-gradient-to-b from-[#55b9ea] to-[#3999cb] text-white h-8 px-6 text-xs font-bold rounded-[2px]"
+              >
+                測定記録
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
