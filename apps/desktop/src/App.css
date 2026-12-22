@@ -7,9 +7,11 @@
   src: url('https://cdn.jsdelivr.net/gh/keshikan/DSEG/fonts/DSEG7-Classic/DSEG7Classic-Regular.woff2') format('woff2');
 }
 
-body {
+html,
+body,
+#root {
   margin: 0;
-  background-color: #000;
+  background-color: transparent;
   color: #fff;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   overflow: hidden;

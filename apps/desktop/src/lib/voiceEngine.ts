@@ -33,13 +33,37 @@ let audioCtx: AudioContext | null = null;
 let engineConfig: VoiceEngineConfig = {
   portalUrl: "https://portal.truckers.jp",
   telemetryToken: "",
-  cabDspEnabled: true,
+  cabDspEnabled: false,
 };
 
 const bufferCache = new Map<string, AudioBuffer>();
 let currentSource: AudioBufferSourceNode | null = null;
+let currentHtmlAudio: HTMLAudioElement | null = null;
+let pendingBootPrompt = false;
 let speechQueue: Promise<void> = Promise.resolve();
 let activeRunToken = 0;
+
+export function getVoiceEngineConfig(): Readonly<VoiceEngineConfig> {
+  return engineConfig;
+}
+
+export async function unlockVoiceAudio(): Promise<boolean> {
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === "suspended") {
+    try {
+      await ctx.resume();
+    } catch {
+      return false;
+    }
+  }
+  const unlocked = ctx.state === "running";
+  if (unlocked && pendingBootPrompt) {
+    pendingBootPrompt = false;
+    void playDtsPhrase("boot_prompt", true, { interrupt: true });
+  }
+  return unlocked;
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -115,6 +139,15 @@ function stopActiveSpeech(): void {
     }
     currentSource = null;
   }
+  if (currentHtmlAudio) {
+    try {
+      currentHtmlAudio.pause();
+      currentHtmlAudio.currentTime = 0;
+    } catch {
+      // Ignore
+    }
+    currentHtmlAudio = null;
+  }
   if (typeof window !== "undefined" && "speechSynthesis" in window) {
     try {
       window.speechSynthesis.cancel();
@@ -124,10 +157,23 @@ function stopActiveSpeech(): void {
   }
 }
 
-function playBuffer(ctx: AudioContext, buf: AudioBuffer, runToken: number): Promise<void> {
+async function playBuffer(ctx: AudioContext, buf: AudioBuffer, runToken: number): Promise<boolean> {
+  if (runToken !== activeRunToken) {
+    return true;
+  }
+  if (ctx.state === "suspended") {
+    try {
+      await ctx.resume();
+    } catch {
+      return false;
+    }
+  }
+  if (ctx.state !== "running") {
+    return false;
+  }
   return new Promise((resolve) => {
     if (runToken !== activeRunToken) {
-      resolve();
+      resolve(true);
       return;
     }
     const src = ctx.createBufferSource();
@@ -136,13 +182,41 @@ function playBuffer(ctx: AudioContext, buf: AudioBuffer, runToken: number): Prom
     currentSource = src;
     src.onended = () => {
       if (currentSource === src) currentSource = null;
-      resolve();
+      resolve(true);
     };
     try {
       src.start();
     } catch {
       if (currentSource === src) currentSource = null;
-      resolve();
+      resolve(false);
+    }
+  });
+}
+
+function playHtmlAudio(src: string, runToken: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (runToken !== activeRunToken || typeof Audio === "undefined") {
+      resolve(false);
+      return;
+    }
+    try {
+      const audio = new Audio(src);
+      audio.preload = "auto";
+      currentHtmlAudio = audio;
+      const done = (ok: boolean) => {
+        if (currentHtmlAudio === audio) currentHtmlAudio = null;
+        audio.onended = null;
+        audio.onerror = null;
+        resolve(ok);
+      };
+      audio.onended = () => done(true);
+      audio.onerror = () => done(false);
+      const p = audio.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => done(false));
+      }
+    } catch {
+      resolve(false);
     }
   });
 }
@@ -260,14 +334,22 @@ export function playDtsPhrase(
       if (ctx) {
         const buf = await loadBundledBuffer(phraseId);
         if (buf) {
-          await playBuffer(ctx, buf, runToken);
-          return;
+          const played = await playBuffer(ctx, buf, runToken);
+          if (played) {
+            if (phraseId === "boot_prompt") pendingBootPrompt = false;
+            return;
+          }
         }
       }
     } catch {
-      // Fallback below
+      // Retry via HTMLAudioElement below (never fall back to OS speechSynthesis for bundled phrases)
     }
-    await fallbackSpeak(entry.text, runToken);
+    const playedHtml = await playHtmlAudio(entry.audioPath, runToken);
+    if (playedHtml) {
+      if (phraseId === "boot_prompt") pendingBootPrompt = false;
+    } else if (phraseId === "boot_prompt") {
+      pendingBootPrompt = true;
+    }
   }, opts);
 }
 

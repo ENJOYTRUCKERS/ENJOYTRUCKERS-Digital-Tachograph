@@ -97,7 +97,7 @@ pub struct InCabProfile {
     pub dimmer_enabled: bool,
     #[serde(default = "default_cabin_shake_strength")]
     pub cabin_shake_strength: f64,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hide_on_pause: bool,
 }
 
@@ -118,7 +118,7 @@ impl Default for InCabProfile {
             bezel_enabled: true,
             dimmer_enabled: true,
             cabin_shake_strength: 0.35,
-            hide_on_pause: true,
+            hide_on_pause: false,
         }
     }
 }
@@ -581,7 +581,7 @@ pub struct AppConfig {
     pub overlay_opacity: f64,
     #[serde(default = "default_true")]
     pub voice_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub voice_cab_dsp: bool,
     #[serde(default)]
     pub lan_companion_enabled: bool,
@@ -615,7 +615,7 @@ impl Default for AppConfig {
             driving_view_pattern: "A".to_string(),
             overlay_opacity: 0.92,
             voice_enabled: true,
-            voice_cab_dsp: true,
+            voice_cab_dsp: false,
             lan_companion_enabled: false,
             preferred_telemetry_port: default_telemetry_port(),
             preferred_companion_port: default_companion_port(),

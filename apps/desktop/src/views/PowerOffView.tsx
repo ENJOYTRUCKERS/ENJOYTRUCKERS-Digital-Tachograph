@@ -3,6 +3,9 @@ import { Power } from "lucide-react";
 
 interface PowerOffViewProps {
   ignitionMode: "electric" | "engine";
+  isGameConnected?: boolean;
+  electricEnabled?: boolean;
+  engineEnabled?: boolean;
   onManualPowerOn: () => void;
 }
 
@@ -12,6 +15,9 @@ interface PowerOffViewProps {
  */
 export const PowerOffView: React.FC<PowerOffViewProps> = ({
   ignitionMode,
+  isGameConnected,
+  electricEnabled,
+  engineEnabled,
   onManualPowerOn,
 }) => {
   const [showControls, setShowControls] = useState(false);
@@ -32,7 +38,7 @@ export const PowerOffView: React.FC<PowerOffViewProps> = ({
       aria-label="デジタコ電源待機中"
     >
       <div
-        className={`mb-6 px-4 py-2.5 rounded-xl bg-[#121217]/90 border border-white/10 backdrop-blur-md flex items-center gap-3 text-xs text-zinc-300 transition-opacity duration-200 motion-reduce:transition-none ${
+        className={`mb-6 px-4 py-2.5 rounded-xl bg-[#121217]/90 border border-white/10 backdrop-blur-md flex flex-wrap items-center justify-center gap-3 text-xs text-zinc-300 transition-opacity duration-200 motion-reduce:transition-none ${
           showControls ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
         }`}
       >
@@ -41,6 +47,19 @@ export const PowerOffView: React.FC<PowerOffViewProps> = ({
             ? "電源待機中（ACC電源ON待ち）"
             : "電源待機中（エンジン始動待ち）"}
         </span>
+        {typeof isGameConnected === "boolean" && (
+          <span className="inline-flex items-center gap-2 font-mono text-[10px] px-2 py-0.5 rounded bg-black/50 border border-white/10">
+            <span className={isGameConnected ? "text-emerald-400" : "text-zinc-500"}>
+              ゲーム:{isGameConnected ? "接続中" : "未接続"}
+            </span>
+            <span className={electricEnabled ? "text-emerald-400" : "text-zinc-500"}>
+              ACC:{electricEnabled ? "ON" : "OFF"}
+            </span>
+            <span className={engineEnabled ? "text-emerald-400" : "text-zinc-500"}>
+              ENG:{engineEnabled ? "ON" : "OFF"}
+            </span>
+          </span>
+        )}
         <button
           type="button"
           onClick={(e) => {

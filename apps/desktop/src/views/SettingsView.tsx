@@ -712,6 +712,12 @@ interface SettingsViewProps {
   ignitionPowerMode?: "always_on" | "electric" | "engine";
   ignitionOffBehavior?: "blackout" | "hide_window";
   ignitionShutdownDelaySec?: number;
+  isGameConnected?: boolean;
+  electricEnabled?: boolean;
+  engineEnabled?: boolean;
+  manualPowerOverride?: boolean;
+  onResumeAutoIgnition?: () => void;
+  onTestVoicePhrase?: (id: "depart" | "return_confirm") => void;
   onEnterAcademyTestMode?: () => void;
   onToggleSmartAuto: (enabled: boolean) => void;
   onToggleVoice: (enabled: boolean) => void;
@@ -761,7 +767,7 @@ const FLAG_LABELS: { key: keyof DesktopFeatureFlags; label: string }[] = [
 export const SettingsView: React.FC<SettingsViewProps> = ({
   smartAutoMode,
   voiceEnabled,
-  voiceCabDspEnabled = true,
+  voiceCabDspEnabled = false,
   drivingPattern,
   overlayState,
   companionInfo,
@@ -777,6 +783,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   ignitionPowerMode = "always_on",
   ignitionOffBehavior = "blackout",
   ignitionShutdownDelaySec = 5,
+  isGameConnected,
+  electricEnabled,
+  engineEnabled,
+  manualPowerOverride = false,
+  onResumeAutoIgnition,
+  onTestVoicePhrase,
   onEnterAcademyTestMode,
   onToggleSmartAuto,
   onToggleVoice,
@@ -870,7 +882,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
             <div className="flex items-center justify-between">
-              <span>車載スピーカー強調 EQ</span>
+              <span>車載スピーカー強調 EQ（OFF=試聴基準）</span>
               <button
                 type="button"
                 disabled={!onToggleVoiceCabDsp}
@@ -884,6 +896,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {voiceCabDspEnabled ? "ON" : "OFF"}
               </button>
             </div>
+            {onTestVoicePhrase && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-zinc-400">同梱音声テスト</span>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onTestVoicePhrase("depart")}
+                    className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-100 text-[10px] font-bold rounded-[2px]"
+                  >
+                    試聴: 出庫
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onTestVoicePhrase("return_confirm")}
+                    className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-100 text-[10px] font-bold rounded-[2px]"
+                  >
+                    試聴: 帰庫確認
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <span>標準走行画面</span>
               <div className="flex gap-1">
@@ -1028,10 +1061,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {onChangeIgnitionSettings && (
               <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-                <div className="flex items-center gap-1.5 font-bold text-[#64c4ed] border-b border-[#2a2e45] pb-1">
-                  <Power className="w-3.5 h-3.5" />
-                  <span>エンジン始動（電源投入）連動</span>
+                <div className="flex items-center justify-between font-bold text-[#64c4ed] border-b border-[#2a2e45] pb-1">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Power className="w-3.5 h-3.5" />
+                    <span>エンジン始動（電源投入）連動</span>
+                  </span>
+                  {typeof isGameConnected === "boolean" && (
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[9px] font-normal">
+                      <span className={isGameConnected ? "text-[#4ee05c]" : "text-zinc-500"}>
+                        {isGameConnected ? "接続中" : "未接続"}
+                      </span>
+                      <span className={electricEnabled ? "text-[#4ee05c]" : "text-zinc-500"}>
+                        ACC:{electricEnabled ? "ON" : "OFF"}
+                      </span>
+                      <span className={engineEnabled ? "text-[#4ee05c]" : "text-zinc-500"}>
+                        ENG:{engineEnabled ? "ON" : "OFF"}
+                      </span>
+                    </span>
+                  )}
                 </div>
+                {manualPowerOverride && onResumeAutoIgnition && (
+                  <button
+                    type="button"
+                    onClick={onResumeAutoIgnition}
+                    className="w-full py-1 px-2 text-[10px] font-bold bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 rounded-[2px]"
+                  >
+                    手動電源ON中（クリックで連動監視へ戻す）
+                  </button>
+                )}
                 <div className="flex flex-wrap gap-1">
                   {(
                     [
@@ -1210,7 +1267,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </label>
             </div>
             <p className="text-[10px] text-zinc-400 leading-snug">
-              枠なし全画面 ETS2/ATS の純正ナビ位置へ立体配置し、車種ごとに自動記憶します。キーを none にすると無効化できます。
+              有効化するとモニター全体へ枠なし透過オーバーレイとして展開され、自動で配置調整が開きます（車種ごとに自動記憶・キーを none にすると無効化）。
+            </p>
+            <p className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-400/30 px-2 py-1 rounded-[2px] leading-snug">
+              重要: ETS2 / ATS 側のグラフィック設定で「フルスクリーン」を OFF（枠なしウィンドウ）にしてください。Windows 仕様上、排他フルスクリーン上には重ねられません。
             </p>
           </div>
         )}

@@ -8,6 +8,7 @@ interface DtsShellProps {
   inCabEnabled?: boolean;
   inCabVisible?: boolean;
   inCabPlacementMode?: boolean;
+  inCabPoweredOff?: boolean;
   inCabProfile?: InCabProfile;
   telemetry?: TelemetryData;
   shutdownCountdownSec?: number | null;
@@ -23,6 +24,7 @@ export const DtsShell: React.FC<DtsShellProps> = ({
   inCabEnabled = false,
   inCabVisible = true,
   inCabPlacementMode = false,
+  inCabPoweredOff = false,
   inCabProfile,
   telemetry,
   shutdownCountdownSec = null,
@@ -41,6 +43,7 @@ export const DtsShell: React.FC<DtsShellProps> = ({
       !inCabPlacementMode &&
       Boolean(telemetry?.paused);
     const shouldShow = inCabVisible && !pausedHide;
+    const isCardInteractive = shouldShow && !inCabPoweredOff;
     const tx = computeInCabStyle(inCabProfile, telemetry ?? {}, {
       width: inCabProfile.width,
       height: inCabProfile.height,
@@ -56,7 +59,7 @@ export const DtsShell: React.FC<DtsShellProps> = ({
             width: inCabProfile.width,
             height: inCabProfile.height,
             opacity: shouldShow ? tx.opacity : 0,
-            pointerEvents: shouldShow ? "auto" : "none",
+            pointerEvents: isCardInteractive ? "auto" : "none",
             transform: tx.transform,
             transformOrigin: tx.transformOrigin,
             filter: tx.filter,
@@ -67,6 +70,9 @@ export const DtsShell: React.FC<DtsShellProps> = ({
               : ""
           } ${isSos ? "ring-2 ring-inset ring-red-600" : ""}`}
         >
+          {inCabPoweredOff && (
+            <div className="absolute inset-0 z-50 bg-black pointer-events-none" aria-hidden="true" />
+          )}
           {topBar}
           <div className="flex-1 flex min-h-0 overflow-hidden">
             <div className="flex-1 flex flex-col min-w-0 overflow-hidden">

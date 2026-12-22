@@ -141,5 +141,15 @@ describe("powerStateMachine", () => {
         manualOverride: true,
       }).next.state
     ).toBe("on");
+
+    expect(
+      stepPowerState(off, {
+        ...common,
+        hasTelemetryToken: true,
+        isTraineeOrTestMode: false,
+        isSettingsOpen: true,
+        manualOverride: false,
+      }).next.state
+    ).toBe("on");
   });
 });
