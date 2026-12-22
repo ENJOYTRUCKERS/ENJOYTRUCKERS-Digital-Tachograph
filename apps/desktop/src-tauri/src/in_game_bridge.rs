@@ -37,7 +37,9 @@ pub struct SharedFrameHeader {
     pub touch_mode: u32,
     pub nav_cycle_seq: u32,
     pub extra_reset_seq: u32,
-    pub reserved: [u32; 8],
+    pub om_hook_hits: u32,
+    pub nav_draw_count: u32,
+    pub reserved: [u32; 6],
 }
 
 #[repr(C)]
@@ -71,6 +73,11 @@ pub struct InGameRenderStatus {
     pub extra_visible: bool,
     pub placement_mode: bool,
     pub touch_mode: bool,
+    pub om_hook_hits: u32,
+    pub nav_draw_count: u32,
+    pub frames_sent: u32,
+    pub window_minimized: bool,
+    pub bridge_error: Option<String>,
 }
 
 impl Default for InGameRenderStatus {
@@ -86,6 +93,11 @@ impl Default for InGameRenderStatus {
             extra_visible: false,
             placement_mode: false,
             touch_mode: false,
+            om_hook_hits: 0,
+            nav_draw_count: 0,
+            frames_sent: 0,
+            window_minimized: false,
+            bridge_error: None,
         }
     }
 }
@@ -241,6 +253,30 @@ pub fn spawn_in_game_bridge_loop(
             bmi_colors: [u32; 1],
         }
 
+        #[repr(C)]
+        struct SecurityDescriptor([u64; 8]);
+
+        #[repr(C)]
+        struct SecurityAttributes {
+            n_length: u32,
+            lp_security_descriptor: *mut c_void,
+            b_inherit_handle: i32,
+        }
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn InitializeSecurityDescriptor(
+                p_security_descriptor: *mut c_void,
+                dw_revision: u32,
+            ) -> i32;
+            fn SetSecurityDescriptorDacl(
+                p_security_descriptor: *mut c_void,
+                b_dacl_present: i32,
+                p_dacl: *mut c_void,
+                b_dacl_defaulted: i32,
+            ) -> i32;
+        }
+
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateFileMappingW(
@@ -258,12 +294,15 @@ pub fn spawn_in_game_bridge_loop(
                 dwFileOffsetLow: u32,
                 dwNumberOfBytesToMap: usize,
             ) -> *mut c_void;
+            fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+            fn CloseHandle(hObject: *mut c_void) -> i32;
             fn GetTickCount64() -> u64;
         }
 
         #[link(name = "user32")]
         extern "system" {
             fn GetClientRect(hWnd: *mut c_void, lpRect: *mut Rect) -> i32;
+            fn IsIconic(hWnd: *mut c_void) -> i32;
             fn GetDC(hWnd: *mut c_void) -> *mut c_void;
             fn ReleaseDC(hWnd: *mut c_void, hDC: *mut c_void) -> i32;
             fn PrintWindow(hWnd: *mut c_void, hdcBlt: *mut c_void, nFlags: u32) -> i32;
@@ -303,34 +342,245 @@ pub fn spawn_in_game_bridge_loop(
         const INVALID_HANDLE_VALUE: isize = -1;
         const PAGE_READWRITE: u32 = 0x04;
         const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+        const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+        const PW_CLIENTONLY: u32 = 0x0000_0001;
         const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
         const SRCCOPY: u32 = 0x00CC_0020;
         const HALFTONE: i32 = 4;
+
+        struct GdiCache {
+            dim: Option<GdiCaptureDimensions>,
+            src_dc: *mut c_void,
+            src_bmp: *mut c_void,
+            old_src: *mut c_void,
+            dst_dc: *mut c_void,
+            dst_bmp: *mut c_void,
+            old_dst: *mut c_void,
+            dib_bits: *mut c_void,
+        }
+
+        impl GdiCache {
+            fn new() -> Self {
+                Self {
+                    dim: None,
+                    src_dc: null_mut(),
+                    src_bmp: null_mut(),
+                    old_src: null_mut(),
+                    dst_dc: null_mut(),
+                    dst_bmp: null_mut(),
+                    old_dst: null_mut(),
+                    dib_bits: null_mut(),
+                }
+            }
+
+            unsafe fn release(&mut self) {
+                if !self.dst_dc.is_null() && !self.old_dst.is_null() {
+                    SelectObject(self.dst_dc, self.old_dst);
+                }
+                if !self.src_dc.is_null() && !self.old_src.is_null() {
+                    SelectObject(self.src_dc, self.old_src);
+                }
+                if !self.dst_bmp.is_null() {
+                    DeleteObject(self.dst_bmp);
+                }
+                if !self.dst_dc.is_null() {
+                    DeleteDC(self.dst_dc);
+                }
+                if !self.src_bmp.is_null() {
+                    DeleteObject(self.src_bmp);
+                }
+                if !self.src_dc.is_null() {
+                    DeleteDC(self.src_dc);
+                }
+                self.dim = None;
+                self.src_dc = null_mut();
+                self.src_bmp = null_mut();
+                self.old_src = null_mut();
+                self.dst_dc = null_mut();
+                self.dst_bmp = null_mut();
+                self.old_dst = null_mut();
+                self.dib_bits = null_mut();
+            }
+
+            unsafe fn ensure(
+                &mut self,
+                hwnd: *mut c_void,
+                src_w: i32,
+                src_h: i32,
+                bmi: &BitmapInfo,
+            ) -> bool {
+                if let Some(dim) = self.dim {
+                    if !dim.needs_reallocate(src_w, src_h)
+                        && !self.src_dc.is_null()
+                        && !self.dst_dc.is_null()
+                        && !self.dib_bits.is_null()
+                    {
+                        return true;
+                    }
+                }
+                self.release();
+                let wnd_dc = GetDC(hwnd);
+                if wnd_dc.is_null() {
+                    return false;
+                }
+                let src_dc = CreateCompatibleDC(wnd_dc);
+                let src_bmp = CreateCompatibleBitmap(wnd_dc, src_w, src_h);
+                let dst_dc = CreateCompatibleDC(wnd_dc);
+                let mut dib_bits: *mut c_void = null_mut();
+                let dst_bmp = CreateDIBSection(
+                    wnd_dc,
+                    bmi,
+                    0,
+                    &mut dib_bits,
+                    null_mut(),
+                    0,
+                );
+                ReleaseDC(hwnd, wnd_dc);
+
+                if src_dc.is_null()
+                    || src_bmp.is_null()
+                    || dst_dc.is_null()
+                    || dst_bmp.is_null()
+                    || dib_bits.is_null()
+                {
+                    if !dst_bmp.is_null() {
+                        DeleteObject(dst_bmp);
+                    }
+                    if !dst_dc.is_null() {
+                        DeleteDC(dst_dc);
+                    }
+                    if !src_bmp.is_null() {
+                        DeleteObject(src_bmp);
+                    }
+                    if !src_dc.is_null() {
+                        DeleteDC(src_dc);
+                    }
+                    return false;
+                }
+
+                self.old_src = SelectObject(src_dc, src_bmp);
+                self.old_dst = SelectObject(dst_dc, dst_bmp);
+                SetStretchBltMode(dst_dc, HALFTONE);
+                self.src_dc = src_dc;
+                self.src_bmp = src_bmp;
+                self.dst_dc = dst_dc;
+                self.dst_bmp = dst_bmp;
+                self.dib_bits = dib_bits;
+                self.dim = Some(GdiCaptureDimensions { src_w, src_h });
+                true
+            }
+        }
+
+        impl Drop for GdiCache {
+            fn drop(&mut self) {
+                unsafe {
+                    self.release();
+                }
+            }
+        }
 
         std::thread::spawn(move || {
             let frame_total_size = size_of::<SharedFrameHeader>() + FRAME_BYTES * 2;
             let frame_name: Vec<u16> = "Local\\ENJOY_DTS_FRAME_V1\0".encode_utf16().collect();
             let input_name: Vec<u16> = "Local\\ENJOY_DTS_INPUT_V1\0".encode_utf16().collect();
 
-            let frame_map = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE_VALUE as *mut c_void,
-                    null_mut(),
-                    PAGE_READWRITE,
-                    0,
-                    frame_total_size as u32,
-                    frame_name.as_ptr(),
-                )
+            let (frame_map, frame_ptr, input_map, input_ptr) = loop {
+                let mut sd = SecurityDescriptor([0u64; 8]);
+                let mut sa = SecurityAttributes {
+                    n_length: size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: null_mut(),
+                    b_inherit_handle: 0,
+                };
+                let sa_ptr = unsafe {
+                    if InitializeSecurityDescriptor(
+                        &mut sd as *mut SecurityDescriptor as *mut c_void,
+                        SECURITY_DESCRIPTOR_REVISION,
+                    ) != 0
+                        && SetSecurityDescriptorDacl(
+                            &mut sd as *mut SecurityDescriptor as *mut c_void,
+                            1,
+                            null_mut(),
+                            0,
+                        ) != 0
+                    {
+                        sa.lp_security_descriptor =
+                            &mut sd as *mut SecurityDescriptor as *mut c_void;
+                        &mut sa as *mut SecurityAttributes as *mut c_void
+                    } else {
+                        null_mut()
+                    }
+                };
+
+                let frame_map = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE as *mut c_void,
+                        sa_ptr,
+                        PAGE_READWRITE,
+                        0,
+                        frame_total_size as u32,
+                        frame_name.as_ptr(),
+                    )
+                };
+                if frame_map.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.bridge_error = Some(format!(
+                            "共有メモリの作成に失敗しました: {}",
+                            err
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                let frame_ptr = unsafe {
+                    MapViewOfFile(frame_map, FILE_MAP_ALL_ACCESS, 0, 0, frame_total_size)
+                } as *mut u8;
+                if frame_ptr.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    unsafe {
+                        CloseHandle(frame_map);
+                    }
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.bridge_error = Some(format!(
+                            "共有メモリのマッピングに失敗しました: {}",
+                            err
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+
+                let input_map = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE as *mut c_void,
+                        sa_ptr,
+                        PAGE_READWRITE,
+                        0,
+                        size_of::<SharedInputRing>() as u32,
+                        input_name.as_ptr(),
+                    )
+                };
+                let input_ptr = if !input_map.is_null() {
+                    (unsafe {
+                        MapViewOfFile(
+                            input_map,
+                            FILE_MAP_ALL_ACCESS,
+                            0,
+                            0,
+                            size_of::<SharedInputRing>(),
+                        )
+                    }) as *mut SharedInputRing
+                } else {
+                    null_mut()
+                };
+
+                if let Ok(mut st) = status_arc.lock() {
+                    st.bridge_error = None;
+                }
+                break (frame_map, frame_ptr, input_map, input_ptr);
             };
-            if frame_map.is_null() {
-                return;
-            }
-            let frame_ptr = unsafe {
-                MapViewOfFile(frame_map, FILE_MAP_ALL_ACCESS, 0, 0, frame_total_size)
-            } as *mut u8;
-            if frame_ptr.is_null() {
-                return;
-            }
+
+            let _ = (frame_map, input_map);
 
             let hdr = frame_ptr as *mut SharedFrameHeader;
             unsafe {
@@ -346,32 +596,9 @@ pub fn spawn_in_game_bridge_loop(
                 }
             }
 
-            let input_map = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE_VALUE as *mut c_void,
-                    null_mut(),
-                    PAGE_READWRITE,
-                    0,
-                    size_of::<SharedInputRing>() as u32,
-                    input_name.as_ptr(),
-                )
-            };
-            let input_ptr = if !input_map.is_null() {
-                (unsafe {
-                    MapViewOfFile(
-                        input_map,
-                        FILE_MAP_ALL_ACCESS,
-                        0,
-                        0,
-                        size_of::<SharedInputRing>(),
-                    )
-                }) as *mut SharedInputRing
-            } else {
-                null_mut()
-            };
-
             let mut last_input_seq: u32 = 0;
             let mut local_frame_seq: u32 = 0;
+            let mut gdi_cache = GdiCache::new();
 
             let bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
@@ -404,13 +631,26 @@ pub fn spawn_in_game_bridge_loop(
                     })
                     .unwrap_or((true, false, true, 0, 0));
 
-                let (hook_active, detected_rt_count, active_rt_index, active_rt_width, active_rt_height, desired_rt_index, extra_visible, placement_mode, touch_mode) = unsafe {
+                let (
+                    hook_active,
+                    detected_rt_count,
+                    active_rt_index,
+                    active_rt_width,
+                    active_rt_height,
+                    desired_rt_index,
+                    extra_visible,
+                    placement_mode,
+                    touch_mode,
+                    om_hook_hits,
+                    nav_draw_count,
+                ) = unsafe {
                     (*hdr).flags = build_render_flags(nav_on, powered_off, dimmer);
                     (*hdr).nav_cycle_seq = nav_cycle_seq;
                     (*hdr).extra_reset_seq = extra_reset_seq;
                     let now_ms = GetTickCount64();
                     let hb = (*hdr).game_heartbeat_ms;
-                    let alive = (*hdr).dx11_hook_active != 0 && hb > 0 && now_ms.saturating_sub(hb) <= 3000;
+                    let alive =
+                        (*hdr).dx11_hook_active != 0 && hb > 0 && now_ms.saturating_sub(hb) <= 3000;
                     (
                         alive,
                         (*hdr).detected_rt_count,
@@ -421,21 +661,12 @@ pub fn spawn_in_game_bridge_loop(
                         (*hdr).extra_visible != 0,
                         (*hdr).placement_mode != 0,
                         (*hdr).touch_mode != 0,
+                        (*hdr).om_hook_hits,
+                        (*hdr).nav_draw_count,
                     )
                 };
 
-                if let Ok(mut st) = status_arc.lock() {
-                    st.dx11_hook_active = hook_active;
-                    st.nav_embed_enabled = nav_on;
-                    st.detected_rt_count = detected_rt_count;
-                    st.active_rt_index = active_rt_index;
-                    st.active_rt_width = active_rt_width;
-                    st.active_rt_height = active_rt_height;
-                    st.desired_rt_index = desired_rt_index;
-                    st.extra_visible = extra_visible;
-                    st.placement_mode = placement_mode;
-                    st.touch_mode = touch_mode;
-                }
+                let mut minimized = false;
 
                 // Forward game-side touch pointer events when active
                 if hook_active && !input_ptr.is_null() {
@@ -469,98 +700,112 @@ pub fn spawn_in_game_bridge_loop(
                     }
                 }
 
-                if !hook_active {
-                    std::thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
-
-                // Capture main window at ~25 FPS while ETS2/ATS DX11 hook is active
-                if let Some(window) = app.get_webview_window("main") {
-                    if let Ok(hwnd_raw) = window.hwnd() {
-                        let hwnd = hwnd_raw.0 as *mut c_void;
-                        unsafe {
-                            let mut rc = Rect {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            };
-                            if GetClientRect(hwnd, &mut rc) != 0 && rc.right > 0 && rc.bottom > 0 {
-                                let src_w = rc.right - rc.left;
-                                let src_h = rc.bottom - rc.top;
-                                let wnd_dc = GetDC(hwnd);
-                                if !wnd_dc.is_null() {
-                                    let src_dc = CreateCompatibleDC(wnd_dc);
-                                    let src_bmp = CreateCompatibleBitmap(wnd_dc, src_w, src_h);
-                                    let dst_dc = CreateCompatibleDC(wnd_dc);
-                                    let mut dib_bits: *mut c_void = null_mut();
-                                    let dst_bmp = CreateDIBSection(
-                                        wnd_dc,
-                                        &bmi,
-                                        0,
-                                        &mut dib_bits,
-                                        null_mut(),
-                                        0,
-                                    );
-                                    if !src_dc.is_null()
-                                        && !src_bmp.is_null()
-                                        && !dst_dc.is_null()
-                                        && !dst_bmp.is_null()
-                                        && !dib_bits.is_null()
+                if hook_active {
+                    // Capture main window client area at ~25 FPS while ETS2/ATS DX11 hook is active
+                    if let Some(window) = app.get_webview_window("main") {
+                        if let Ok(hwnd_raw) = window.hwnd() {
+                            let hwnd = hwnd_raw.0 as *mut c_void;
+                            unsafe {
+                                if IsIconic(hwnd) != 0 {
+                                    minimized = true;
+                                } else {
+                                    let mut rc = Rect {
+                                        left: 0,
+                                        top: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                    };
+                                    if GetClientRect(hwnd, &mut rc) != 0
+                                        && rc.right > rc.left
+                                        && rc.bottom > rc.top
                                     {
-                                        let old_src = SelectObject(src_dc, src_bmp);
-                                        let old_dst = SelectObject(dst_dc, dst_bmp);
-                                        if PrintWindow(hwnd, src_dc, PW_RENDERFULLCONTENT) != 0 {
-                                            SetStretchBltMode(dst_dc, HALFTONE);
-                                            StretchBlt(
-                                                dst_dc,
-                                                0,
-                                                0,
-                                                FRAME_WIDTH as i32,
-                                                FRAME_HEIGHT as i32,
-                                                src_dc,
-                                                0,
-                                                0,
-                                                src_w,
-                                                src_h,
-                                                SRCCOPY,
-                                            );
-                                            let next_slot = ((*hdr).active_slot ^ 1) & 1;
-                                            let pixels_base = frame_ptr
-                                                .add(size_of::<SharedFrameHeader>() + (next_slot as usize) * FRAME_BYTES);
-                                            std::ptr::copy_nonoverlapping(
-                                                dib_bits as *const u8,
-                                                pixels_base,
-                                                FRAME_BYTES,
-                                            );
-                                            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                                            (*hdr).active_slot = next_slot;
-                                            local_frame_seq = local_frame_seq.wrapping_add(1);
-                                            (*hdr).frame_seq = local_frame_seq;
+                                        let src_w = rc.right - rc.left;
+                                        let src_h = rc.bottom - rc.top;
+                                        if gdi_cache.ensure(hwnd, src_w, src_h, &bmi) {
+                                            let captured = PrintWindow(
+                                                hwnd,
+                                                gdi_cache.src_dc,
+                                                PW_CLIENTONLY | PW_RENDERFULLCONTENT,
+                                            ) != 0
+                                                || PrintWindow(
+                                                    hwnd,
+                                                    gdi_cache.src_dc,
+                                                    PW_RENDERFULLCONTENT,
+                                                ) != 0;
+                                            if captured {
+                                                StretchBlt(
+                                                    gdi_cache.dst_dc,
+                                                    0,
+                                                    0,
+                                                    FRAME_WIDTH as i32,
+                                                    FRAME_HEIGHT as i32,
+                                                    gdi_cache.src_dc,
+                                                    0,
+                                                    0,
+                                                    src_w,
+                                                    src_h,
+                                                    SRCCOPY,
+                                                );
+                                                let next_slot = ((*hdr).active_slot ^ 1) & 1;
+                                                let pixels_base = frame_ptr.add(
+                                                    size_of::<SharedFrameHeader>()
+                                                        + (next_slot as usize) * FRAME_BYTES,
+                                                );
+                                                std::ptr::copy_nonoverlapping(
+                                                    gdi_cache.dib_bits as *const u8,
+                                                    pixels_base,
+                                                    FRAME_BYTES,
+                                                );
+                                                std::sync::atomic::fence(
+                                                    std::sync::atomic::Ordering::Release,
+                                                );
+                                                (*hdr).active_slot = next_slot;
+                                                local_frame_seq = local_frame_seq.wrapping_add(1);
+                                                (*hdr).frame_seq = local_frame_seq;
+                                            }
                                         }
-                                        SelectObject(dst_dc, old_dst);
-                                        SelectObject(src_dc, old_src);
+                                    } else {
+                                        minimized = true;
                                     }
-                                    if !dst_bmp.is_null() {
-                                        DeleteObject(dst_bmp);
-                                    }
-                                    if !dst_dc.is_null() {
-                                        DeleteDC(dst_dc);
-                                    }
-                                    if !src_bmp.is_null() {
-                                        DeleteObject(src_bmp);
-                                    }
-                                    if !src_dc.is_null() {
-                                        DeleteDC(src_dc);
-                                    }
-                                    ReleaseDC(hwnd, wnd_dc);
                                 }
                             }
                         }
                     }
                 }
 
+                if let Ok(mut st) = status_arc.lock() {
+                    st.dx11_hook_active = hook_active;
+                    st.nav_embed_enabled = nav_on;
+                    st.detected_rt_count = detected_rt_count;
+                    st.active_rt_index = active_rt_index;
+                    st.active_rt_width = active_rt_width;
+                    st.active_rt_height = active_rt_height;
+                    st.desired_rt_index = desired_rt_index;
+                    st.extra_visible = extra_visible;
+                    st.placement_mode = placement_mode;
+                    st.touch_mode = touch_mode;
+                    st.om_hook_hits = om_hook_hits;
+                    st.nav_draw_count = nav_draw_count;
+                    st.frames_sent = local_frame_seq;
+                    st.window_minimized = minimized;
+                }
+
+                if !hook_active {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+
                 std::thread::sleep(Duration::from_millis(40));
+            }
+
+            #[allow(unreachable_code)]
+            unsafe {
+                if !input_ptr.is_null() {
+                    UnmapViewOfFile(input_ptr as *const c_void);
+                }
+                if !frame_ptr.is_null() {
+                    UnmapViewOfFile(frame_ptr as *const c_void);
+                }
             }
         });
     }
@@ -592,6 +837,19 @@ mod tests {
         assert_eq!(size_of::<SharedFrameHeader>(), 112);
         assert_eq!(size_of::<SharedInputEvent>(), 20);
         assert_eq!(size_of::<SharedInputRing>(), 648);
+        assert_eq!(std::mem::offset_of!(SharedFrameHeader, om_hook_hits), 80);
+        assert_eq!(std::mem::offset_of!(SharedFrameHeader, nav_draw_count), 84);
+        assert_eq!(std::mem::offset_of!(SharedFrameHeader, reserved), 88);
+    }
+
+    #[test]
+    fn default_status_initializes_diagnostics_fields() {
+        let st = InGameRenderStatus::default();
+        assert_eq!(st.om_hook_hits, 0);
+        assert_eq!(st.nav_draw_count, 0);
+        assert_eq!(st.frames_sent, 0);
+        assert!(!st.window_minimized);
+        assert!(st.bridge_error.is_none());
     }
 
     #[test]

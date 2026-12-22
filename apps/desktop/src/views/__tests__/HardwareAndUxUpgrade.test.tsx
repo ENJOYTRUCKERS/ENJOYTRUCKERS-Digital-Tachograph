@@ -244,7 +244,10 @@ describe("Hardware & UX upgrade UI components", () => {
     expect(html).toContain("試聴: 帰庫確認");
     expect(html).toContain("試聴: 高速道");
     expect(html).toContain("試聴: 荷積み");
-    expect(html).toContain("ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン（YMN One 共通操作）");
+    expect(html).toContain("ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン");
+    expect(html).not.toContain("YMN");
+    expect(html).not.toContain("ymn");
+    expect(html).not.toContain("Trucky");
     expect(html).toContain("DX11稼働中 (候補:3)");
     expect(html).toContain("Left Alt+Q");
     expect(html).toContain("Left Alt+N");
@@ -256,5 +259,92 @@ describe("Hardware & UX upgrade UI components", () => {
     expect(html).toContain("PIN: 4821");
     expect(html).toContain("QRコード: http://192.0.2.50:3002");
     expect(OS_EMOJI_REGEX.test(html)).toBe(false);
+  });
+
+  it("shows active nav embed and minimized status badges in SettingsView", () => {
+    const baseProps = {
+      smartAutoMode: true,
+      voiceEnabled: true,
+      drivingPattern: "D" as const,
+      overlayState: {
+        enabled: false,
+        clickThrough: false,
+        alwaysOnTop: false,
+        opacity: 0.92,
+      },
+      companionInfo: {
+        running: false,
+        url: "",
+        ip: "",
+        port: 3002,
+        activeClients: 0,
+        maxClients: 8,
+        pinEnabled: false,
+        fallbackActive: false,
+      },
+      featureFlags: DEFAULT_FEATURE_FLAGS,
+      inCabConfig: {
+        enabled: false,
+        toggle_visible_hotkey: "F8",
+        placement_mode_hotkey: "F9",
+        interact_hotkey: "Ctrl+1",
+        profiles: {},
+      },
+      inGameNavEmbedEnabled: true,
+      onToggleSmartAuto: () => {},
+      onToggleVoice: () => {},
+      onChangeDrivingPattern: () => {},
+      onUpdateOverlay: () => {},
+      onToggleCompanion: () => {},
+      onUpdateInCabConfig: () => {},
+      onToggleFeatureFlag: () => {},
+      onBack: () => {},
+    };
+
+    const activeHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        ...baseProps,
+        inGameStatus: {
+          dx11HookActive: true,
+          navEmbedEnabled: true,
+          detectedRtCount: 4,
+          activeRtIndex: 0,
+          activeRtWidth: 512,
+          activeRtHeight: 256,
+          desiredRtIndex: -1,
+          extraVisible: false,
+          placementMode: false,
+          touchMode: false,
+          navDrawCount: 42,
+          windowMinimized: false,
+        },
+      })
+    );
+    expect(activeHtml).toContain("ナビ埋込稼働中 [0: 512x256]");
+    expect(activeHtml).not.toContain("YMN");
+    expect(activeHtml).not.toContain("Trucky");
+
+    const minimizedHtml = renderToStaticMarkup(
+      React.createElement(SettingsView, {
+        ...baseProps,
+        inGameStatus: {
+          dx11HookActive: true,
+          navEmbedEnabled: true,
+          detectedRtCount: 4,
+          activeRtIndex: 0,
+          activeRtWidth: 512,
+          activeRtHeight: 256,
+          desiredRtIndex: -1,
+          extraVisible: false,
+          placementMode: false,
+          touchMode: false,
+          navDrawCount: 10,
+          windowMinimized: true,
+        },
+      })
+    );
+    expect(minimizedHtml).toContain("最小化中（映像停止）");
+    expect(OS_EMOJI_REGEX.test(activeHtml)).toBe(false);
+    expect(OS_EMOJI_REGEX.test(minimizedHtml)).toBe(false);
   });
 });
