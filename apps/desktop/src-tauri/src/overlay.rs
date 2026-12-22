@@ -265,6 +265,12 @@ pub fn restore_windows_decorations(window: &WebviewWindow) {
                 cy: i32,
                 uFlags: u32,
             ) -> i32;
+            fn RedrawWindow(
+                hwnd: isize,
+                lprcUpdate: *const std::ffi::c_void,
+                hrgnUpdate: isize,
+                flags: u32,
+            ) -> i32;
         }
 
         const GWL_STYLE: i32 = -16;
@@ -277,6 +283,9 @@ pub fn restore_windows_decorations(window: &WebviewWindow) {
         const SWP_NOSIZE: u32 = 0x0001;
         const SWP_NOZORDER: u32 = 0x0004;
         const SWP_FRAMECHANGED: u32 = 0x0020;
+        const RDW_INVALIDATE: u32 = 0x0001;
+        const RDW_UPDATENOW: u32 = 0x0100;
+        const RDW_FRAME: u32 = 0x0400;
 
         if let Ok(hwnd_raw) = window.hwnd() {
             let hwnd = hwnd_raw.0 as isize;
@@ -300,17 +309,15 @@ pub fn restore_windows_decorations(window: &WebviewWindow) {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
                 );
-            }
-        }
-
-        // Force DWM non-client frame repaint via 1px resize roundtrip
-        if let Ok(size) = window.inner_size() {
-            if size.width > 100 && size.height > 100 {
-                let _ = window.set_size(Size::Physical(PhysicalSize::new(
-                    size.width + 1,
-                    size.height,
-                )));
-                let _ = window.set_size(Size::Physical(size));
+                // Force DWM non-client frame repaint without mutating window size.
+                // Calling window.set_size() here races with tao's async set_decorations()
+                // and can progressively grow the window by frame border dimensions.
+                RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    0,
+                    RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+                );
             }
         }
     }
@@ -485,6 +492,32 @@ pub fn overlay_window_props_changed(prev: &OverlayState, next: &OverlayState) ->
     prev.enabled != next.enabled
         || prev.click_through != next.click_through
         || prev.always_on_top != next.always_on_top
+}
+
+pub fn apply_opacity_update(current: &OverlayState, opacity: f64) -> OverlayState {
+    OverlayState {
+        opacity: opacity.clamp(0.25, 1.0),
+        ..current.clone()
+    }
+}
+
+#[tauri::command]
+pub fn set_overlay_opacity(
+    app: AppHandle,
+    mgr: tauri::State<OverlayManager>,
+    opacity: f64,
+) -> Result<OverlayState, String> {
+    let next = {
+        let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
+        let updated = apply_opacity_update(&guard, opacity);
+        *guard = updated.clone();
+        updated
+    };
+    let mut cfg = read_app_config(&app);
+    cfg.overlay_opacity = next.opacity;
+    let _ = write_app_config(&app, &cfg);
+    let _ = app.emit("overlay_state_changed", &next);
+    Ok(next)
 }
 
 #[tauri::command]
@@ -987,5 +1020,27 @@ mod tests {
                 ..prev.clone()
             }
         ));
+    }
+
+    #[test]
+    fn apply_opacity_update_preserves_window_flags_and_clamps_range() {
+        let current = OverlayState {
+            enabled: true,
+            click_through: true,
+            always_on_top: true,
+            opacity: 0.92,
+        };
+        let low = apply_opacity_update(&current, 0.05);
+        assert!(low.enabled);
+        assert!(low.click_through);
+        assert!(low.always_on_top);
+        assert!((low.opacity - 0.25).abs() < 1e-9);
+
+        let mid = apply_opacity_update(&current, 0.56);
+        assert!(!overlay_window_props_changed(&current, &mid));
+        assert!((mid.opacity - 0.56).abs() < 1e-9);
+
+        let high = apply_opacity_update(&current, 1.5);
+        assert!((high.opacity - 1.0).abs() < 1e-9);
     }
 }

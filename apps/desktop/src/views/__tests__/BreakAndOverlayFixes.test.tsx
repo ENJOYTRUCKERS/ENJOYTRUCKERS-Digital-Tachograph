@@ -248,4 +248,48 @@ describe("Break timer display and 430 feedback", () => {
     expect(html).toContain("計測中 2:05 (10分〜有効)");
     expect(OS_EMOJI_REGEX.test(html)).toBe(false);
   });
+
+  it("renders active sub-10-minute break measurement hint in DrivingView Pattern C", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DrivingView, {
+        pattern: "C",
+        loginName: "Test Driver",
+        telemetry: createTelemetry(),
+        workState: createWorkState({
+          status: "Resting",
+          current_break_seconds: 95,
+        }),
+        featureFlags: DEFAULT_FEATURE_FLAGS,
+        hazardWarningText: null,
+        onChangePattern: () => {},
+        onSetRoadType: () => {},
+        onNavigate: () => {},
+        onScsInputCommand: () => {},
+      })
+    );
+    expect(html).toContain("計測中 1:35 (10分〜有効)");
+    expect(OS_EMOJI_REGEX.test(html)).toBe(false);
+  });
+
+  it("shows live 0:00 measurement immediately upon starting rest before the first tick", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(DrivingView, {
+        pattern: "D",
+        loginName: "Test Driver",
+        telemetry: createTelemetry(),
+        workState: createWorkState({
+          status: "Resting",
+          current_break_seconds: 0,
+        }),
+        featureFlags: DEFAULT_FEATURE_FLAGS,
+        hazardWarningText: null,
+        onChangePattern: () => {},
+        onSetRoadType: () => {},
+        onNavigate: () => {},
+        onScsInputCommand: () => {},
+      })
+    );
+    expect(html).toContain("計測中 0:00 (10分〜有効)");
+    expect(OS_EMOJI_REGEX.test(html)).toBe(false);
+  });
 });

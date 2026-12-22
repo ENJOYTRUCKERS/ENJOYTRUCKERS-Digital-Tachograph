@@ -259,17 +259,19 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                   目標 30分
                 </text>
               </svg>
-              {workState.current_break_seconds > 0 &&
-                workState.current_break_seconds < 600 && (
-                  <div className="mt-1 text-[11px] font-bold text-[#64c4ed] tabular-nums">
-                    計測中 {Math.floor(workState.current_break_seconds / 60)}:
-                    {String(workState.current_break_seconds % 60).padStart(
-                      2,
-                      "0"
-                    )}{" "}
-                    (10分〜有効)
-                  </div>
-                )}
+              {((workState.status === "Resting" &&
+                workState.current_break_seconds < 600) ||
+                (workState.current_break_seconds > 0 &&
+                  workState.current_break_seconds < 600)) && (
+                <div className="mt-1 text-[11px] font-bold text-[#64c4ed] tabular-nums">
+                  計測中 {Math.floor(workState.current_break_seconds / 60)}:
+                  {String(workState.current_break_seconds % 60).padStart(
+                    2,
+                    "0"
+                  )}{" "}
+                  (10分〜有効)
+                </div>
+              )}
             </div>
           </div>
 
@@ -774,6 +776,19 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                       style={{ width: `${breakPct}%` }}
                     />
                   </div>
+                  {((workState.status === "Resting" &&
+                    workState.current_break_seconds < 600) ||
+                    (workState.current_break_seconds > 0 &&
+                      workState.current_break_seconds < 600)) && (
+                    <div className="mt-1 text-[11px] font-bold text-[#64c4ed] tabular-nums text-right">
+                      計測中 {Math.floor(workState.current_break_seconds / 60)}:
+                      {String(workState.current_break_seconds % 60).padStart(
+                        2,
+                        "0"
+                      )}{" "}
+                      (10分〜有効)
+                    </div>
+                  )}
                 </div>
               </div>
 

@@ -743,6 +743,7 @@ interface SettingsViewProps {
     alwaysOnTop: boolean,
     opacity: number
   ) => void;
+  onUpdateOverlayOpacity?: (opacity: number) => void;
   onToggleCompanion: (enabled: boolean) => void;
   onToggleCompanionPin?: (enabled: boolean) => void;
   onRebindTelemetryPort?: (port: number) => void;
@@ -820,6 +821,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onToggleVoiceCabDsp,
   onChangeDrivingPattern,
   onUpdateOverlay,
+  onUpdateOverlayOpacity,
   onToggleCompanion,
   onToggleCompanionPin,
   onRebindTelemetryPort,
@@ -998,14 +1000,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 min={35}
                 max={100}
                 value={Math.round(overlayState.opacity * 100)}
-                onChange={(e) =>
-                  onUpdateOverlay(
-                    overlayState.enabled,
-                    overlayState.clickThrough,
-                    overlayState.alwaysOnTop,
-                    Number(e.target.value) / 100
-                  )
-                }
+                onChange={(e) => {
+                  const nextOpacity = Number(e.target.value) / 100;
+                  if (onUpdateOverlayOpacity) {
+                    onUpdateOverlayOpacity(nextOpacity);
+                  } else {
+                    onUpdateOverlay(
+                      overlayState.enabled,
+                      overlayState.clickThrough,
+                      overlayState.alwaysOnTop,
+                      nextOpacity
+                    );
+                  }
+                }}
                 className="flex-1 accent-[#3ca4d4]"
               />
               <span className="tabular-nums w-9 text-right">

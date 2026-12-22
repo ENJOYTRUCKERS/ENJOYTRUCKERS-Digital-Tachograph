@@ -2810,6 +2810,22 @@ function App() {
     }
   };
 
+  const handleUpdateOverlayOpacity = async (opacity: number) => {
+    setOverlayState((prev) => ({
+      ...prev,
+      opacity: Math.min(1, Math.max(0.25, opacity)),
+    }));
+    if (!isDesktopTauri) return;
+    try {
+      const next = await invoke<OverlayState>("set_overlay_opacity", {
+        opacity,
+      });
+      setOverlayState(next);
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
   const handleToggleVoice = async (enabled: boolean) => {
     setVoiceEnabled(enabled);
     try {
@@ -3678,6 +3694,7 @@ function App() {
             }
           }}
           onUpdateOverlay={handleUpdateOverlay}
+          onUpdateOverlayOpacity={handleUpdateOverlayOpacity}
           onToggleCompanion={async (enabled) => {
             try {
               const ci = await invoke<CompanionInfo>(

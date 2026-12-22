@@ -1861,6 +1861,7 @@ pub fn run() {
             plugin_manager::install_plugin_to_directory,
             overlay::get_overlay_state,
             overlay::set_overlay_mode,
+            overlay::set_overlay_opacity,
             overlay::toggle_overlay_mode,
             overlay::toggle_overlay_click_through,
             overlay::reset_window_to_normal,
