@@ -625,11 +625,11 @@ impl SafetyAnalyzer {
                 self.rpm_over_streak_sec = 0;
             }
 
-            if wheel_offroad && speed_kmh.abs() > 15.0 {
+            if wheel_offroad && speed_kmh.abs() > 30.0 {
                 self.shoulder_offroad_seconds += dt as u32;
                 self.offroad_streak_sec += dt;
-                if self.offroad_streak_sec >= 3
-                    && can_emit_alert(self.last_offroad_alert_sec, now_tick, 30)
+                if self.offroad_streak_sec >= 5
+                    && can_emit_alert(self.last_offroad_alert_sec, now_tick, 60)
                 {
                     self.last_offroad_alert_sec = Some(now_tick);
                     alerts.push(DetectedSafetyAlert {
@@ -637,7 +637,7 @@ impl SafetyAnalyzer {
                         severity: "warning".to_string(),
                         message: "路肩・未舗装路走行を検知しました".to_string(),
                         value: speed_kmh.abs(),
-                        threshold: 15.0,
+                        threshold: 30.0,
                         speed_kmh: speed_kmh.abs(),
                         speed_limit_kmh,
                     });
@@ -931,5 +931,61 @@ mod tests {
         }
         assert_eq!(analyzer.continuous_driving_sec, 0);
         assert_eq!(analyzer.current_non_driving_streak_sec, 0);
+    }
+
+    #[test]
+    fn shoulder_offroad_ignores_low_speed_and_brief_contact_and_respects_60s_cooldown() {
+        let mut analyzer = SafetyAnalyzer::new();
+
+        // Low-speed unpaved yard/quarry driving (25 km/h) must not emit ShoulderOffroad alert
+        let mut low_speed_alerts = 0;
+        for _ in 0..20 {
+            for alert in analyzer.on_1hz_tick(true, false, true, 25.0, 80.0, 1200.0, 2200.0, true, true, 1) {
+                if alert.kind == DetectedSafetyAlertKind::ShoulderOffroad {
+                    low_speed_alerts += 1;
+                }
+            }
+        }
+        assert_eq!(low_speed_alerts, 0);
+
+        // Brief 4-second contact at highway speed must not emit alert
+        let mut brief_alerts = 0;
+        for _ in 0..4 {
+            for alert in analyzer.on_1hz_tick(true, false, true, 65.0, 80.0, 1400.0, 2200.0, true, true, 1) {
+                if alert.kind == DetectedSafetyAlertKind::ShoulderOffroad {
+                    brief_alerts += 1;
+                }
+            }
+        }
+        assert_eq!(brief_alerts, 0);
+
+        // 5th consecutive second emits first alert
+        let mut first_alert = 0;
+        for alert in analyzer.on_1hz_tick(true, false, true, 65.0, 80.0, 1400.0, 2200.0, true, true, 1) {
+            if alert.kind == DetectedSafetyAlertKind::ShoulderOffroad {
+                first_alert += 1;
+            }
+        }
+        assert_eq!(first_alert, 1);
+
+        // During 59s after alert (cooldown = 60s), no second alert should fire
+        let mut cooldown_alerts = 0;
+        for _ in 0..59 {
+            for alert in analyzer.on_1hz_tick(true, false, true, 65.0, 80.0, 1400.0, 2200.0, true, true, 1) {
+                if alert.kind == DetectedSafetyAlertKind::ShoulderOffroad {
+                    cooldown_alerts += 1;
+                }
+            }
+        }
+        assert_eq!(cooldown_alerts, 0);
+
+        // At 60s elapsed since first alert, second alert fires
+        let mut second_alert = 0;
+        for alert in analyzer.on_1hz_tick(true, false, true, 65.0, 80.0, 1400.0, 2200.0, true, true, 1) {
+            if alert.kind == DetectedSafetyAlertKind::ShoulderOffroad {
+                second_alert += 1;
+            }
+        }
+        assert_eq!(second_alert, 1);
     }
 }
