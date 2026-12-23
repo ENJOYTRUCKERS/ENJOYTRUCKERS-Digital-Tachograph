@@ -311,6 +311,7 @@ export const DEFAULT_FEATURE_FLAGS: DesktopFeatureFlags = {
 
 export interface InGameRenderStatus {
   dx11HookActive: boolean;
+  dx11PluginEnabled?: boolean;
   navEmbedEnabled: boolean;
   detectedRtCount: number;
   activeRtIndex: number;
@@ -324,6 +325,9 @@ export interface InGameRenderStatus {
   navDrawCount?: number;
   framesSent?: number;
   windowMinimized?: boolean;
+  overwolfDetected?: boolean;
+  dx11Faulted?: boolean;
+  hookDelayed?: boolean;
   bridgeError?: string | null;
 }
 

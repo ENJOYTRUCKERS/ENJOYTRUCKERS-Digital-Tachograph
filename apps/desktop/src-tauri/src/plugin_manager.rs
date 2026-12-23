@@ -466,6 +466,29 @@ pub fn detect_installed_dlcs() -> DlcDetectionResult {
     result
 }
 
+pub fn parse_plugin_dx11_enabled(content: &str) -> Option<bool> {
+    let mut in_settings = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_settings = trimmed.eq_ignore_ascii_case("[Settings]");
+            continue;
+        }
+        if in_settings {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("InGameDx11") {
+                    let val = v.trim().to_ascii_lowercase();
+                    return Some(!(val == "0" || val == "false" || val == "off"));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn write_plugin_ini_checked(plugin_dir: &Path, token: &str, port: u16) -> Result<(), String> {
     let ini_path = plugin_dir.join("enjoy_telemetry.ini");
     let effective_port = if port >= 1024 { port } else { 3001 };
@@ -475,12 +498,39 @@ pub fn write_plugin_ini_checked(plugin_dir: &Path, token: &str, port: u16) -> Re
         .map_err(|e| format!("{} の書き込みに失敗しました: {}", ini_path.display(), e))
 }
 
+fn write_plugin_ini_with_dx11(
+    plugin_dir: &Path,
+    token: &str,
+    port: u16,
+    in_game_dx11: bool,
+) -> Result<(), String> {
+    let ini_path = plugin_dir.join("enjoy_telemetry.ini");
+    let effective_port = if port >= 1024 { port } else { 3001 };
+    let existing = fs::read_to_string(&ini_path).unwrap_or_default();
+    let merged = merge_plugin_ini_content_with_dx11(&existing, token, effective_port, Some(in_game_dx11));
+    fs::write(&ini_path, merged)
+        .map_err(|e| format!("{} の書き込みに失敗しました: {}", ini_path.display(), e))
+}
+
 fn merge_plugin_ini_content(existing: &str, token: &str, port: u16) -> String {
+    merge_plugin_ini_content_with_dx11(existing, token, port, None)
+}
+
+fn merge_plugin_ini_content_with_dx11(
+    existing: &str,
+    token: &str,
+    port: u16,
+    in_game_dx11: Option<bool>,
+) -> String {
     if existing.trim().is_empty() {
-        return format!(
+        let mut s = format!(
             "[Settings]\nToken={}\nServerIP=127.0.0.1\nServerPort={}\n",
             token, port
         );
+        if let Some(enabled) = in_game_dx11 {
+            s.push_str(&format!("InGameDx11={}\n", if enabled { 1 } else { 0 }));
+        }
+        return s;
     }
 
     let mut out: Vec<String> = Vec::new();
@@ -489,6 +539,7 @@ fn merge_plugin_ini_content(existing: &str, token: &str, port: u16) -> String {
     let mut wrote_token = false;
     let mut wrote_ip = false;
     let mut wrote_port = false;
+    let mut wrote_dx11 = false;
 
     for raw_line in existing.lines() {
         let trimmed = raw_line.trim();
@@ -505,6 +556,12 @@ fn merge_plugin_ini_content(existing: &str, token: &str, port: u16) -> String {
                 if !wrote_port {
                     out.push(format!("ServerPort={}", port));
                     wrote_port = true;
+                }
+                if let Some(enabled) = in_game_dx11 {
+                    if !wrote_dx11 {
+                        out.push(format!("InGameDx11={}", if enabled { 1 } else { 0 }));
+                        wrote_dx11 = true;
+                    }
                 }
             }
             in_settings = trimmed.eq_ignore_ascii_case("[Settings]");
@@ -533,6 +590,13 @@ fn merge_plugin_ini_content(existing: &str, token: &str, port: u16) -> String {
                     wrote_port = true;
                     continue;
                 }
+                if key_norm == "ingamedx11" {
+                    if let Some(enabled) = in_game_dx11 {
+                        out.push(format!("InGameDx11={}", if enabled { 1 } else { 0 }));
+                        wrote_dx11 = true;
+                        continue;
+                    }
+                }
             }
         }
         out.push(raw_line.to_string());
@@ -548,11 +612,19 @@ fn merge_plugin_ini_content(existing: &str, token: &str, port: u16) -> String {
         if !wrote_port {
             out.push(format!("ServerPort={}", port));
         }
+        if let Some(enabled) = in_game_dx11 {
+            if !wrote_dx11 {
+                out.push(format!("InGameDx11={}", if enabled { 1 } else { 0 }));
+            }
+        }
     } else if !saw_settings {
         out.push("[Settings]".to_string());
         out.push(format!("Token={}", token));
         out.push("ServerIP=127.0.0.1".to_string());
         out.push(format!("ServerPort={}", port));
+        if let Some(enabled) = in_game_dx11 {
+            out.push(format!("InGameDx11={}", if enabled { 1 } else { 0 }));
+        }
     }
 
     let mut result = out.join("\n");
@@ -838,6 +910,66 @@ pub fn repair_plugin_installation(app: tauri::AppHandle) -> SystemDiagnosticsRep
 }
 
 #[tauri::command]
+pub fn get_plugin_dx11_enabled() -> Result<bool, String> {
+    let mut saw_false = false;
+    for game_dir in find_installed_game_dirs() {
+        let ini_path = game_dir
+            .join("bin")
+            .join("win_x64")
+            .join("plugins")
+            .join("enjoy_telemetry.ini");
+        if let Ok(content) = fs::read_to_string(&ini_path) {
+            if let Some(false) = parse_plugin_dx11_enabled(&content) {
+                saw_false = true;
+            }
+        }
+    }
+    Ok(!saw_false)
+}
+
+#[tauri::command]
+pub fn set_plugin_dx11_enabled(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    let cfg = read_app_config(&app);
+    let port = app
+        .state::<crate::AppState>()
+        .active_telemetry_port
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    let mut errors: Vec<String> = Vec::new();
+    for game_dir in find_installed_game_dirs() {
+        let plugin_dir = game_dir.join("bin").join("win_x64").join("plugins");
+        if !plugin_dir.exists() {
+            if let Err(e) = fs::create_dir_all(&plugin_dir) {
+                errors.push(format!(
+                    "プラグインフォルダ ({}) を作成できませんでした: {}",
+                    plugin_dir.display(),
+                    e
+                ));
+                continue;
+            }
+        }
+        let current_token = resolve_effective_ini_token(&plugin_dir, &cfg.telemetry_token);
+        if let Err(err) = write_plugin_ini_with_dx11(&plugin_dir, &current_token, port, enabled) {
+            errors.push(err);
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join(" / "));
+    }
+
+    let bridge_mgr = app.state::<crate::in_game_bridge::InGameBridgeManager>();
+    if let Ok(mut opts) = bridge_mgr.options.lock() {
+        opts.dx11_plugin_enabled = enabled;
+    }
+    if let Ok(mut st) = bridge_mgr.status.lock() {
+        st.dx11_plugin_enabled = enabled;
+    }
+
+    Ok(enabled)
+}
+
+#[tauri::command]
 pub fn install_plugin_to_directory(
     app: tauri::AppHandle,
     dir_path: String,
@@ -894,5 +1026,41 @@ CustomFlag=true
         assert!(merged.contains("[Advanced]\nCustomFlag=true"));
         assert!(!merged.contains("OLD_TOKEN"));
         assert!(!merged.contains("ServerPort=3001"));
+    }
+
+    #[test]
+    fn parse_plugin_dx11_enabled_handles_missing_enabled_and_disabled() {
+        assert_eq!(parse_plugin_dx11_enabled("[Settings]\nToken=ABC\n"), None);
+        assert_eq!(
+            parse_plugin_dx11_enabled("[Settings]\nToken=ABC\nInGameDx11=1\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_plugin_dx11_enabled("[Settings]\nToken=ABC\nInGameDx11=0\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_plugin_dx11_enabled("[Settings]\ningamedx11 = false\n"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn merge_plugin_ini_with_dx11_toggles_and_preserves_other_keys() {
+        let base = "[Settings]\nToken=TOK1\nServerIP=127.0.0.1\nServerPort=3001\nPortalHost=portal.truckers.jp\n";
+        let disabled = merge_plugin_ini_content_with_dx11(base, "TOK1", 3001, Some(false));
+        assert!(disabled.contains("InGameDx11=0"));
+        assert!(disabled.contains("PortalHost=portal.truckers.jp"));
+        assert_eq!(parse_plugin_dx11_enabled(&disabled), Some(false));
+
+        let reenabled = merge_plugin_ini_content_with_dx11(&disabled, "TOK2", 39102, Some(true));
+        assert!(reenabled.contains("Token=TOK2"));
+        assert!(reenabled.contains("ServerPort=39102"));
+        assert!(reenabled.contains("InGameDx11=1"));
+        assert!(!reenabled.contains("InGameDx11=0"));
+        assert_eq!(parse_plugin_dx11_enabled(&reenabled), Some(true));
+
+        let fresh = merge_plugin_ini_content_with_dx11("", "FRESH", 3001, Some(false));
+        assert!(fresh.contains("[Settings]\nToken=FRESH\nServerIP=127.0.0.1\nServerPort=3001\nInGameDx11=0\n"));
     }
 }

@@ -338,6 +338,9 @@ function App() {
   const [draftInCabProfile, setDraftInCabProfile] = useState<InCabProfile | null>(null);
   const [inGameStatus, setInGameStatus] = useState<InGameRenderStatus | null>(null);
   const [inGameNavEmbedEnabled, setInGameNavEmbedEnabled] = useState<boolean>(true);
+  const [pluginDx11Enabled, setPluginDx11Enabled] = useState<boolean>(true);
+  const [pluginDx11Saving, setPluginDx11Saving] = useState<boolean>(false);
+  const [pluginDx11Notice, setPluginDx11Notice] = useState<string | null>(null);
   const prevTruckIdRef = useRef<string>("");
 
   const [windowDisplayConfig, setWindowDisplayConfig] = useState<WindowDisplayConfig>(
@@ -1707,6 +1710,9 @@ function App() {
         .then((st) => setInGameStatus(st))
         .catch(() => {});
     };
+    invoke<boolean>("get_plugin_dx11_enabled")
+      .then((enabled) => setPluginDx11Enabled(Boolean(enabled)))
+      .catch(() => {});
     poll();
     const id = setInterval(poll, 2000);
     return () => clearInterval(id);
@@ -1723,10 +1729,12 @@ function App() {
       navEmbedEnabled: inGameNavEmbedEnabled,
       poweredOff: powerMachineState.state === "off",
       nightDimmer: Boolean(profile.dimmer_enabled && telemetry.low_beam),
+      dx11PluginEnabled: pluginDx11Enabled,
     }).catch(() => {});
   }, [
     isDesktopTauri,
     inGameNavEmbedEnabled,
+    pluginDx11Enabled,
     powerMachineState.state,
     telemetry.low_beam,
     telemetry.truck_id,
@@ -2523,16 +2531,26 @@ function App() {
       invoke("stop_dashcam_ring").catch(() => {});
       return;
     }
+    // Delay DXGI Desktop Duplication startup slightly after game connect so
+    // ETS2/ATS and third-party overlays (e.g. Trucky / Overwolf) finish DX11 init first.
+    let dashcamStartTimer: number | null = null;
     if (isGameConnected) {
-      invoke("start_dashcam_ring").catch(() => {});
+      dashcamStartTimer = window.setTimeout(() => {
+        invoke("start_dashcam_ring").catch(() => {});
+      }, 5000);
     }
-    if (!telemetryToken) return;
-    const poller = window.setInterval(() => {
-      invoke("poll_and_fulfill_dashcam_fetch_requests", {
-        token: telemetryToken,
-      }).catch(() => {});
-    }, 30000);
-    return () => window.clearInterval(poller);
+    let poller: number | null = null;
+    if (telemetryToken) {
+      poller = window.setInterval(() => {
+        invoke("poll_and_fulfill_dashcam_fetch_requests", {
+          token: telemetryToken,
+        }).catch(() => {});
+      }, 30000);
+    }
+    return () => {
+      if (dashcamStartTimer !== null) window.clearTimeout(dashcamStartTimer);
+      if (poller !== null) window.clearInterval(poller);
+    };
   }, [isDesktopTauri, currentView, featureFlags.feat_auto_dashcam, isGameConnected, telemetryToken]);
 
   const handleCaptureDashcam = async () => {
@@ -3664,6 +3682,32 @@ function App() {
           inGameStatus={inGameStatus}
           inGameNavEmbedEnabled={inGameNavEmbedEnabled}
           onToggleInGameNavEmbed={(enabled) => setInGameNavEmbedEnabled(enabled)}
+          pluginDx11Enabled={pluginDx11Enabled}
+          pluginDx11Saving={pluginDx11Saving}
+          pluginDx11Notice={pluginDx11Notice}
+          onTogglePluginDx11={async (enabled) => {
+            setPluginDx11Saving(true);
+            setPluginDx11Notice(null);
+            try {
+              const saved = await invoke<boolean>("set_plugin_dx11_enabled", { enabled });
+              setPluginDx11Enabled(Boolean(saved));
+              setPluginDx11Notice(
+                saved
+                  ? "ゲーム内 DX11 描画フックを ON に保存しました（次回ゲーム起動時から反映）。"
+                  : "ゲーム内 DX11 描画フックを OFF に保存しました（次回ゲーム起動時から反映）。"
+              );
+              const st = await invoke<InGameRenderStatus>("get_in_game_render_status").catch(
+                () => null
+              );
+              if (st) setInGameStatus(st);
+            } catch (err) {
+              setPluginDx11Notice(
+                `設定の保存に失敗しました: ${err instanceof Error ? err.message : String(err)}`
+              );
+            } finally {
+              setPluginDx11Saving(false);
+            }
+          }}
           onCycleInGameNavTarget={() => {
             invoke<InGameRenderStatus>("cycle_in_game_nav_target")
               .then((st) => setInGameStatus(st))
