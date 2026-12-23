@@ -328,15 +328,60 @@ std::string ToLowerAscii(const std::string& input) {
     return out;
 }
 
-bool IsPavedSubstance(const std::string& name) {
-    if (name.empty()) return true; // unknown defaults to safe (avoid false positives)
-    std::string lower = ToLowerAscii(name);
-    return lower.find("asphalt") != std::string::npos ||
-           lower.find("concrete") != std::string::npos ||
-           lower.find("cobble") != std::string::npos ||
-           lower.find("tarmac") != std::string::npos ||
-           lower.find("road") != std::string::npos ||
-           lower.find("pave") != std::string::npos;
+bool IsOffroadSubstance(const std::string& name) {
+    if (name.empty()) return false; // unknown defaults to safe (avoid false positives)
+    const std::string lower = ToLowerAscii(name);
+
+    // Explicitly paved, structural, or generic surfaces never count as offroad
+    // (e.g. "static" is used extensively on bridges, prefabs, tollbooths, and yards).
+    if (lower.find("static") != std::string::npos ||
+        lower.find("generic") != std::string::npos ||
+        lower.find("asphalt") != std::string::npos ||
+        lower.find("concrete") != std::string::npos ||
+        lower.find("cobble") != std::string::npos ||
+        lower.find("tarmac") != std::string::npos ||
+        lower.find("pave") != std::string::npos ||
+        lower.find("brick") != std::string::npos ||
+        lower.find("bridge") != std::string::npos ||
+        lower.find("metal") != std::string::npos ||
+        lower.find("steel") != std::string::npos ||
+        lower.find("wood") != std::string::npos ||
+        lower.find("plank") != std::string::npos ||
+        lower.find("tile") != std::string::npos ||
+        lower.find("curb") != std::string::npos ||
+        lower.find("kerb") != std::string::npos ||
+        lower.find("rumble") != std::string::npos ||
+        lower.find("rail") != std::string::npos ||
+        lower.find("tram") != std::string::npos ||
+        lower.find("ferry") != std::string::npos ||
+        lower.find("dock") != std::string::npos ||
+        lower.find("cement") != std::string::npos ||
+        lower.find("sidewalk") != std::string::npos ||
+        lower.find("parking") != std::string::npos) {
+        return false;
+    }
+
+    // Only known unpaved / soft-shoulder surfaces trigger offroad detection;
+    // unknown or custom map-mod substances default to safe (false).
+    return lower.find("grass") != std::string::npos ||
+           lower.find("gravel") != std::string::npos ||
+           lower.find("dirt") != std::string::npos ||
+           lower.find("sand") != std::string::npos ||
+           lower.find("mud") != std::string::npos ||
+           lower.find("soil") != std::string::npos ||
+           lower.find("offroad") != std::string::npos ||
+           lower.find("off_road") != std::string::npos ||
+           lower.find("unpaved") != std::string::npos ||
+           lower.find("shoulder") != std::string::npos ||
+           lower.find("verge") != std::string::npos ||
+           lower.find("meadow") != std::string::npos ||
+           lower.find("forest") != std::string::npos ||
+           lower.find("turf") != std::string::npos ||
+           lower.find("clay") != std::string::npos ||
+           lower.find("swamp") != std::string::npos ||
+           lower.find("marsh") != std::string::npos ||
+           lower.find("pebble") != std::string::npos ||
+           lower.find("shingle") != std::string::npos;
 }
 
 void RecomputeWheelOffroadLocked() {
@@ -344,7 +389,7 @@ void RecomputeWheelOffroadLocked() {
     for (size_t i = 0; i < kTrackedWheels; ++i) {
         if (!current_state.wheel_on_ground[i]) continue;
         auto it = substances_map.find(current_state.wheel_substance[i]);
-        if (it != substances_map.end() && !IsPavedSubstance(it->second)) {
+        if (it != substances_map.end() && IsOffroadSubstance(it->second)) {
             offroad = true;
             break;
         }
@@ -1362,6 +1407,10 @@ SCSAPI_VOID telemetry_store_u32(const scs_string_t name, const scs_u32_t index, 
     std::lock_guard<std::mutex> lock(state_mutex);
     if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_retarder_level) == 0) {
         current_state.retarder = static_cast<float>(u);
+    } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_front) == 0) {
+        current_state.aux_front = (u != 0);
+    } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_roof) == 0) {
+        current_state.aux_roof = (u != 0);
     } else if (std::strcmp(name, SCS_TELEMETRY_CHANNEL_game_time) == 0) {
         current_state.game_time = u;
     } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wheel_substance) == 0 && index < kTrackedWheels) {
@@ -1427,10 +1476,6 @@ SCSAPI_VOID telemetry_store_bool(const scs_string_t name, const scs_u32_t index,
         current_state.low_beam = b;
     } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_high_beam) == 0) {
         current_state.high_beam = b;
-    } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_front) == 0) {
-        current_state.aux_front = b;
-    } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_roof) == 0) {
-        current_state.aux_roof = b;
     } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_beacon) == 0) {
         current_state.beacon = b;
     } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_light_brake) == 0) {
@@ -1817,6 +1862,8 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
     }
 
     version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_retarder_level, SCS_U32_NIL, SCS_VALUE_TYPE_u32, SCS_TELEMETRY_CHANNEL_FLAG_none, telemetry_store_u32, nullptr);
+    version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_front, SCS_U32_NIL, SCS_VALUE_TYPE_u32, SCS_TELEMETRY_CHANNEL_FLAG_none, telemetry_store_u32, truckCtx);
+    version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_roof, SCS_U32_NIL, SCS_VALUE_TYPE_u32, SCS_TELEMETRY_CHANNEL_FLAG_none, telemetry_store_u32, truckCtx);
     version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_engine_gear, SCS_U32_NIL, SCS_VALUE_TYPE_s32, SCS_TELEMETRY_CHANNEL_FLAG_none, telemetry_store_s32, nullptr);
     version_params->register_for_channel(SCS_TELEMETRY_TRUCK_CHANNEL_displayed_gear, SCS_U32_NIL, SCS_VALUE_TYPE_s32, SCS_TELEMETRY_CHANNEL_FLAG_none, telemetry_store_s32, nullptr);
 
@@ -1827,8 +1874,6 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         SCS_TELEMETRY_TRUCK_CHANNEL_light_parking,
         SCS_TELEMETRY_TRUCK_CHANNEL_light_low_beam,
         SCS_TELEMETRY_TRUCK_CHANNEL_light_high_beam,
-        SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_front,
-        SCS_TELEMETRY_TRUCK_CHANNEL_light_aux_roof,
         SCS_TELEMETRY_TRUCK_CHANNEL_light_beacon,
         SCS_TELEMETRY_TRUCK_CHANNEL_light_brake,
         SCS_TELEMETRY_TRUCK_CHANNEL_light_reverse,
