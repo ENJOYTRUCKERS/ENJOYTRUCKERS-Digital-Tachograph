@@ -205,11 +205,13 @@ pub fn parse_ble_blood_pressure_measurement(bytes: &[u8]) -> Option<(u16, u16, O
 
     let sys_raw = u16::from_le_bytes([bytes[1], bytes[2]]);
     let dia_raw = u16::from_le_bytes([bytes[3], bytes[4]]);
-    let mut sys = decode_sfloat16(sys_raw)?;
-    let mut dia = decode_sfloat16(dia_raw)?;
+    let sys = decode_sfloat16(sys_raw)?;
+    let dia = decode_sfloat16(dia_raw)?;
+    
+    let (mut sys_val, mut dia_val) = (sys, dia);
     if is_kpa {
-        sys *= 7.50062;
-        dia *= 7.50062;
+        sys_val *= 7.50062;
+        dia_val *= 7.50062;
     }
 
     let mut pulse = None;
@@ -221,7 +223,7 @@ pub fn parse_ble_blood_pressure_measurement(bytes: &[u8]) -> Option<(u16, u16, O
         }
     }
 
-    Some((sys.round().max(0.0) as u16, dia.round().max(0.0) as u16, pulse))
+    Some((sys_val.round().max(0.0) as u16, dia_val.round().max(0.0) as u16, pulse))
 }
 
 /// Parses BLE GATT Health Thermometer Measurement characteristic (0x2A1C, service 0x1809).

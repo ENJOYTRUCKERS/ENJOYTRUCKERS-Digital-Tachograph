@@ -81,7 +81,7 @@ export async function bridgeInvoke<T = unknown>(
   if (action) {
     await postCompanionAction(action, args ?? {});
   }
-  return undefined as T;
+  return null as T;
 }
 
 export function subscribeCompanionEvents(handlers: {

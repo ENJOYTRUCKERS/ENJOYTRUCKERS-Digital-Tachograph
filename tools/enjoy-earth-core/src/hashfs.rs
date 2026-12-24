@@ -107,7 +107,7 @@ fn decompress_gdeflate_bounded(raw: &[u8], limit: u64) -> Result<Vec<u8>, Archiv
         let v = ((bitfield >> 2) & 0x3FFFF) as usize;
         if v == 0 { 65536 } else { v }
     };
-    let expected_total = (num_tiles - 1) as u64 * 65536 + last_tile_uncompressed as u64;
+    let expected_total = (num_tiles as u64).checked_mul(65536).and_then(|x| x.checked_add(last_tile_uncompressed as u64)).ok_or_else(|| ArchiveError::Malformed("GDeflate expected total size overflow".into()))?;
     if expected_total > limit {
         return Err(ArchiveError::Malformed("GDeflate uncompressed size exceeds limit".into()));
     }
@@ -171,8 +171,10 @@ pub trait ArchiveSource: Send + Sync {
                 data: tobj,
             });
         }
-        let dds_path = parse_tobj_dds_path(&tobj)
-            .ok_or_else(|| ArchiveError::Unsupported(format!("tobj has no dds ref: {path}")))?;
+        let dds_path = match parse_tobj_dds_path(&tobj) {
+                Some(path) => path,
+                None => return Err(ArchiveError::Malformed(format!("tobj has no dds ref: {path}"))),
+            };;
         let data = self.read_file(&dds_path)?;
         Ok(RawTexture {
             width: 0,
@@ -391,7 +393,9 @@ fn read_u64_le(b: &[u8], off: usize) -> Result<u64, ArchiveError> {
 }
 
 fn decompress_zlib_bounded(raw: &[u8], max_bytes: u64) -> Result<Vec<u8>, ArchiveError> {
-    let mut dec = ZlibDecoder::new(raw);
+    let mut dec = ZlibDecoder::new(Cursor::new(raw));
+    // Note: ZlibDecoder doesn't have a .test() method in flate2, 
+    // but we handle errors during read.
     let mut out = Vec::new();
     let mut limited = dec.by_ref().take(max_bytes + 1);
     limited
@@ -479,7 +483,7 @@ pub struct HashFsV1Archive {
 impl HashFsV1Archive {
     fn open(mut file: File, file_len: u64) -> Result<Self, ArchiveError> {
         if file_len < 20 {
-            return Err(ArchiveError::Malformed("HashFS v1 header too short".into()));
+            return Err(ArchiveError::Malformed("file length is too short".into()));
         }
         let mut header = [0u8; 20];
         file.seek(SeekFrom::Start(0))?;

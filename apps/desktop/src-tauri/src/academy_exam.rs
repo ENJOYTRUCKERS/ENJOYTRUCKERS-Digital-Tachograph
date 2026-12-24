@@ -97,7 +97,7 @@ pub fn detect_recording_profile() -> SystemRecordingProfile {
     ];
 
     let (recommended_preset_id, recommendation_reason) =
-        if cpu_threads >= 6 && total_memory_gb >= 11.5 {
+        if cpu_threads >= 4 && total_memory_gb >= 11.5 {
             (
                 "high_1080p30".to_string(),
                 format!(
@@ -277,7 +277,39 @@ pub struct AcademyExamRecorder {
 
 impl Default for AcademyExamRecorder {
     fn default() -> Self {
-        Self::new()
+        Self {
+            active: false,
+            exam_id: String::new(),
+            started_instant: None,
+            last_sample_instant: None,
+            trace_rows: Vec::new(),
+            moving_intervals: Vec::new(),
+            current_moving_start: None,
+            moving_ticks: 0,
+            stationary_ticks: 0,
+            reverse_ticks: 0,
+            max_speed_kmh: 0.0,
+            gear_switch_count: 0,
+            last_gear_dir: 0,
+            max_forward_g: 0.0,
+            max_brake_g: 0.0,
+            max_lateral_g: 0.0,
+            impact_count: 0,
+            last_impact_sec: -10.0,
+            start_truck_damage: 0.0,
+            current_truck_damage: 0.0,
+            damage_initialized: false,
+            blinker_usage_count: 0,
+            hazard_usage_count: 0,
+            prev_blinker_active: false,
+            prev_hazard_active: false,
+            is_moving_now: false,
+            prev_x: None,
+            prev_z: None,
+            prev_valid_dmg: 0.0,
+            last_restart_sec: -10.0,
+            vehicle_meta: AcademyVehicleMeta::default(),
+        }
     }
 }
 
