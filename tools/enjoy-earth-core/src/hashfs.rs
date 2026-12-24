@@ -107,7 +107,10 @@ fn decompress_gdeflate_bounded(raw: &[u8], limit: u64) -> Result<Vec<u8>, Archiv
         let v = ((bitfield >> 2) & 0x3FFFF) as usize;
         if v == 0 { 65536 } else { v }
     };
-    let expected_total = (num_tiles as u64).checked_mul(65536).and_then(|x| x.checked_add(last_tile_uncompressed as u64)).ok_or_else(|| ArchiveError::Malformed("GDeflate expected total size overflow".into()))?;
+    let expected_total = ((num_tiles - 1) as u64)
+        .checked_mul(65536)
+        .and_then(|x| x.checked_add(last_tile_uncompressed as u64))
+        .ok_or_else(|| ArchiveError::Malformed("GDeflate expected total size overflow".into()))?;
     if expected_total > limit {
         return Err(ArchiveError::Malformed("GDeflate uncompressed size exceeds limit".into()));
     }
@@ -172,9 +175,9 @@ pub trait ArchiveSource: Send + Sync {
             });
         }
         let dds_path = match parse_tobj_dds_path(&tobj) {
-                Some(path) => path,
-                None => return Err(ArchiveError::Malformed(format!("tobj has no dds ref: {path}"))),
-            };;
+            Some(path) => path,
+            None => return Err(ArchiveError::Malformed(format!("tobj has no dds ref: {path}"))),
+        };
         let data = self.read_file(&dds_path)?;
         Ok(RawTexture {
             width: 0,
@@ -1681,5 +1684,29 @@ mod tests {
         fs::write(&scs_path, &out).unwrap();
         let arc = open_archive(&scs_path).unwrap();
         assert_eq!(arc.read_file("prefab/test.pmg").unwrap(), payload);
+    }
+
+    #[test]
+    fn gdeflate_single_tile_expected_total_does_not_overcount_by_64k() {
+        // DirectStorage GDeflate header: magic 0x04 0xFB, num_tiles=1, last_tile_uncompressed=100
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0x04, 0xFB]);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        let bitfield: u32 = 100u32 << 2;
+        raw.extend_from_slice(&bitfield.to_le_bytes());
+        // Tile offset table (1 tile, compressed_size=0) - malformed payload after header
+        raw.extend_from_slice(&0u32.to_le_bytes());
+
+        // With limit=100, a single tile of 100 bytes must succeed (not falsely compute 65636 > 100).
+        let out = decompress_gdeflate_bounded(&raw, 100)
+            .expect("single-tile GDeflate (100 bytes) must fit within limit=100");
+        assert_eq!(out.len(), 100);
+
+        // And with limit=99, it must be rejected for exceeding the limit.
+        let err = decompress_gdeflate_bounded(&raw, 99).unwrap_err();
+        assert!(
+            format!("{err}").contains("exceeds limit"),
+            "expected exceeds limit error for limit=99, got: {err}"
+        );
     }
 }

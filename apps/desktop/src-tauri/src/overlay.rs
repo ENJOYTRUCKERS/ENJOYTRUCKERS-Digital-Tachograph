@@ -1023,17 +1023,20 @@ mod tests {
             always_on_top: true,
             opacity: 0.92,
         };
-        let low = apply_opacity_update(&current, 0.05);
+        let mut low = current.clone();
+        apply_opacity_update(&mut low, 0.05);
         assert!(low.enabled);
         assert!(low.click_through);
         assert!(low.always_on_top);
         assert!((low.opacity - 0.25).abs() < 1e-9);
 
-        let mid = apply_opacity_update(&current, 0.56);
+        let mut mid = current.clone();
+        apply_opacity_update(&mut mid, 0.56);
         assert!(!overlay_window_props_changed(&current, &mid));
         assert!((mid.opacity - 0.56).abs() < 1e-9);
 
-        let high = apply_opacity_update(&current, 1.5);
+        let mut high = current.clone();
+        apply_opacity_update(&mut high, 1.5);
         assert!((high.opacity - 1.0).abs() < 1e-9);
     }
 }
