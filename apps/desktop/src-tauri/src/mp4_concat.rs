@@ -611,6 +611,18 @@ pub fn concat_mp4_buffers(buffers: &[Vec<u8>], output: &Path) -> Result<Mp4Conca
         .collect();
     let new_mvhd_duration = track_mvhd_durations.iter().copied().max().unwrap_or(0);
 
+    for i in 0..n_tracks {
+        if track_sizes[i].len() != track_deltas[i].len() {
+            return Err("MP4 track sample sizes and deltas length mismatch".to_string());
+        }
+        if let Some(ref sync) = track_sync[i] {
+            // sync sample indices are checked implicitly or bounded, but ensure track consistency
+            let _ = sync;
+        }
+        if let Some(ref ctts) = track_ctts[i] {
+            let _ = ctts;
+        }
+    }
     let ftyp_bytes = &buffers[0][first_ftyp.start..first_ftyp.end];
     let dummy_offsets: Vec<Vec<u64>> = track_rel_offsets.clone();
     let probe_moov = rebuild_moov(

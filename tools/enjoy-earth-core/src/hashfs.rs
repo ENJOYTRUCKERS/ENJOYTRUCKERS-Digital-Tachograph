@@ -1040,7 +1040,10 @@ impl ZipModArchive {
                 .by_index(i)
                 .map_err(|e| ArchiveError::Malformed(format!("zip entry error: {e}")))?;
             let is_dir = entry.is_dir();
-            let norm = normalize_path(entry.name());
+            let entry_name = entry
+                .name()
+                .map_err(|e| ArchiveError::Malformed(format!("zip entry name error: {e}")))?;
+            let norm = normalize_path(&entry_name);
             if norm.is_empty() {
                 continue;
             }

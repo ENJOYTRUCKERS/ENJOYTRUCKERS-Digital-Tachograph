@@ -402,6 +402,9 @@ mod win_impl {
                         self.notify_first_frame(Ok((enc_w, enc_h)));
                     }
                     Err(e) => {
+                        if let Ok(mut guard) = self.flags.encoder.lock() {
+                            *guard = None;
+                        }
                         let msg = format!("MP4 エンコーダ初期化に失敗しました: {:?}", e);
                         self.notify_first_frame(Err(msg.clone()));
                         capture_control.stop();
@@ -455,8 +458,10 @@ mod win_impl {
             }
             self.last_encoded_ticks = Some(ts_ticks);
 
-            let should_snap = self.flags.snapshot_requested.swap(false, Ordering::AcqRel)
-                || self.emitted_audio_samples == 0;
+
+
+            let snapshot_needed = self.flags.snapshot_requested.swap(false, Ordering::AcqRel);
+            let should_snap = snapshot_needed || self.emitted_audio_samples == 0;
 
             if self.flags.hdr_enabled {
                 self.convert_rgba16f_to_bottom_up_bgra(frame)?;

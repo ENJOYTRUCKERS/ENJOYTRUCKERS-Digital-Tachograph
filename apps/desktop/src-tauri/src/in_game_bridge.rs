@@ -506,7 +506,15 @@ pub fn spawn_in_game_bridge_loop(
             let frame_name: Vec<u16> = "Local\\ENJOY_DTS_FRAME_V1\0".encode_utf16().collect();
             let input_name: Vec<u16> = "Local\\ENJOY_DTS_INPUT_V1\0".encode_utf16().collect();
 
+            let mut retries = 0;
             let (frame_map, frame_ptr, input_map, input_ptr) = loop {
+                if retries >= 10 {
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.bridge_error = Some("共有メモリの初期化に失敗しました: 最大試行回数を超えました".to_string());
+                    }
+                    return;
+                }
+                retries += 1;
                 let mut sd = SecurityDescriptor([0u64; 8]);
                 let mut sa = SecurityAttributes {
                     n_length: size_of::<SecurityAttributes>() as u32,

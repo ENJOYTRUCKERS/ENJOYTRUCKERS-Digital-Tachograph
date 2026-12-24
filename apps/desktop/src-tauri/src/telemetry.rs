@@ -582,7 +582,7 @@ impl WorkType {
             WorkType::LoadArrive => "積着",
             WorkType::UnloadArrive => "卸着",
             WorkType::Rest => "休憩中",
-            WorkType::Break => "休息中",
+            WorkType::Break => "休憩",
             WorkType::Ferry => "フェリー",
             WorkType::Train => "鉄道移動",
             WorkType::Refuel => "給油中",
@@ -808,10 +808,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             telemetry_token: String::new(),
-            smart_auto_mode: true,
-            driving_view_pattern: "A".to_string(),
-            overlay_opacity: 0.92,
-            voice_enabled: true,
+            smart_auto_mode: default_true(),
+            driving_view_pattern: default_driving_pattern(),
+            overlay_opacity: default_overlay_opacity(),
+            voice_enabled: default_true(),
             voice_extra_cab_eq: false,
             lan_companion_enabled: false,
             preferred_telemetry_port: default_telemetry_port(),
@@ -824,11 +824,11 @@ impl Default for AppConfig {
             ignition_off_behavior: default_ignition_off_behavior(),
             ignition_shutdown_delay_sec: default_ignition_shutdown_delay_sec(),
             vehicle_mode: VehicleMode::Truck,
-            vehicle_mode_auto: true,
+            vehicle_mode_auto: default_true(),
             auto_empty_after_unload: false,
-            hardware_frame_enabled: true,
+            hardware_frame_enabled: default_true(),
             six_status_widget_enabled: false,
-            dts_teal_theme: true,
+            dts_teal_theme: default_true(),
             custom_work_labels: HashMap::new(),
             feature_flags: HashMap::new(),
             dashcam: crate::dashcam::DashcamConfig::default(),
@@ -851,7 +851,8 @@ pub fn get_config_path(app: &tauri::AppHandle) -> PathBuf {
 
 fn get_crypto_key() -> Result<Key<Aes256Gcm>, String> {
     let hw_id = match machine_uid::get() {
-        Ok(id) => id,
+        Ok(id) if !id.trim().is_empty() => id,
+        Ok(_) => return Err("Machine UID is empty".to_string()),
         Err(e) => {
             eprintln!("Failed to get machine UID: {}", e);
             return Err(format!("Failed to get machine UID: {}", e));
