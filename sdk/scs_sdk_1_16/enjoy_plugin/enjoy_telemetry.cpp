@@ -307,23 +307,8 @@ uint64_t NowMs() {
 }
 
 void CopySafeStr(char* dst, size_t dstSize, const char* src) {
-    if (!src) {
-    if (dst && dstSize > 0) {
-        dst[0] = '\0';
-    }
-    return;
-}
-if (!dst || dstSize == 0) {
-    // Handle dst being null or dstSize being 0
-    return;
-}
-        if (dst && dstSize > 0) {
-            dst[0] = '\0';
-        }
-        return;
-    }
     if (!dst || dstSize == 0) return;
-    if (std::strlen(src) >= dstSize) {
+    if (!src) {
         dst[0] = '\0';
         return;
     }
@@ -331,12 +316,8 @@ if (!dst || dstSize == 0) {
     dst[dstSize - 1] = '\0';
 }
 
-
 double FiniteOrZero(double v) {
-    if (std::isfinite(v)) {
-        return v;
-    }
-    return 0.0;
+    return std::isfinite(v) ? v : 0.0;
 }
 
 std::string ToLowerAscii(const std::string& input) {
@@ -404,7 +385,6 @@ bool IsOffroadSubstance(const std::string& name) {
 }
 
 void RecomputeWheelOffroadLocked() {
-    std::lock_guard<std::mutex> lock(state_mutex);
     bool offroad = false;
     for (size_t i = 0; i < kTrackedWheels; ++i) {
         if (!current_state.wheel_on_ground[i]) continue;
@@ -414,7 +394,7 @@ void RecomputeWheelOffroadLocked() {
             break;
         }
     }
-
+    current_state.wheel_offroad = offroad;
 }
 
 void AppendEscapedStrContent(std::string& out, const char* val) {
@@ -468,7 +448,7 @@ void AppendJsonBool(std::string& out, const char* key, bool val, bool leadingCom
 }
 
 void AppendJsonVec3(std::string& out, const char* key, float x, float y, float z, bool leadingComma = true) {
-    char buf[256];
+    char buf[160];
     std::snprintf(
         buf,
         sizeof(buf),
@@ -496,7 +476,7 @@ void AppendJsonWheelsArray(
     for (size_t i = 0; i < limit; ++i) {
         const WheelConfigState& w = wheels[i];
         if (!w.has_pos) continue;
-        
+        if (!first) out.push_back(',');
         first = false;
         out.push_back('{');
         AppendJsonDouble(out, "x", w.x, false);
@@ -511,49 +491,7 @@ void AppendJsonWheelsArray(
     out.push_back(']');
 }
 
-        const bool comma = !first;
-        switch (cur->value.type) {
-            case SCS_VALUE_TYPE_bool:
-                AppendJsonBool(out, cur->name, cur->value.value_bool.value != 0, comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_s32:
-                AppendJsonInt(out, cur->name, static_cast<long long>(cur->value.value_s32.value), comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_u32:
-                AppendJsonInt(out, cur->name, static_cast<long long>(cur->value.value_u32.value), comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_s64:
-                AppendJsonInt(out, cur->name, static_cast<long long>(cur->value.value_s64.value), comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_u64:
-                AppendJsonInt(out, cur->name, static_cast<long long>(cur->value.value_u64.value), comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_float:
-                AppendJsonDouble(out, cur->name, static_cast<double>(cur->value.value_float.value), comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_double:
-                AppendJsonDouble(out, cur->name, cur->value.value_double.value, comma);
-                first = false;
-                break;
-            case SCS_VALUE_TYPE_string:
-                AppendJsonString(out, cur->name, cur->value.value_string.value, comma);
-                first = false;
-                break;
-            default:
-                break;
-        }
-    }
-    out.push_back('}');
-    return out;
-}
-    if (!attributes) return "";
-
+std::string SerializeNamedAttributesJson(const scs_named_value_t* attributes) {
     std::string out;
     out.reserve(512);
     out.push_back('{');
@@ -603,10 +541,7 @@ void AppendJsonWheelsArray(
 
 void LoadConfig() {
 #ifdef _WIN32
-    char ini_path[MAX_PATH + 1] = {};
-    char token[MAX_PATH + 1] = {};
-    char desktop_ip[MAX_PATH + 1] = {};
-    char portal_host[MAX_PATH + 1] = {};
+    char ini_path[MAX_PATH] = {};
     HMODULE hModule = NULL;
     if (GetModuleHandleExA(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -630,7 +565,7 @@ void LoadConfig() {
         desktop_port = GetPrivateProfileIntA("Settings", "ServerPort", 3001, ini_path);
         in_game_dx11_enabled = GetPrivateProfileIntA("Settings", "InGameDx11", 1, ini_path) != 0;
 
-        char explicit_portal_host[129] = {};
+        char explicit_portal_host[128] = {};
         GetPrivateProfileStringA("Settings", "PortalHost", "", explicit_portal_host, sizeof(explicit_portal_host), ini_path);
         const int explicit_portal_port = GetPrivateProfileIntA("Settings", "PortalPort", 0, ini_path);
 
@@ -651,7 +586,6 @@ void LoadConfig() {
 }
 
 bool CheckAndReloadConfigIfModified() {
-    std::lock_guard<std::mutex> lock(state_mutex);
 #ifdef _WIN32
     if (ini_file_path[0] == '\0') {
         return false;
@@ -1040,18 +974,12 @@ void DesktopSenderLoop() {
     HINTERNET hInternet = InternetOpenA("ENJOYTRUCKERS-Telemetry/2.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) return;
 
-    DWORD timeoutMs = 2000;
+    DWORD timeoutMs = 200;
     InternetSetOptionA(hInternet, INTERNET_OPTION_CONNECT_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
     InternetSetOptionA(hInternet, INTERNET_OPTION_SEND_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
     InternetSetOptionA(hInternet, INTERNET_OPTION_RECEIVE_TIMEOUT, &timeoutMs, sizeof(timeoutMs));
 
-    if (desktop_ip == NULL) {
-    desktop_ip = "127.0.0.1";
-}
-if (desktop_ip == NULL) {
-    desktop_ip = "127.0.0.1";
-}
-HINTERNET hConnectDesktop = InternetConnectA(
+    HINTERNET hConnectDesktop = InternetConnectA(
         hInternet,
         desktop_ip,
         static_cast<INTERNET_PORT>(desktop_port),
@@ -1212,7 +1140,6 @@ void PortalFallbackLoop() {
         }
 
         if (!hConnectPortal) {
-    std::lock_guard<std::mutex> token_lock(token_mutex);
             hConnectPortal = InternetConnectA(
                 hInternet,
                 portal_host,

@@ -499,7 +499,7 @@ pub fn concat_mp4_segments(inputs: &[PathBuf], output: &Path) -> Result<Mp4Conca
         let _ = fs::create_dir_all(parent);
     }
     if inputs.len() == 1 {
-        let bytes = fs::copy(&inputs[0], output).map_err(|e| format!("Failed to copy MP4 segment: {}", e))?;;
+        let bytes = fs::copy(&inputs[0], output).map_err(|e| format!("Failed to copy MP4 segment: {}", e))?;
         return Ok(Mp4ConcatStats {
             input_count: 1,
             total_bytes: bytes,
@@ -557,10 +557,6 @@ pub fn concat_mp4_buffers(buffers: &[Vec<u8>], output: &Path) -> Result<Mp4Conca
         .map(|t| t.ctts_offsets.as_ref().map(|_| Vec::new()))
         .collect();
     let mut track_durations: Vec<u64> = vec![0; n_tracks];
-
-if track_durations.iter().any(|&d| d == 0) {
-    return Err("One or more track durations are zero".to_string());
-}
     let mut track_rel_offsets: Vec<Vec<u64>> = vec![Vec::new(); n_tracks];
     let mut mdat_payload: Vec<u8> = Vec::new();
 

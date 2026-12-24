@@ -262,10 +262,7 @@ where
     // Validate every manifest path, hash format, and symlink chain locally BEFORE any network I/O
     let mut hash_to_file: HashMap<String, (PathBuf, u64)> = HashMap::new();
     for f in &manifest.files {
-        if fs::symlink_metadata(&cfg.staging_dir.join(&f.path)).map_or(false, |m| m.file_type().is_symlink()) {
-    return Err(CoreError::Sync(format!("{} is a symlink", f.path)));
-}
-validate_rel_path(&f.path)?;
+        validate_rel_path(&f.path)?;
         if !is_lowercase_hex_sha256(&f.sha256) {
             return Err(CoreError::Sync(format!(
                 "invalid sha256 digest in build-manifest.json for {}",
@@ -340,11 +337,7 @@ validate_rel_path(&f.path)?;
         let auth_ref = &auth_header;
         let cb_ref = &progress_cb;
 
-        thread::scope(|s| { // 確保スレッドスコープ終了時のスレッド終了確認
-            let handles: Vec<_> = (0..worker_count).map(|_| s.spawn(move || { /* スレッド処理 */ })).collect();
-            for handle in handles {
-                handle.join().unwrap();
-            }
+        thread::scope(|s| {
             for _ in 0..worker_count {
                 let ufiles = Arc::clone(&uploaded_files);
                 let ubytes = Arc::clone(&uploaded_bytes);
