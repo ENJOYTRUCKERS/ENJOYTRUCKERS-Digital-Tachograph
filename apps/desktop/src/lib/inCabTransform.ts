@@ -112,6 +112,17 @@ export function computeHomographyMatrix3d(
     sy + offsets[i][1],
   ]);
 
+  for (const [x, y] of src) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
+  }
+  for (const [x, y] of dst) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      return null;
+    }
+  }
+
   // Reject self-intersecting / collapsed quads using signed triangle area
   const signedArea = (a: [number, number], b: [number, number], c: [number, number]) =>
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);

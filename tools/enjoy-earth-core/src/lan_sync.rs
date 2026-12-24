@@ -185,7 +185,17 @@ fn upload_blob_with_retry(
         if attempt > 0 {
             thread::sleep(Duration::from_millis(150 * (1u64 << attempt)));
         }
-        let file = File::open(file_path)?;
+        let file = match File::open(file_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let err_msg = format!("failed to open file {}: {e}", file_path.display());
+                if attempt < 2 {
+                    last_err = Some(err_msg);
+                    continue;
+                }
+                return Err(CoreError::Sync(err_msg));
+            }
+        };
         let res = agent
             .put(url)
             .set("Authorization", auth_header)

@@ -324,10 +324,9 @@ impl AutoUpdaterManager {
     }
 
     pub fn snapshot_status(&self) -> AutoUpdaterStatus {
-        self.status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_else(|_| AutoUpdaterStatus {
+        match self.status.lock() {
+            Ok(s) => s.clone(),
+            Err(_) => AutoUpdaterStatus {
                 enabled: false,
                 phase: "error".to_string(),
                 current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -335,7 +334,8 @@ impl AutoUpdaterManager {
                 last_checked_unix: None,
                 blocked_reason: None,
                 last_error: Some("updater status lock poisoned".to_string()),
-            })
+            },
+        }
     }
 
     #[allow(dead_code)]

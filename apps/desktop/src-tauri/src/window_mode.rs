@@ -119,6 +119,15 @@ pub fn apply_window_display_config(
         .or_else(|| monitors.first());
 
     let result = (|| -> Result<(), String> {
+        let want_decorations = !cfg.borderless_fixed && !ov_state.enabled;
+        let _ = window.set_decorations(want_decorations);
+        if want_decorations {
+            crate::overlay::restore_windows_decorations(&window);
+            let _ = window.set_shadow(true);
+        } else {
+            let _ = window.set_shadow(false);
+        }
+
         if cfg.always_fullscreen {
             if let Some(mon) = target_mon {
                 let _ = window.set_fullscreen(false);
@@ -132,14 +141,6 @@ pub fn apply_window_display_config(
                 .map_err(|e| format!("Failed to enter fullscreen: {}", e))?;
         } else {
             let _ = window.set_fullscreen(false);
-            let want_decorations = !cfg.borderless_fixed && !ov_state.enabled;
-            let _ = window.set_decorations(want_decorations);
-            if want_decorations {
-                crate::overlay::restore_windows_decorations(&window);
-                let _ = window.set_shadow(true);
-            } else {
-                let _ = window.set_shadow(false);
-            }
 
             if let Some(mon) = target_mon {
                 let target_bounds = if let Some(ref b) = cfg.saved_bounds {

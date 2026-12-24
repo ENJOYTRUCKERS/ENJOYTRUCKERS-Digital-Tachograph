@@ -494,11 +494,8 @@ pub fn overlay_window_props_changed(prev: &OverlayState, next: &OverlayState) ->
         || prev.always_on_top != next.always_on_top
 }
 
-pub fn apply_opacity_update(current: &OverlayState, opacity: f64) -> OverlayState {
-    OverlayState {
-        opacity: opacity.clamp(0.25, 1.0),
-        ..current.clone()
-    }
+pub fn apply_opacity_update(current: &mut OverlayState, opacity: f64) {
+    current.opacity = opacity.clamp(0.25, 1.0);
 }
 
 #[tauri::command]
@@ -509,9 +506,8 @@ pub fn set_overlay_opacity(
 ) -> Result<OverlayState, String> {
     let next = {
         let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
-        let updated = apply_opacity_update(&guard, opacity);
-        *guard = updated.clone();
-        updated
+        apply_opacity_update(&mut guard, opacity);
+        guard.clone()
     };
     let mut cfg = read_app_config(&app);
     cfg.overlay_opacity = next.opacity;
@@ -529,17 +525,14 @@ pub fn set_overlay_mode(
     always_on_top: bool,
     opacity: f64,
 ) -> Result<OverlayState, String> {
-    let next = OverlayState {
-        enabled,
-        click_through: if enabled { click_through } else { false },
-        always_on_top: if enabled { always_on_top } else { false },
-        opacity: opacity.clamp(0.25, 1.0),
-    };
-    let prev = {
+    let (prev, next) = {
         let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
-        let old = guard.clone();
-        *guard = next.clone();
-        old
+        let prev = guard.clone();
+        guard.enabled = enabled;
+        guard.click_through = if enabled { click_through } else { false };
+        guard.always_on_top = if enabled { always_on_top } else { false };
+        guard.opacity = opacity.clamp(0.25, 1.0);
+        (prev, guard.clone())
     };
     let mut cfg = read_app_config(&app);
     cfg.overlay_opacity = next.opacity;

@@ -96,7 +96,7 @@ impl GeofenceEvaluator {
                     zone_id: zone.id.clone(),
                     zone_name: zone.name.clone(),
                     transition: GeofenceTransitionKind::Exit,
-                    suppress_recording: false,
+                    suppress_recording: zone.suppress_recording,
                     auto_city_road: false,
                     voice_caution: false,
                     caution_text: None,

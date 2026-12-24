@@ -73,10 +73,10 @@ function getAudioContext(): AudioContext | null {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (Ctx) {
       audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
     }
-  }
-  if (audioCtx && audioCtx.state === "suspended") {
-    audioCtx.resume().catch(() => {});
   }
   return audioCtx;
 }
@@ -94,9 +94,13 @@ function setCachedBuffer(key: string, buf: AudioBuffer): void {
     bufferCache.delete(key);
   }
   bufferCache.set(key, buf);
-  if (bufferCache.size > MAX_BUFFER_CACHE_ENTRIES) {
+  while (bufferCache.size > MAX_BUFFER_CACHE_ENTRIES) {
     const oldest = bufferCache.keys().next().value;
-    if (oldest !== undefined) bufferCache.delete(oldest);
+    if (oldest !== undefined) {
+      bufferCache.delete(oldest);
+    } else {
+      break;
+    }
   }
 }
 
