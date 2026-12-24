@@ -1,6 +1,6 @@
 [package]
 name = "desktop"
-version = "0.1.63"
+version = "0.1.64"
 description = "ENJOYTRUCKERS Digital Tachograph Client"
 authors = ["ENJOYTRUCKERS"]
 edition = "2021"
@@ -22,7 +22,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2.12.7", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,7 +37,7 @@ base64 = "0.22.1"
 sha2 = "0.11.0"
 rand = "0.10.1"
 flate2 = "1"
-tauri-plugin-updater = "2.10.1"
+tauri-plugin-updater = "2.14.1"
 tauri-plugin-dialog = "2.7.1"
 tauri-plugin-process = "2.3.1"
 tauri-plugin-autostart = "2.5.1"

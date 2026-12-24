@@ -178,9 +178,15 @@ export function computeCabinShakeOffset(
   const ox = Number.isFinite(telemetry.cabin_offset_x ?? 0)
     ? (telemetry.cabin_offset_x ?? 0)
     : 0;
+  if (!Number.isFinite(ox)) {
+    return { x: 0, y: 0 };
+  }
   const oy = Number.isFinite(telemetry.cabin_offset_y ?? 0)
     ? (telemetry.cabin_offset_y ?? 0)
     : 0;
+  if (!Number.isFinite(oy)) {
+    return { x: 0, y: 0 };
+  }
   // Convert meters to subtle screen pixels and clamp strictly within +-12px
   return {
     x: clamp(ox * 120 * safeStrength, -MAX_CABIN_SHAKE_PX, MAX_CABIN_SHAKE_PX),
