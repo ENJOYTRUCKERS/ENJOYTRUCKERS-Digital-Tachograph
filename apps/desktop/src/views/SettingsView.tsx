@@ -35,7 +35,9 @@ import type {
   EarthExtractProgressEvent,
   EarthSyncProgressEvent,
   EarthSyncReport,
+  GameDisplayModeInfo,
   InCabConfig,
+  InCabRuntimeState,
   InGameRenderStatus,
   MonitorInfo,
   OverlayState,
@@ -712,6 +714,8 @@ interface SettingsViewProps {
   portalUrl?: string;
   portStatus?: TelemetryPortStatus | null;
   inCabConfig?: InCabConfig | null;
+  inCabRuntime?: InCabRuntimeState | null;
+  gameDisplayModes?: GameDisplayModeInfo[];
   windowDisplayConfig?: WindowDisplayConfig | null;
   monitors?: MonitorInfo[];
   ignitionPowerMode?: "always_on" | "electric" | "engine";
@@ -795,6 +799,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   portalUrl = "https://portal.truckers.jp",
   portStatus = null,
   inCabConfig = null,
+  inCabRuntime = null,
+  gameDisplayModes = [],
   windowDisplayConfig = null,
   monitors = [],
   ignitionPowerMode = "always_on",
@@ -1230,6 +1236,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="flex flex-wrap items-center gap-1.5">
                 <span
                   className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-[2px] ${
+                    inCabRuntime?.gameDetected
+                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                      : "bg-white/5 text-zinc-400 border border-white/10"
+                  }`}
+                >
+                  {inCabRuntime?.gameDetected ? "ETS2/ATS 検出中" : "ゲーム起動待ち"}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 text-[10px] font-mono font-bold rounded-[2px] ${
                     !pluginDx11Enabled
                       ? "bg-white/5 text-zinc-400 border border-white/10"
                       : inGameStatus?.dx11Faulted
@@ -1259,6 +1274,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span>Overwolf共存モード</span>
                   </span>
                 )}
+                {(inGameStatus?.detectedOverlays?.length ?? 0) > 0 && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-bold rounded-[2px] bg-indigo-500/15 text-indigo-200 border border-indigo-400/40">
+                    <ShieldCheck className="w-3 h-3 shrink-0" />
+                    <span>他プラグイン共存保護モード</span>
+                  </span>
+                )}
                 {onToggleInGameNavEmbed && (
                   <button
                     type="button"
@@ -1278,6 +1299,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
+            {gameDisplayModes.some((m) => m.fullscreenExclusive) && (
+              <div className="flex items-start gap-1.5 text-[10px] text-amber-200 bg-amber-500/10 border border-amber-400/40 px-2.5 py-1.5 rounded-[2px]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                <div className="leading-snug">
+                  <span className="font-bold">
+                    排他フルスクリーン設定を検出（
+                    {gameDisplayModes
+                      .filter((m) => m.fullscreenExclusive)
+                      .map((m) => m.game)
+                      .join(" / ")}
+                    ）：
+                  </span>
+                  ゲーム内グラフィック設定を「ウィンドウ（ボーダーレス）」へ変更すると、ゲーム内操作オーバーレイが確実に表示されます。
+                </div>
+              </div>
+            )}
+
+            {/* Mode selector: Hybrid vs Native-only */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={pluginDx11Saving}
+                onClick={() => {
+                  onTogglePluginDx11?.(true);
+                  onToggleInGameNavEmbed?.(true);
+                  if (!inCabConfig.enabled) {
+                    onUpdateInCabConfig({ ...inCabConfig, enabled: true });
+                  }
+                }}
+                className={`p-2 rounded-[2px] border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ff1155] ${
+                  pluginDx11Enabled
+                    ? "bg-[#3ca4d4]/20 border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#2a2e45] text-zinc-300 hover:border-white/25"
+                }`}
+              >
+                <div className="text-[11px] font-bold">ハイブリッド（推奨）</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5 leading-snug">
+                  DX11 車内3Dナビ自動埋込 ＋ ワンキー操作オーバーレイ
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={pluginDx11Saving}
+                onClick={() => {
+                  onTogglePluginDx11?.(false);
+                  if (!inCabConfig.enabled) {
+                    onUpdateInCabConfig({ ...inCabConfig, enabled: true });
+                  }
+                }}
+                className={`p-2 rounded-[2px] border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ff1155] ${
+                  !pluginDx11Enabled
+                    ? "bg-[#ff1155]/15 border-[#ff1155] text-white"
+                    : "bg-[#0e101c] border-[#2a2e45] text-zinc-300 hover:border-white/25"
+                }`}
+              >
+                <div className="text-[11px] font-bold">ネイティブ透過のみ（完全非干渉）</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5 leading-snug">
+                  DX11フックを完全停止し、他プラグインとの干渉ゼロで動作
+                </div>
+              </button>
+            </div>
+
             {onTogglePluginDx11 && (
               <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0e101c] border border-[#2a2e45] px-2.5 py-2 rounded-[2px]">
                 <div className="space-y-0.5 min-w-0">
@@ -1286,7 +1369,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <span>ゲーム内 DX11 描画フック (InGameDx11)</span>
                   </div>
                   <p className="text-[10px] text-zinc-400 leading-snug">
-                    Trucky (Overwolf) 等との共存に最適化済みです。万一ゲーム起動時に描画不安定が発生する場合は OFF にできます（次回ゲーム起動時から反映）。
+                    他社オーバーレイとの共存保護（WARPプローブ・遅延接続・WndProc非フック）に対応しています。描画不安定時は OFF にできます（次回ゲーム起動時から反映）。
                   </p>
                 </div>
                 <button
@@ -1317,7 +1400,68 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </p>
             )}
 
+            {/* Behavior toggles */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateInCabConfig({
+                    ...inCabConfig,
+                    auto_return_to_game: !(inCabConfig.auto_return_to_game ?? true),
+                  })
+                }
+                className={`px-2 py-1.5 rounded-[2px] border font-bold ${
+                  (inCabConfig.auto_return_to_game ?? true)
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                操作後に自動でゲームへ復帰: {(inCabConfig.auto_return_to_game ?? true) ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateInCabConfig({
+                    ...inCabConfig,
+                    hide_overlay_when_dx11_nav_active: !(inCabConfig.hide_overlay_when_dx11_nav_active ?? true),
+                  })
+                }
+                className={`px-2 py-1.5 rounded-[2px] border font-bold ${
+                  (inCabConfig.hide_overlay_when_dx11_nav_active ?? true)
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                DX11埋込中は重複非表示: {(inCabConfig.hide_overlay_when_dx11_nav_active ?? true) ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateInCabConfig({
+                    ...inCabConfig,
+                    auto_show_with_game: !(inCabConfig.auto_show_with_game ?? true),
+                  })
+                }
+                className={`px-2 py-1.5 rounded-[2px] border font-bold ${
+                  (inCabConfig.auto_show_with_game ?? true)
+                    ? "bg-[#193044] border-[#3ca4d4] text-white"
+                    : "bg-[#0e101c] border-[#25283d] text-zinc-400"
+                }`}
+              >
+                ゲームと自動追従表示: {(inCabConfig.auto_show_with_game ?? true) ? "ON" : "OFF"}
+              </button>
+            </div>
+
             <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              {onOpenInCabPlacement && (
+                <button
+                  type="button"
+                  onClick={onOpenInCabPlacement}
+                  className="px-2 py-1 bg-[#ff1155] hover:bg-[#e00e4b] text-white font-bold rounded-[2px]"
+                >
+                  車内ナビ位置を調整 ({inCabConfig.placement_mode_hotkey || "Alt+P"})
+                </button>
+              )}
               {onCycleInGameNavTarget && (
                 <button
                   type="button"
@@ -1336,16 +1480,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onClick={onResetInGameExtraScreen}
                   className="px-2 py-1 bg-[#2d2f45] hover:bg-[#3d3f5a] text-white font-bold rounded-[2px]"
                 >
-                  追加スクリーン初期位置 (Left Alt+Q)
+                  DX11 自動検出へ戻す
                 </button>
               )}
-              {inCabConfig.enabled && onOpenInCabPlacement && (
+              {onResetWindowNormal && (
                 <button
                   type="button"
-                  onClick={onOpenInCabPlacement}
-                  className="px-2 py-1 bg-[#ff1155] hover:bg-[#e00e4b] text-white font-bold rounded-[2px]"
+                  onClick={onResetWindowNormal}
+                  className="px-2 py-1 bg-[#4e4c73] hover:bg-[#5c5a86] text-white font-bold rounded-[2px]"
                 >
-                  デスクトップ配置調整を開く ({inCabConfig.placement_mode_hotkey || "F9"})
+                  通常ウィンドウへ戻す
                 </button>
               )}
               <button
@@ -1362,22 +1506,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     : "bg-[#2d2f45] text-zinc-300"
                 }`}
               >
-                別ウィンドウ透過フォールバック: {inCabConfig.enabled ? "有効" : "無効"}
+                インキャブ連携オーバーレイ: {inCabConfig.enabled ? "有効" : "無効"}
               </button>
             </div>
 
-            <div className="bg-[#0e101c] border border-[#2a2e45] p-2 rounded-[2px] grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 text-[10px] text-zinc-300">
-              <div><kbd className="font-mono text-white font-bold">F8</kbd> 追加スクリーン ON/OFF</div>
-              <div><kbd className="font-mono text-white font-bold">F9</kbd> 配置モード ON/OFF</div>
-              <div><kbd className="font-mono text-white font-bold">ホイール</kbd> サイズ変更</div>
-              <div><kbd className="font-mono text-white font-bold">A / D</kbd> 左右回転</div>
-              <div><kbd className="font-mono text-white font-bold">W / S</kbd> 上下傾き</div>
-              <div><kbd className="font-mono text-white font-bold">Q / E</kbd> 手前 / 奥</div>
-              <div><kbd className="font-mono text-white font-bold">Enter</kbd> 配置を確定・保存</div>
-              <div><kbd className="font-mono text-white font-bold">Esc</kbd> 変更を戻す</div>
-              <div><kbd className="font-mono text-white font-bold">Left Alt+Q</kbd> 初期位置へ戻す</div>
-              <div><kbd className="font-mono text-white font-bold">Left Alt+N</kbd> 純正ナビ枠切替</div>
-              <div><kbd className="font-mono text-white font-bold">Ctrl+1</kbd> タッチ操作 ON/OFF</div>
+            <div className="bg-[#0e101c] border border-[#2a2e45] p-2 rounded-[2px] space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
+                <span className="font-bold text-zinc-200">ゲーム内ショートカット（ETS2/ATS前面時のみ反応）</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateInCabConfig({
+                      ...inCabConfig,
+                      interact_hotkey: "Alt+T",
+                      toggle_visible_hotkey: "Alt+H",
+                      placement_mode_hotkey: "Alt+P",
+                      cycle_nav_target_hotkey: "Alt+N",
+                      hotkey_schema_version: 2,
+                    })
+                  }
+                  className="px-1.5 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-200 font-bold rounded-[2px]"
+                >
+                  推奨キーへ戻す
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1 text-[10px] text-zinc-300">
+                <div><kbd className="font-mono text-white font-bold">{inCabConfig.interact_hotkey || "Alt+T"}</kbd> マウス操作 ON/OFF</div>
+                <div><kbd className="font-mono text-white font-bold">{inCabConfig.toggle_visible_hotkey || "Alt+H"}</kbd> 表示 ON/OFF</div>
+                <div><kbd className="font-mono text-white font-bold">{inCabConfig.placement_mode_hotkey || "Alt+P"}</kbd> 位置調整 ON/OFF</div>
+                <div><kbd className="font-mono text-white font-bold">Left Alt+N</kbd> 純正ナビ枠切替</div>
+                <div><kbd className="font-mono text-white font-bold">Esc</kbd> 操作終了・ゲーム復帰</div>
+                <div><kbd className="font-mono text-white font-bold">枠外クリック</kbd> 操作終了・復帰</div>
+                <div><kbd className="font-mono text-white font-bold">Left Alt+Q</kbd> 初期位置へ戻す</div>
+                <div><kbd className="font-mono text-white font-bold">Ctrl+Shift+L</kbd> 緊急ロック解除</div>
+              </div>
             </div>
 
             {inGameStatus?.bridgeError && (
@@ -1387,7 +1549,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             <p className="text-[10px] text-zinc-400 leading-snug">
-              ETS2 / ATS (DirectX 11) 起動中は追加ソフト不要で純正ナビ画面へ自動埋め込みされます。位置・ナビ枠は車種ごとに自動保存され、他ツールと競合しないショートカットへ統一済みです（デスクトップ画面を最小化すると映像更新が止まるため、通常表示または背面配置のままご利用ください）。
+              主要車種ごとのダッシュボード純正ナビ位置が自動で適用され、手動調整した位置は車種別に自動保存されます。操作キー（{inCabConfig.interact_hotkey || "Alt+T"}）でマウス操作モードに入ると本物のデジタコ画面を直接クリックでき、操作後は自動でゲームへ復帰します。
             </p>
           </div>
         )}

@@ -95,9 +95,9 @@ pub struct AppState {
     pub last_tick: Mutex<Instant>,
     pub prev_paused: Mutex<bool>,
     pub prev_sim_time: Mutex<f64>,
-    pub prev_cargo_loaded: Mutex<bool>,
+    pub prev_cargo_loaded: Mutex<Option<bool>>,
     pub last_gameplay_seq: Mutex<u64>,
-    pub last_smart_proposal_unix: Mutex<u64>,
+    pub last_smart_proposal: Mutex<(Option<String>, u64)>,
     pub active_telemetry_port: Arc<AtomicU16>,
     pub preferred_telemetry_port: Arc<AtomicU16>,
     pub telemetry_port_fallback: Arc<AtomicBool>,
@@ -128,6 +128,35 @@ pub fn detect_cargo_loaded_rising_edge(
     let rising = current_cargo_loaded && !*prev_cargo_loaded;
     *prev_cargo_loaded = current_cargo_loaded;
     rising
+}
+
+pub fn evaluate_cargo_loaded_transition(
+    prev_cargo_loaded: &mut Option<bool>,
+    current_cargo_loaded: bool,
+) -> (bool, bool) {
+    match *prev_cargo_loaded {
+        None => {
+            *prev_cargo_loaded = Some(current_cargo_loaded);
+            (current_cargo_loaded, false)
+        }
+        Some(prev) => {
+            *prev_cargo_loaded = Some(current_cargo_loaded);
+            let rising = current_cargo_loaded && !prev;
+            (rising, rising)
+        }
+    }
+}
+
+pub fn should_emit_smart_proposal(
+    last: &mut (Option<String>, u64),
+    work_type: &str,
+    now_secs: u64,
+) -> bool {
+    if last.0.as_deref() == Some(work_type) && now_secs.saturating_sub(last.1) < 10 {
+        return false;
+    }
+    *last = (Some(work_type.to_string()), now_secs);
+    true
 }
 
 fn work_type_to_status(wt: &WorkType) -> WorkStatus {
@@ -1062,16 +1091,39 @@ fn spawn_telemetry_listener(
                             }
                         }
 
-                        let cargo_loaded_rising = {
+                        let (should_mark_loaded, should_propose_loading) = {
                             if let Ok(mut prev_loaded) = state.prev_cargo_loaded.lock() {
-                                detect_cargo_loaded_rising_edge(&mut prev_loaded, parsed.cargo_loaded)
+                                evaluate_cargo_loaded_transition(
+                                    &mut prev_loaded,
+                                    parsed.cargo_loaded,
+                                )
                             } else {
-                                false
+                                (false, false)
                             }
                         };
-                        if cargo_loaded_rising && !ws.is_loaded {
+                        if should_mark_loaded && !ws.is_loaded {
                             ws.is_loaded = true;
                             ws_updated = Some(ws.clone());
+                        }
+                        if should_propose_loading
+                            && ws.status != WorkStatus::Idle
+                            && ws.work_type != WorkType::Loading
+                            && ws.work_type != WorkType::BusBoarding
+                        {
+                            let is_bus = ws.vehicle_mode == VehicleMode::Bus;
+                            smart_proposals.push(SmartWorkProposal {
+                                suggested_work_type: if is_bus {
+                                    "bus_boarding".to_string()
+                                } else {
+                                    "loading".to_string()
+                                },
+                                reason: if is_bus {
+                                    "運行開始（乗客乗車）を検知しました".to_string()
+                                } else {
+                                    "積荷の積込（荷積）を検知しました".to_string()
+                                },
+                                auto_applied: ws.is_smart_auto_mode,
+                            });
                         }
 
                         if ws.status != WorkStatus::Idle {
@@ -1170,11 +1222,13 @@ fn spawn_telemetry_listener(
                                         }
                                     }
                                 }
-                                smart_proposals.push(SmartWorkProposal {
-                                    suggested_work_type: "ferry".to_string(),
-                                    reason: "フェリー乗船を検知しました".to_string(),
-                                    auto_applied: ws.is_smart_auto_mode,
-                                });
+                                if ws.status != WorkStatus::Idle {
+                                    smart_proposals.push(SmartWorkProposal {
+                                        suggested_work_type: "ferry".to_string(),
+                                        reason: "フェリー乗船を検知しました".to_string(),
+                                        auto_applied: ws.is_smart_auto_mode,
+                                    });
+                                }
                             } else if gev.id.contains("train") {
                                 let amount = gev
                                     .attributes
@@ -1189,55 +1243,60 @@ fn spawn_telemetry_listener(
                                         }
                                     }
                                 }
-                                smart_proposals.push(SmartWorkProposal {
-                                    suggested_work_type: "train".to_string(),
-                                    reason: "ユーロトンネル・鉄道乗車を検知しました".to_string(),
-                                    auto_applied: ws.is_smart_auto_mode,
-                                });
+                                if ws.status != WorkStatus::Idle {
+                                    smart_proposals.push(SmartWorkProposal {
+                                        suggested_work_type: "train".to_string(),
+                                        reason: "ユーロトンネル・鉄道乗車を検知しました".to_string(),
+                                        auto_applied: ws.is_smart_auto_mode,
+                                    });
+                                }
                             } else if gev.id.contains("job.delivered") {
-                                smart_proposals.push(SmartWorkProposal {
-                                    suggested_work_type: "unloading".to_string(),
-                                    reason: if ws.vehicle_mode == VehicleMode::Bus {
-                                        "到着・降車完了を検知しました".to_string()
-                                    } else {
-                                        "配送完了（荷卸）を検知しました".to_string()
-                                    },
-                                    auto_applied: ws.is_smart_auto_mode,
-                                });
+                                if ws.status != WorkStatus::Idle {
+                                    smart_proposals.push(SmartWorkProposal {
+                                        suggested_work_type: "unloading".to_string(),
+                                        reason: if ws.vehicle_mode == VehicleMode::Bus {
+                                            "到着・降車完了を検知しました".to_string()
+                                        } else {
+                                            "配送完了（荷卸）を検知しました".to_string()
+                                        },
+                                        auto_applied: ws.is_smart_auto_mode,
+                                    });
+                                }
                             } else if gev.id.contains("job.started") {
-                                let is_bus = ws.vehicle_mode == VehicleMode::Bus;
-                                smart_proposals.push(SmartWorkProposal {
-                                    suggested_work_type: if is_bus {
-                                        "bus_boarding".to_string()
-                                    } else {
-                                        "loading".to_string()
-                                    },
-                                    reason: if is_bus {
-                                        "運行開始（乗客乗車）を検知しました".to_string()
-                                    } else {
-                                        "ジョブ開始（荷積）を検知しました".to_string()
-                                    },
-                                    auto_applied: ws.is_smart_auto_mode,
-                                });
+                                if ws.status != WorkStatus::Idle {
+                                    let is_bus = ws.vehicle_mode == VehicleMode::Bus;
+                                    smart_proposals.push(SmartWorkProposal {
+                                        suggested_work_type: if is_bus {
+                                            "bus_boarding".to_string()
+                                        } else {
+                                            "loading".to_string()
+                                        },
+                                        reason: if is_bus {
+                                            "運行開始（乗客乗車）を検知しました".to_string()
+                                        } else {
+                                            "ジョブ開始（荷積）を検知しました".to_string()
+                                        },
+                                        auto_applied: ws.is_smart_auto_mode,
+                                    });
+                                }
                             }
                         }
                     }
 
                     if !smart_proposals.is_empty() {
-                        let should_emit = {
-                            if let Ok(mut last_p) = state.last_smart_proposal_unix.lock() {
-                                if now_secs.saturating_sub(*last_p) >= 10 {
-                                    *last_p = now_secs;
-                                    true
+                        for prop in &smart_proposals {
+                            let should_emit = {
+                                if let Ok(mut last_p) = state.last_smart_proposal.lock() {
+                                    should_emit_smart_proposal(
+                                        &mut last_p,
+                                        &prop.suggested_work_type,
+                                        now_secs,
+                                    )
                                 } else {
                                     false
                                 }
-                            } else {
-                                false
-                            }
-                        };
-                        if should_emit {
-                            for prop in &smart_proposals {
+                            };
+                            if should_emit {
                                 if prop.auto_applied {
                                     let wt = WorkType::from_str_lossy(&prop.suggested_work_type);
                                     let _ = apply_work_transition(&app_handle, &state, wt);
@@ -1362,9 +1421,9 @@ pub fn run() {
             last_tick: Mutex::new(Instant::now()),
             prev_paused: Mutex::new(false),
             prev_sim_time: Mutex::new(0.0),
-            prev_cargo_loaded: Mutex::new(false),
+            prev_cargo_loaded: Mutex::new(None),
             last_gameplay_seq: Mutex::new(0),
-            last_smart_proposal_unix: Mutex::new(0),
+            last_smart_proposal: Mutex::new((None, 0)),
             active_telemetry_port: active_tel_port,
             preferred_telemetry_port: preferred_tel_port,
             telemetry_port_fallback: tel_port_fallback,
@@ -1492,7 +1551,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            let init_cfg = read_app_config(&app.handle());
+            let mut init_cfg = read_app_config(&app.handle());
+            if telemetry::migrate_legacy_in_cab_hotkeys(&mut init_cfg.in_cab) {
+                let _ = write_app_config(&app.handle(), &init_cfg);
+            }
             let init_token = init_cfg.telemetry_token.clone();
 
             // Load persisted overlay / in-cab / window display settings
@@ -1903,10 +1965,16 @@ pub fn run() {
             overlay::set_in_cab_config,
             overlay::save_in_cab_profile,
             overlay::set_in_cab_runtime_state,
+            overlay::enter_in_game_interaction,
+            overlay::exit_in_game_interaction,
+            overlay::set_in_game_interaction_pinned,
+            overlay::check_game_display_mode,
             in_game_bridge::get_in_game_render_status,
             in_game_bridge::set_in_game_render_options,
             in_game_bridge::cycle_in_game_nav_target,
             in_game_bridge::reset_in_game_extra_screen,
+            in_game_bridge::select_in_game_nav_target,
+            in_game_bridge::set_in_game_capture_crop,
             window_mode::list_monitors,
             window_mode::get_window_display_config,
             window_mode::set_window_display_config,
@@ -1995,5 +2063,31 @@ mod tests {
         // Unload then load again triggers rising edge for the next job
         assert!(!detect_cargo_loaded_rising_edge(&mut prev, false));
         assert!(detect_cargo_loaded_rising_edge(&mut prev, true));
+    }
+
+    #[test]
+    fn evaluate_cargo_loaded_transition_syncs_silently_on_first_packet_and_proposes_on_new_load() {
+        let mut prev: Option<bool> = None;
+        // First packet already loaded -> mark loaded silently, do NOT emit loading proposal
+        assert_eq!(evaluate_cargo_loaded_transition(&mut prev, true), (true, false));
+        assert_eq!(prev, Some(true));
+        // Repeated loaded packets -> keep manual empty override intact, no proposal
+        assert_eq!(evaluate_cargo_loaded_transition(&mut prev, true), (false, false));
+        // Unload -> false
+        assert_eq!(evaluate_cargo_loaded_transition(&mut prev, false), (false, false));
+        // Subsequent load false -> true -> mark loaded AND propose loading
+        assert_eq!(evaluate_cargo_loaded_transition(&mut prev, true), (true, true));
+    }
+
+    #[test]
+    fn should_emit_smart_proposal_throttles_same_type_only() {
+        let mut last: (Option<String>, u64) = (None, 0);
+        assert!(should_emit_smart_proposal(&mut last, "unloading", 100));
+        // Same work type within 10s -> throttled
+        assert!(!should_emit_smart_proposal(&mut last, "unloading", 105));
+        // Different work type within 10s (unloading -> loading) -> allowed immediately
+        assert!(should_emit_smart_proposal(&mut last, "loading", 106));
+        // Same work type after 10s -> allowed
+        assert!(should_emit_smart_proposal(&mut last, "loading", 116));
     }
 }

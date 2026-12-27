@@ -48,6 +48,7 @@ import {
   type DispatchEventItem,
   type DispatchOrderItem,
   type DtsViewId,
+  type GameDisplayModeInfo,
   type InCabConfig,
   type InCabProfile,
   type InCabRuntimeState,
@@ -71,6 +72,12 @@ import {
   resolveLoadedStateOnWorkFinish,
   resolveWorkStartPhraseId,
 } from "./lib/phase1Helpers";
+import {
+  profileToNormalized,
+  resolveInCabProfileForViewport,
+  scalePresetToViewport,
+  DEFAULT_DASHBOARD_NAV_PRESET,
+} from "./lib/inCabPresets";
 import { ActiveWorkView } from "./views/ActiveWorkView";
 import { AcademyExamView } from "./views/AcademyExamView";
 import { ContactView } from "./views/ContactView";
@@ -106,9 +113,14 @@ const DEFAULT_IN_CAB_PROFILE: InCabProfile = {
 
 const DEFAULT_IN_CAB_CONFIG: InCabConfig = {
   enabled: false,
-  toggle_visible_hotkey: "F8",
-  placement_mode_hotkey: "F9",
-  interact_hotkey: "Ctrl+1",
+  toggle_visible_hotkey: "Alt+H",
+  placement_mode_hotkey: "Alt+P",
+  interact_hotkey: "Alt+T",
+  cycle_nav_target_hotkey: "Alt+N",
+  auto_return_to_game: true,
+  hide_overlay_when_dx11_nav_active: true,
+  auto_show_with_game: true,
+  hotkey_schema_version: 2,
   profiles: { default: DEFAULT_IN_CAB_PROFILE },
 };
 
@@ -338,7 +350,20 @@ function App() {
   const [inCabRuntime, setInCabRuntime] = useState<InCabRuntimeState>({
     visible: true,
     placementMode: false,
+    interactionMode: false,
+    interactionPinned: false,
+    gameDetected: false,
+    gameForeground: false,
+    dx11NavDisplaying: false,
   });
+  const [gameDisplayModes, setGameDisplayModes] = useState<GameDisplayModeInfo[]>([]);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== "undefined" ? window.innerWidth || 1920 : 1920,
+    height: typeof window !== "undefined" ? window.innerHeight || 1080 : 1080,
+  }));
+  const inCabRuntimeRef = useRef<InCabRuntimeState>(inCabRuntime);
+  const inCabConfigRef = useRef<InCabConfig>(inCabConfig);
+  const autoReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [draftInCabProfile, setDraftInCabProfile] = useState<InCabProfile | null>(null);
   const [inGameStatus, setInGameStatus] = useState<InGameRenderStatus | null>(null);
   const [inGameNavEmbedEnabled, setInGameNavEmbedEnabled] = useState<boolean>(true);
@@ -509,6 +534,25 @@ function App() {
   useEffect(() => {
     workStateRef.current = workState;
   }, [workState]);
+
+  useEffect(() => {
+    inCabRuntimeRef.current = inCabRuntime;
+  }, [inCabRuntime]);
+
+  useEffect(() => {
+    inCabConfigRef.current = inCabConfig;
+  }, [inCabConfig]);
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewportSize({
+        width: window.innerWidth || 1920,
+        height: window.innerHeight || 1080,
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     loginIdRef.current = loginId;
@@ -1234,30 +1278,7 @@ function App() {
       }
     );
 
-    const unlistenInGamePointer = listen<{
-      seq: number;
-      kind: number;
-      xNorm: number;
-      yNorm: number;
-      wheelDelta: number;
-    }>("in_game_pointer", (event) => {
-      const ev = event.payload;
-      if (!ev) return;
-      const clientX = Math.max(0, Math.min(window.innerWidth - 1, Math.round(ev.xNorm * window.innerWidth)));
-      const clientY = Math.max(0, Math.min(window.innerHeight - 1, Math.round(ev.yNorm * window.innerHeight)));
-      const target = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
-      if (!target) return;
-      if (ev.kind === 1) {
-        target.dispatchEvent(new MouseEvent("mousemove", { clientX, clientY, bubbles: true }));
-      } else if (ev.kind === 2) {
-        target.dispatchEvent(new MouseEvent("mousedown", { clientX, clientY, button: 0, bubbles: true }));
-      } else if (ev.kind === 3) {
-        target.dispatchEvent(new MouseEvent("mouseup", { clientX, clientY, button: 0, bubbles: true }));
-        target.click();
-      } else if (ev.kind === 4) {
-        target.dispatchEvent(new WheelEvent("wheel", { clientX, clientY, deltaY: -ev.wheelDelta, bubbles: true }));
-      }
-    });
+    // Simulated in-game pointer injection is superseded by native one-key interaction mode.
 
     const unlistenManualPower = listen<boolean>(
       "manual_power_override",
@@ -1422,6 +1443,14 @@ function App() {
         const wt = (p.suggested_work_type || "rest") as WorkType;
         if (p.auto_applied) {
           setActiveWorkDisplayLabel("");
+          if (
+            wt !== "driving" &&
+            wt !== "bus_deadhead" &&
+            (currentViewRef.current === "driving" ||
+              currentViewRef.current === "work_menu")
+          ) {
+            setCurrentView("active_work");
+          }
           const phraseId = resolveWorkStartPhraseId(wt);
           if (phraseId) {
             playDtsPhrase(phraseId, voiceEnabledRef.current);
@@ -1561,7 +1590,6 @@ function App() {
       unlistenPortStatus.then((f) => f());
       unlistenInCabCfg.then((f) => f());
       unlistenInCabRt.then((f) => f());
-      unlistenInGamePointer.then((f) => f());
       unlistenWindowDisplay.then((f) => f());
       unlistenManualPower.then((f) => f());
       unlistenCompanionAction.then((f) => f());
@@ -1734,6 +1762,9 @@ function App() {
     invoke<boolean>("get_plugin_dx11_enabled")
       .then((enabled) => setPluginDx11Enabled(Boolean(enabled)))
       .catch(() => {});
+    invoke<GameDisplayModeInfo[]>("check_game_display_mode")
+      .then((modes) => setGameDisplayModes(Array.isArray(modes) ? modes : []))
+      .catch(() => {});
     poll();
     const id = setInterval(poll, 2000);
     return () => clearInterval(id);
@@ -1853,6 +1884,7 @@ function App() {
   useEffect(() => {
     let wsClient: WebSocket | null = null;
     let lastSendTime = 0;
+    let lastNavPostTime = 0;
     let unlistenTelemetry: (() => void) | null = null;
     let isReconnecting = false;
     let reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -2108,11 +2140,40 @@ function App() {
             })
           );
         }
+      }
 
+      // Always feed live telemetry (~20Hz) to embedded navigation iframe, even before Steam login
+      if (now - lastNavPostTime > 50) {
+        lastNavPostTime = now;
+        const wsState = workStateRef.current;
+        const continuousDriven = Number(wsState?.continuous_driving_seconds ?? 0);
+        const remain430 = Math.max(0, 4 * 3600 - continuousDriven);
         iframeRef.current?.contentWindow?.postMessage(
           {
             type: "ENJOY_DESKTOP_TELEMETRY",
-            payload: telemetryPayload,
+            payload: {
+              x: ev.x,
+              y: ev.z,
+              z: ev.y,
+              elev: ev.y,
+              heading: ev.heading,
+              speed: ev.speed,
+              game: ev.game,
+              speed_limit: ev.speed_limit,
+              is_430_warning: Boolean(wsState?.is_430_warning),
+              continuousDrivingRemainingSec: remain430,
+              fuel_range_km: (ev as { fuel_range?: number }).fuel_range,
+              lights: {
+                blinkerLeft: Boolean(ev.lblinker),
+                blinkerRight: Boolean(ev.rblinker),
+                hazard: Boolean(ev.hazard),
+                beacon: Boolean(ev.beacon),
+                brake: Boolean(ev.brake_light),
+                lowBeam: Boolean(ev.low_beam),
+                highBeam: Boolean(ev.high_beam),
+              },
+              trailer_connected: Boolean(ev.trailer_connected),
+            },
           },
           "*"
         );
@@ -2159,6 +2220,32 @@ function App() {
       "*"
     );
   }, [currentView]);
+
+  // Sync active dispatch order / upcoming event stops into embedded DTS-G1D3 navigation bar
+  useEffect(() => {
+    const order =
+      dispatchOrders.find((o) => o.status === "in_progress") ||
+      dispatchOrders[0] ||
+      null;
+    const ev = dispatchEvents[0] || null;
+    const src = order?.sourceCity || ev?.departure || "";
+    const dst = order?.destinationCity || ev?.destination || "";
+    const stops = [
+      ...(src ? [{ kind: "load", label: src }] : []),
+      ...(order?.notes ? [{ kind: "rest", label: order.notes }] : []),
+      ...(dst ? [{ kind: "unload", label: dst }] : []),
+    ];
+    iframeRef.current?.contentWindow?.postMessage(
+      {
+        type: "ENJOY_DISPATCH_STATE",
+        payload: {
+          orderTitle: order?.title || ev?.title || null,
+          stops,
+        },
+      },
+      "*"
+    );
+  }, [dispatchOrders, dispatchEvents]);
 
   // Listen to continuous 1Hz ENJOY_NAV_STATE from embedded navigation (keeps audio & overlay live even when hidden)
   useEffect(() => {
@@ -2334,10 +2421,52 @@ function App() {
       playDtsPhrase("depart", voiceEnabledRef.current);
       const movingNow = Math.abs(telemetry.speed || 0) > 5;
       setCurrentView(movingNow ? "driving" : "work_menu");
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
     }
   };
+
+  const scheduleAutoReturnToGame = useCallback(() => {
+    if (!isDesktopTauri) return;
+    const rt = inCabRuntimeRef.current;
+    const cfg = inCabConfigRef.current;
+    if (
+      !rt.interactionMode ||
+      rt.interactionPinned ||
+      !(cfg.auto_return_to_game ?? true)
+    ) {
+      return;
+    }
+    if (autoReturnTimerRef.current) {
+      clearTimeout(autoReturnTimerRef.current);
+    }
+    autoReturnTimerRef.current = setTimeout(() => {
+      autoReturnTimerRef.current = null;
+      if (inCabRuntimeRef.current.interactionMode && !inCabRuntimeRef.current.interactionPinned) {
+        invoke("exit_in_game_interaction").catch(() => {});
+      }
+    }, 220);
+  }, [isDesktopTauri]);
+
+  const handleExitInteraction = useCallback(() => {
+    if (!isDesktopTauri) return;
+    if (autoReturnTimerRef.current) {
+      clearTimeout(autoReturnTimerRef.current);
+      autoReturnTimerRef.current = null;
+    }
+    invoke("exit_in_game_interaction").catch(() => {});
+  }, [isDesktopTauri]);
+
+  const handleToggleInteractionPin = useCallback(() => {
+    if (!isDesktopTauri) return;
+    const nextPinned = !inCabRuntimeRef.current.interactionPinned;
+    invoke<InCabRuntimeState>("set_in_game_interaction_pinned", {
+      pinned: nextPinned,
+    })
+      .then((rt) => setInCabRuntime(rt))
+      .catch(() => {});
+  }, [isDesktopTauri]);
 
   const handleSelectWorkType = async (wt: WorkType, displayLabel: string) => {
     try {
@@ -2360,6 +2489,7 @@ function App() {
         }
         setCurrentView("active_work");
       }
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
     }
@@ -2388,6 +2518,7 @@ function App() {
       playDtsChime("confirm", voiceEnabledRef.current);
       const movingNow = Math.abs(telemetry.speed || 0) > 5;
       setCurrentView(movingNow ? "driving" : "work_menu");
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
     }
@@ -2509,6 +2640,7 @@ function App() {
       } else if (roadType === "local" || roadType === "city") {
         playDtsPhrase("road_local", voiceEnabledRef.current);
       }
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
     }
@@ -2531,6 +2663,7 @@ function App() {
         ws.is_loaded ? "load_loaded" : "load_empty",
         voiceEnabledRef.current
       );
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
     }
@@ -2591,6 +2724,7 @@ function App() {
         });
       }
       playDtsChime("confirm", voiceEnabledRef.current);
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.warn("Dashcam capture error:", e);
     } finally {
@@ -2890,6 +3024,7 @@ function App() {
       if (nextActive) {
         playDtsChime("critical", voiceEnabledRef.current);
       }
+      scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
     }
@@ -3175,9 +3310,49 @@ function App() {
   const activeTruckKey = (telemetry.truck_id || "").trim() || "default";
   const resolvedInCabProfile: InCabProfile =
     draftInCabProfile ??
-    inCabConfig.profiles[activeTruckKey] ??
-    inCabConfig.profiles["default"] ??
-    DEFAULT_IN_CAB_PROFILE;
+    resolveInCabProfileForViewport(
+      activeTruckKey,
+      inCabConfig.profiles,
+      viewportSize.width,
+      viewportSize.height
+    );
+
+  const hideNativeOverlayForDx11 = Boolean(
+    isDesktopTauri &&
+      inCabConfig.enabled &&
+      (inCabConfig.hide_overlay_when_dx11_nav_active ?? true) &&
+      inCabRuntime.dx11NavDisplaying &&
+      !inCabRuntime.interactionMode &&
+      !inCabRuntime.placementMode
+  );
+
+  useEffect(() => {
+    if (!isDesktopTauri) return;
+    if (inCabConfig.enabled && !hideNativeOverlayForDx11) {
+      const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+      invoke("set_in_game_capture_crop", {
+        x: Math.round(resolvedInCabProfile.x * dpr),
+        y: Math.round(resolvedInCabProfile.y * dpr),
+        width: Math.round(resolvedInCabProfile.width * dpr),
+        height: Math.round(resolvedInCabProfile.height * dpr),
+      }).catch(() => {});
+    } else {
+      invoke("set_in_game_capture_crop", {
+        x: null,
+        y: null,
+        width: null,
+        height: null,
+      }).catch(() => {});
+    }
+  }, [
+    isDesktopTauri,
+    inCabConfig.enabled,
+    hideNativeOverlayForDx11,
+    resolvedInCabProfile.x,
+    resolvedInCabProfile.y,
+    resolvedInCabProfile.width,
+    resolvedInCabProfile.height,
+  ]);
 
   const effectivePowerState = isDesktopTauri
     ? powerMachineState.state
@@ -3317,13 +3492,22 @@ function App() {
         <InCabPlacementOverlay
           profile={resolvedInCabProfile}
           truckId={telemetry.truck_id || "default"}
+          placementHotkey={inCabConfig.placement_mode_hotkey || "Alt+P"}
           onChangeProfile={(next) => setDraftInCabProfile(next)}
           onSaveProfile={handleSaveInCabProfile}
           onResetProfile={() =>
-            setDraftInCabProfile({
-              ...DEFAULT_IN_CAB_PROFILE,
-              truck_id: activeTruckKey,
-            })
+            setDraftInCabProfile(
+              profileToNormalized(
+                scalePresetToViewport(
+                  DEFAULT_DASHBOARD_NAV_PRESET,
+                  activeTruckKey,
+                  viewportSize.width,
+                  viewportSize.height
+                ),
+                viewportSize.width,
+                viewportSize.height
+              )
+            )
           }
           onClose={() => handleSetInCabPlacementMode(false)}
         />
@@ -3335,10 +3519,18 @@ function App() {
       inCabEnabled={isDesktopTauri && inCabConfig.enabled}
       inCabVisible={inCabRuntime.visible}
       inCabPlacementMode={inCabRuntime.placementMode}
+      inCabInteractionMode={Boolean(inCabRuntime.interactionMode)}
+      inCabInteractionPinned={Boolean(inCabRuntime.interactionPinned)}
+      inCabInteractHotkey={inCabConfig.interact_hotkey || "Alt+T"}
+      inCabPlacementHotkey={inCabConfig.placement_mode_hotkey || "Alt+P"}
+      inCabHideForDx11={hideNativeOverlayForDx11}
       inCabPoweredOff={isDesktopTauri && inCabConfig.enabled && effectivePowerState === "off"}
       inCabProfile={resolvedInCabProfile}
       telemetry={telemetry}
       shutdownCountdownSec={effectiveShutdownCountdown}
+      onToggleInteractionPin={handleToggleInteractionPin}
+      onOpenPlacementFromInteraction={() => handleSetInCabPlacementMode(true)}
+      onExitInteraction={handleExitInteraction}
       topBar={
         showChrome ? (
           <TopStatusBar
@@ -3474,6 +3666,7 @@ function App() {
           onScsInputCommand={(cmd) => {
             invoke("send_scs_input_command", { command: cmd }).catch(() => {});
             playDtsChime("beep", voiceEnabledRef.current);
+            scheduleAutoReturnToGame();
           }}
         />
       )}
@@ -3498,6 +3691,7 @@ function App() {
           onScsInputCommand={(cmd) => {
             invoke("send_scs_input_command", { command: cmd }).catch(() => {});
             playDtsChime("beep", voiceEnabledRef.current);
+            scheduleAutoReturnToGame();
           }}
           onTriggerSos={handleToggleSos}
           onSoftResetUnit={handleSoftResetUnit}
@@ -3636,6 +3830,8 @@ function App() {
           portalUrl={portalUrl}
           portStatus={portStatus}
           inCabConfig={inCabConfig}
+          inCabRuntime={inCabRuntime}
+          gameDisplayModes={gameDisplayModes}
           windowDisplayConfig={windowDisplayConfig}
           monitors={monitors}
           ignitionPowerMode={ignitionPowerMode}

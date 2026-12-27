@@ -66,6 +66,9 @@ describe("Hardware & UX upgrade UI components", () => {
     );
     expect(html).toContain("インキャブ 3D 配置調整モード");
     expect(html).toContain("scania.s_2016");
+    expect(html).toContain("ダッシュボードナビ (標準)");
+    expect(html).toContain("右下ナビ枠");
+    expect(html).toContain("左下");
     expect(html).toContain("左上コーナーを調整");
     expect(html).toContain("右上コーナーを調整");
     expect(html).toContain("右下コーナーを調整");
@@ -248,6 +251,8 @@ describe("Hardware & UX upgrade UI components", () => {
     expect(html).not.toContain("YMN");
     expect(html).not.toContain("ymn");
     expect(html).not.toContain("Trucky");
+    expect(html).toContain("ハイブリッド（推奨）");
+    expect(html).toContain("ネイティブ透過のみ（完全非干渉）");
     expect(html).toContain("DX11稼働中 (候補:3)");
     expect(html).toContain("Left Alt+Q");
     expect(html).toContain("Left Alt+N");

@@ -24,6 +24,17 @@ constexpr uint32_t kCompatOverwolfDetected = 1u << 0;
 constexpr uint32_t kCompatDx11Faulted = 1u << 1;
 constexpr uint32_t kCompatHookDelayed = 1u << 2;
 constexpr uint32_t kCompatWarmupDone = 1u << 3;
+constexpr uint32_t kCompatThirdPartyOverlay = 1u << 4;
+
+// Third-party overlay detection bitmask written to SharedFrameHeader::reserved[5]
+constexpr uint32_t kOverlayMaskOverwolf = 1u << 0;
+constexpr uint32_t kOverlayMaskTruckersMp = 1u << 1;
+constexpr uint32_t kOverlayMaskReShade = 1u << 2;
+constexpr uint32_t kOverlayMaskObs = 1u << 3;
+constexpr uint32_t kOverlayMaskRtss = 1u << 4;
+constexpr uint32_t kOverlayMaskDiscord = 1u << 5;
+constexpr uint32_t kOverlayMaskSteam = 1u << 6;
+constexpr uint32_t kOverlayMaskSpecialK = 1u << 7;
 
 constexpr uint32_t kInputMove = 1u;
 constexpr uint32_t kInputDown = 2u;
@@ -168,7 +179,7 @@ inline uint32_t ScoreNavRtCandidate(
     if (!format_ok || !has_srv_bind || sample_count != 1u || array_size != 1u || mip_levels == 0u) {
         return 0u;
     }
-    if (w < 192u || w > 2048u || h < 128u || h > 1024u) {
+    if (w < 192u || w > 2048u || h < 96u || h > 1024u) {
         return 0u;
     }
     if (IsBackbufferOrFraction(w, h, bb_w, bb_h)) {
@@ -176,28 +187,33 @@ inline uint32_t ScoreNavRtCandidate(
     }
 
     int32_t score = 100;
+    // Strongly prefer 2D UI passes (no DSV bound) over 3D mirror/camera passes (DSV bound)
     if (!has_dsv) {
-        score += 80;
+        score += 400;
+    } else {
+        score -= 250;
     }
     if (IsPowerOfTwo(w) && IsPowerOfTwo(h)) {
         score += 50;
     }
     if (w == 512u && h == 256u) {
-        score += 120;
+        score += 180;
     } else if (w == 1024u && h == 512u) {
-        score += 100;
+        score += 160;
+    } else if ((w == 800u && h == 480u) || (w == 640u && h == 360u)) {
+        score += 150;
     } else if (w == 512u && h == 512u) {
-        score += 90;
-    } else if ((w == 800u && h == 480u) || (w == 1024u && h == 256u) || (w == 640u && h == 360u)) {
-        score += 80;
-    } else if (w == 256u && h == 256u) {
-        score += 30;
+        score += 130;
+    } else if (w == 1024u && h == 256u) {
+        score += 120;
+    } else if ((w == 256u && h == 128u) || (w == 256u && h == 256u)) {
+        score += 60;
     }
 
-    if (w > h && (w * 10u) <= (h * 30u)) {
+    if (w >= h && w <= (h * 4u)) {
         score += 40;
     } else if (h > w) {
-        score -= 60;
+        score -= 80;
     }
 
     return score > 0 ? static_cast<uint32_t>(score) : 1u;
@@ -259,6 +275,7 @@ inline int32_t SelectCommittedRtIndex(int32_t desired_rt_index, size_t committed
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -282,6 +299,7 @@ struct ScreenProfile {
 
 struct RtCandidate {
     ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11Resource* resource = nullptr;
     UINT width = 0;
     UINT height = 0;
     DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
@@ -426,7 +444,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     if (is_srgb_rt > 0.5) {
         rgb = pow(max(rgb, 0.0), 2.2);
     }
-    return float4(rgb, is_extra_screen > 0.5 ? 0.97 : 1.0);
+    return float4(rgb, 1.0);
 }
 )";
 
@@ -437,6 +455,7 @@ std::atomic<bool> g_shutting_down(false);
 std::atomic<bool> g_faulted(false);
 std::atomic<bool> g_overwolf_detected(false);
 std::atomic<bool> g_hook_delayed(false);
+std::atomic<uint32_t> g_overlay_mask(0u);
 std::thread g_init_thread;
 
 constexpr uint32_t kWarmupPresentFrames = 30u;
@@ -467,12 +486,9 @@ std::atomic<bool> g_low_beam(false);
 std::atomic<bool> g_electric_on(false);
 std::atomic<bool> g_engine_on(false);
 
-std::atomic<bool> g_extra_visible(false);
-std::atomic<bool> g_placement_mode(false);
-std::atomic<bool> g_touch_mode(false);
-
 uint32_t g_last_nav_cycle_seq = 0;
 uint32_t g_last_extra_reset_seq = 0;
+uint32_t g_last_rt_select_seq = 0;
 
 // Shared memory handles
 HANDLE g_frame_map = NULL;
@@ -506,12 +522,8 @@ uint32_t g_frame_rt_order = 0;
 thread_local bool g_in_present = false;
 thread_local bool g_in_internal_draw = false;
 
-// Game window subclass
+// Game window handle (no WndProc subclassing to prevent third-party overlay conflicts)
 HWND g_game_hwnd = NULL;
-WNDPROC g_orig_wndproc = nullptr;
-bool g_dragging = false;
-int g_drag_last_x = 0;
-int g_drag_last_y = 0;
 UINT g_bb_width = 1920;
 UINT g_bb_height = 1080;
 
@@ -533,16 +545,7 @@ uint32_t g_uploaded_seq = 0;
 std::mutex g_rt_mutex;
 std::vector<RtCandidate> g_frame_candidates;
 std::vector<RtCandidate> g_committed_candidates;
-ID3D11RenderTargetView* g_last_bound_rtv = nullptr;
-
-// Hotkey edge detection
-bool g_prev_f8 = false;
-bool g_prev_f9 = false;
-bool g_prev_alt_q = false;
-bool g_prev_alt_n = false;
-bool g_prev_ctrl_1 = false;
-bool g_prev_enter = false;
-bool g_prev_esc = false;
+ID3D11Resource* g_last_bound_res = nullptr;
 
 void CallOrigOMSetRenderTargets(
     ID3D11DeviceContext* ctx,
@@ -591,6 +594,35 @@ bool IsTruckyPluginLoaded() {
     return GetModuleHandleW(L"TruckyTelemetry.dll") != nullptr;
 }
 
+bool IsDxgiProxiedOutsideSystem32() {
+    HMODULE hDxgi = GetModuleHandleW(L"dxgi.dll");
+    if (!hDxgi) return false;
+    wchar_t mod_path[MAX_PATH] = {};
+    wchar_t sys_dir[MAX_PATH] = {};
+    const DWORD mod_len = GetModuleFileNameW(hDxgi, mod_path, MAX_PATH);
+    const UINT sys_len = GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (mod_len == 0 || sys_len == 0) return false;
+    return _wcsnicmp(mod_path, sys_dir, sys_len) != 0;
+}
+
+uint32_t DetectThirdPartyOverlayMask() {
+    uint32_t mask = 0u;
+    if (IsOverwolfOverlayLoaded()) mask |= kOverlayMaskOverwolf;
+    if (GetModuleHandleW(L"core_ets2mp.dll") != nullptr ||
+        GetModuleHandleW(L"core_atsmp.dll") != nullptr) {
+        mask |= kOverlayMaskTruckersMp;
+    }
+    if (GetModuleHandleW(L"ReShade64.dll") != nullptr || IsDxgiProxiedOutsideSystem32()) {
+        mask |= kOverlayMaskReShade;
+    }
+    if (GetModuleHandleW(L"graphics-hook64.dll") != nullptr) mask |= kOverlayMaskObs;
+    if (GetModuleHandleW(L"RTSSHooks64.dll") != nullptr) mask |= kOverlayMaskRtss;
+    if (GetModuleHandleW(L"DiscordHook64.dll") != nullptr) mask |= kOverlayMaskDiscord;
+    if (GetModuleHandleW(L"GameOverlayRenderer64.dll") != nullptr) mask |= kOverlayMaskSteam;
+    if (GetModuleHandleW(L"SpecialK64.dll") != nullptr) mask |= kOverlayMaskSpecialK;
+    return mask;
+}
+
 bool IsCandidateGameSwapChain(IDXGISwapChain* sc) {
     if (!sc) return false;
     DXGI_SWAP_CHAIN_DESC sd = {};
@@ -611,12 +643,14 @@ uint32_t ComputeCompatFlags() {
     if (g_faulted.load(std::memory_order_relaxed)) flags |= kCompatDx11Faulted;
     if (g_hook_delayed.load(std::memory_order_relaxed)) flags |= kCompatHookDelayed;
     if (g_warmup_frames.load(std::memory_order_relaxed) >= kWarmupPresentFrames) flags |= kCompatWarmupDone;
+    if (g_overlay_mask.load(std::memory_order_relaxed) != 0u) flags |= kCompatThirdPartyOverlay;
     return flags;
 }
 
 void UpdateCompatFlagsInSharedMemory() {
     if (g_frame_buf && g_frame_buf->header.magic == kFrameMagic) {
         g_frame_buf->header.reserved[0] = ComputeCompatFlags();
+        g_frame_buf->header.reserved[5] = g_overlay_mask.load(std::memory_order_relaxed);
     }
 }
 
@@ -869,47 +903,8 @@ void CloseSharedMemory() {
     }
 }
 
-void PushInputEvent(uint32_t kind, float x_norm, float y_norm, int32_t wheel_delta) {
-    if (!g_input_ring || g_input_ring->magic != kInputMagic) return;
-    const uint32_t seq = g_input_ring->write_seq + 1;
-    const uint32_t idx = seq % kInputRingSize;
-    g_input_ring->events[idx].seq = seq;
-    g_input_ring->events[idx].kind = kind;
-    g_input_ring->events[idx].x_norm = std::clamp(x_norm, 0.0f, 1.0f);
-    g_input_ring->events[idx].y_norm = std::clamp(y_norm, 0.0f, 1.0f);
-    g_input_ring->events[idx].wheel_delta = wheel_delta;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_input_ring->write_seq = seq;
-}
-
-void ComputeExtraScreenBounds(float& out_left, float& out_top, float& out_right, float& out_bottom) {
-    ScreenProfile p;
-    {
-        std::lock_guard<std::mutex> lock(g_profile_mutex);
-        p = g_profile;
-    }
-    const float aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
-    const float sx = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
-    const float sy = p.scale;
-    const float inv_z = 1.0f / (std::max)(0.35f, p.distance);
-    const float half_w = (sx * inv_z) / (std::max)(0.5f, aspect);
-    const float half_h = sy * inv_z;
-    out_left = p.pos_x - half_w;
-    out_right = p.pos_x + half_w;
-    out_bottom = p.pos_y - half_h;
-    out_top = p.pos_y + half_h;
-}
-
-bool MapClientToExtraScreenUv(int cx, int cy, float& u, float& v) {
-    if (g_bb_width == 0 || g_bb_height == 0) return false;
-    const float nx = (static_cast<float>(cx) / static_cast<float>(g_bb_width)) * 2.0f - 1.0f;
-    const float ny = 1.0f - (static_cast<float>(cy) / static_cast<float>(g_bb_height)) * 2.0f;
-    float l = 0, t = 0, r = 0, b = 0;
-    ComputeExtraScreenBounds(l, t, r, b);
-    if (nx < l || nx > r || ny < b || ny > t) return false;
-    u = (nx - l) / (std::max)(0.0001f, r - l);
-    v = (t - ny) / (std::max)(0.0001f, t - b);
-    return true;
+void PushInputEvent(uint32_t, float, float, int32_t) {
+    // No-op: native overlay interaction replaced simulated game-side input injection.
 }
 
 void CycleNavTarget() {
@@ -936,85 +931,25 @@ void CycleNavTarget() {
     }
 }
 
-void ResetExtraScreenProfile() {
+void ResetNavTargetToAuto() {
     std::lock_guard<std::mutex> lock(g_profile_mutex);
-    const int32_t keep_rt = g_profile.desired_rt_index;
-    g_profile = ScreenProfile{};
-    g_profile.desired_rt_index = keep_rt;
+    g_profile.desired_rt_index = -1;
     SaveProfileLocked();
+    if (g_frame_buf) {
+        g_frame_buf->header.desired_rt_index = -1;
+    }
 }
 
-LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (g_extra_visible.load() && g_placement_mode.load()) {
-        switch (msg) {
-            case WM_MOUSEWHEEL: {
-                const short delta = GET_WHEEL_DELTA_WPARAM(wp);
-                std::lock_guard<std::mutex> lock(g_profile_mutex);
-                g_profile.scale = std::clamp(g_profile.scale + (delta > 0 ? 0.03f : -0.03f), 0.22f, 1.35f);
-                return 0;
-            }
-            case WM_LBUTTONDOWN: {
-                g_dragging = true;
-                g_drag_last_x = GET_X_LPARAM(lp);
-                g_drag_last_y = GET_Y_LPARAM(lp);
-                return 0;
-            }
-            case WM_LBUTTONUP: {
-                g_dragging = false;
-                return 0;
-            }
-            case WM_MOUSEMOVE: {
-                if (g_dragging && g_bb_width > 0 && g_bb_height > 0) {
-                    const int x = GET_X_LPARAM(lp);
-                    const int y = GET_Y_LPARAM(lp);
-                    const float dx = static_cast<float>(x - g_drag_last_x) / static_cast<float>(g_bb_width) * 2.0f;
-                    const float dy = static_cast<float>(y - g_drag_last_y) / static_cast<float>(g_bb_height) * 2.0f;
-                    g_drag_last_x = x;
-                    g_drag_last_y = y;
-                    std::lock_guard<std::mutex> lock(g_profile_mutex);
-                    g_profile.pos_x = std::clamp(g_profile.pos_x + dx, -1.2f, 1.2f);
-                    g_profile.pos_y = std::clamp(g_profile.pos_y - dy, -1.2f, 1.2f);
-                    return 0;
-                }
-                break;
-            }
-            default:
-                break;
-        }
-    } else if (g_extra_visible.load() && g_touch_mode.load()) {
-        switch (msg) {
-            case WM_MOUSEMOVE:
-            case WM_LBUTTONDOWN:
-            case WM_LBUTTONUP:
-            case WM_MOUSEWHEEL: {
-                POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-                if (msg == WM_MOUSEWHEEL) {
-                    ScreenToClient(hwnd, &pt);
-                }
-                float u = 0.0f, v = 0.0f;
-                if (MapClientToExtraScreenUv(pt.x, pt.y, u, v)) {
-                    uint32_t kind = kInputMove;
-                    int32_t wheel = 0;
-                    if (msg == WM_LBUTTONDOWN) kind = kInputDown;
-                    else if (msg == WM_LBUTTONUP) kind = kInputUp;
-                    else if (msg == WM_MOUSEWHEEL) {
-                        kind = kInputWheel;
-                        wheel = GET_WHEEL_DELTA_WPARAM(wp);
-                    }
-                    PushInputEvent(kind, u, v, wheel);
-                    return 0;
-                }
-                break;
-            }
-            default:
-                break;
-        }
+void SetExplicitNavTarget(int32_t rt_index) {
+    std::lock_guard<std::mutex> lock(g_profile_mutex);
+    if (rt_index < -2) {
+        rt_index = -1;
     }
-
-    if (g_orig_wndproc) {
-        return CallWindowProcW(g_orig_wndproc, hwnd, msg, wp, lp);
+    g_profile.desired_rt_index = rt_index;
+    SaveProfileLocked();
+    if (g_frame_buf) {
+        g_frame_buf->header.desired_rt_index = rt_index;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void ReleaseD3DResources() {
@@ -1055,8 +990,6 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
 
     if (!g_game_hwnd && sd.OutputWindow) {
         g_game_hwnd = sd.OutputWindow;
-        g_orig_wndproc = reinterpret_cast<WNDPROC>(
-            SetWindowLongPtrW(g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(HookedWndProc)));
     }
 
     if (!g_device) {
@@ -1185,6 +1118,7 @@ void DrawQuadToCurrentTarget(const ShaderConstants& sc, float vp_w, float vp_h) 
     vp.MinDepth = 0.0f;
     vp.MaxDepth = 1.0f;
     g_context->RSSetViewports(1, &vp);
+    g_context->RSSetScissorRects(0, nullptr);
     g_context->RSSetState(g_raster);
     const FLOAT bf[4] = { 0, 0, 0, 0 };
     g_context->OMSetBlendState(g_blend, bf, 0xFFFFFFFFu);
@@ -1207,13 +1141,16 @@ bool IsColorNavFormat(DXGI_FORMAT fmt) {
     return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
            fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
            fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
-           fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+           fmt == DXGI_FORMAT_R11G11B10_FLOAT;
 }
 
 bool IsColorOrTypelessNavFormat(DXGI_FORMAT fmt) {
     return IsColorNavFormat(fmt) ||
            fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
-           fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+           fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS ||
+           fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS;
 }
 
 bool IsSrgbFormat(DXGI_FORMAT fmt) {
@@ -1281,128 +1218,9 @@ void DrawNavReplacement(ID3D11DeviceContext* ctx, const RtCandidate& cand) {
     }
 }
 
-void PollHotkeysAndPlacement() {
-    auto key_down = [](int vk) -> bool {
-        return (GetAsyncKeyState(vk) & 0x8000) != 0;
-    };
-    const bool alt = key_down(VK_LMENU) || key_down(VK_MENU);
-    const bool ctrl = key_down(VK_CONTROL);
-
-    const bool f8 = key_down(VK_F8);
-    const bool f9 = key_down(VK_F9);
-    const bool alt_q = alt && key_down('Q');
-    const bool alt_n = alt && key_down('N');
-    const bool ctrl_1 = ctrl && key_down('1');
-    const bool enter = key_down(VK_RETURN);
-    const bool esc = key_down(VK_ESCAPE);
-
-    HWND fg = GetForegroundWindow();
-    DWORD fg_pid = 0;
-    if (fg != NULL) {
-        GetWindowThreadProcessId(fg, &fg_pid);
-    }
-    const bool game_foreground =
-        (fg != NULL) && ((g_game_hwnd != NULL && fg == g_game_hwnd) || fg_pid == GetCurrentProcessId());
-
-    if (!game_foreground) {
-        g_prev_f8 = f8;
-        g_prev_f9 = f9;
-        g_prev_alt_q = alt_q;
-        g_prev_alt_n = alt_n;
-        g_prev_ctrl_1 = ctrl_1;
-        g_prev_enter = enter;
-        g_prev_esc = esc;
-        return;
-    }
-
-    // F8: extra screen On / off
-    if (ShouldTriggerGameHotkey(game_foreground, f8, g_prev_f8)) {
-        const bool next = !g_extra_visible.load();
-        g_extra_visible.store(next);
-        if (!next) {
-            g_placement_mode.store(false);
-            g_touch_mode.store(false);
-        }
-    }
-    g_prev_f8 = f8;
-
-    // F9: placement mode toggle
-    if (ShouldTriggerGameHotkey(game_foreground, f9, g_prev_f9)) {
-        if (!g_placement_mode.load()) {
-            g_extra_visible.store(true);
-            g_touch_mode.store(false);
-            {
-                std::lock_guard<std::mutex> lock(g_profile_mutex);
-                g_profile_backup = g_profile;
-            }
-            g_placement_mode.store(true);
-        } else {
-            {
-                std::lock_guard<std::mutex> lock(g_profile_mutex);
-                SaveProfileLocked();
-            }
-            g_placement_mode.store(false);
-        }
-    }
-    g_prev_f9 = f9;
-
-    // Left Alt + Q: Bring it back to default position
-    if (ShouldTriggerGameHotkey(game_foreground, alt_q, g_prev_alt_q)) {
-        g_extra_visible.store(true);
-        ResetExtraScreenProfile();
-    }
-    g_prev_alt_q = alt_q;
-
-    // Left Alt + N: Cycle detected native GPS render targets
-    if (ShouldTriggerGameHotkey(game_foreground, alt_n, g_prev_alt_n)) {
-        CycleNavTarget();
-    }
-    g_prev_alt_n = alt_n;
-
-    // Ctrl + 1: Touch interaction mode On / off (Alt+D never used)
-    if (ShouldTriggerGameHotkey(game_foreground, ctrl_1, g_prev_ctrl_1)) {
-        if (g_extra_visible.load()) {
-            g_placement_mode.store(false);
-            g_touch_mode.store(!g_touch_mode.load());
-        }
-    }
-    g_prev_ctrl_1 = ctrl_1;
-
-    // Continuous keys while in placement mode
-    if (g_placement_mode.load()) {
-        if (ShouldTriggerGameHotkey(game_foreground, enter, g_prev_enter)) {
-            std::lock_guard<std::mutex> lock(g_profile_mutex);
-            SaveProfileLocked();
-            g_placement_mode.store(false);
-        }
-        g_prev_enter = enter;
-
-        if (ShouldTriggerGameHotkey(game_foreground, esc, g_prev_esc)) {
-            std::lock_guard<std::mutex> lock(g_profile_mutex);
-            g_profile = g_profile_backup;
-            g_placement_mode.store(false);
-        }
-        g_prev_esc = esc;
-
-        std::lock_guard<std::mutex> lock(g_profile_mutex);
-        if (key_down('A')) g_profile.yaw_deg = std::clamp(g_profile.yaw_deg - 1.2f, -45.0f, 45.0f);
-        if (key_down('D')) g_profile.yaw_deg = std::clamp(g_profile.yaw_deg + 1.2f, -45.0f, 45.0f);
-        if (key_down('W')) g_profile.pitch_deg = std::clamp(g_profile.pitch_deg + 1.0f, -35.0f, 35.0f);
-        if (key_down('S')) g_profile.pitch_deg = std::clamp(g_profile.pitch_deg - 1.0f, -35.0f, 35.0f);
-        if (key_down('Q')) g_profile.distance = std::clamp(g_profile.distance - 0.015f, 0.55f, 2.0f);
-        if (key_down('E')) g_profile.distance = std::clamp(g_profile.distance + 0.015f, 0.55f, 2.0f);
-        if (key_down(VK_LEFT)) g_profile.pos_x = std::clamp(g_profile.pos_x - 0.01f, -1.2f, 1.2f);
-        if (key_down(VK_RIGHT)) g_profile.pos_x = std::clamp(g_profile.pos_x + 0.01f, -1.2f, 1.2f);
-        if (key_down(VK_UP)) g_profile.pos_y = std::clamp(g_profile.pos_y + 0.01f, -1.2f, 1.2f);
-        if (key_down(VK_DOWN)) g_profile.pos_y = std::clamp(g_profile.pos_y - 0.01f, -1.2f, 1.2f);
-    } else {
-        g_prev_enter = enter;
-        g_prev_esc = esc;
-    }
-}
-
 void ClearRtVector(std::vector<RtCandidate>& vec) {
     for (auto& c : vec) {
+        if (c.resource) c.resource->Release();
         if (c.rtv) c.rtv->Release();
     }
     vec.clear();
@@ -1421,6 +1239,13 @@ void OnBeforeOMSetRenderTargets(
         g_warmup_frames.load(std::memory_order_relaxed) < kWarmupPresentFrames) {
         return;
     }
+    // Ultra-fast zero-interference exit when nav embedding is disabled or no frame is ready yet
+    if (!g_frame_buf ||
+        g_frame_buf->header.magic != kFrameMagic ||
+        (g_frame_buf->header.flags & kFlagNavEmbedEnabled) == 0 ||
+        g_frame_buf->header.frame_seq == 0) {
+        return;
+    }
     std::unique_lock<std::mutex> d3d_lock(g_d3d_mutex, std::try_to_lock);
     if (!d3d_lock.owns_lock()) {
         return;
@@ -1430,11 +1255,14 @@ void OnBeforeOMSetRenderTargets(
     }
     g_om_hook_hits.fetch_add(1, std::memory_order_relaxed);
 
-    // When ETS2 switches away from the selected committed GPS RT, draw DTS-G1D3 onto it.
-    // Do NOT limit to once per frame so multi-pass GPS rendering cannot overwrite our output.
-    const uint32_t flags = g_frame_buf ? g_frame_buf->header.flags : kFlagNavEmbedEnabled;
-    const bool nav_enabled = (flags & kFlagNavEmbedEnabled) != 0;
-    if (nav_enabled && g_last_bound_rtv) {
+    // Resolve underlying resource for the incoming RTV once (handles RTV recreation cleanly)
+    ID3D11Resource* incoming_res = nullptr;
+    if (num_views == 1 && rtvs && rtvs[0]) {
+        rtvs[0]->GetResource(&incoming_res);
+    }
+
+    // When ETS2 switches away from the selected committed GPS RT resource, draw DTS-G1D3 onto it.
+    if (g_last_bound_res && g_last_bound_res != incoming_res) {
         int32_t desired_idx = -1;
         {
             std::lock_guard<std::mutex> pl(g_profile_mutex);
@@ -1445,9 +1273,10 @@ void OnBeforeOMSetRenderTargets(
         {
             std::lock_guard<std::mutex> rl(g_rt_mutex);
             const int32_t sel = SelectCommittedRtIndex(desired_idx, g_committed_candidates.size());
-            if (sel >= 0 && g_committed_candidates[static_cast<size_t>(sel)].rtv == g_last_bound_rtv) {
+            if (sel >= 0 && g_committed_candidates[static_cast<size_t>(sel)].resource == g_last_bound_res) {
                 matched = g_committed_candidates[static_cast<size_t>(sel)];
                 if (matched.rtv) matched.rtv->AddRef();
+                if (matched.resource) matched.resource->AddRef();
                 matched_idx = sel;
             }
         }
@@ -1460,74 +1289,88 @@ void OnBeforeOMSetRenderTargets(
                     g_frame_buf->header.active_rt_index = matched_idx;
                     g_frame_buf->header.active_rt_width = matched.width;
                     g_frame_buf->header.active_rt_height = matched.height;
+                    g_frame_buf->header.reserved[1] = static_cast<uint32_t>(matched.rtv_format);
+                    g_frame_buf->header.reserved[2] = matched.score;
                 }
             }
+            if (matched.resource) matched.resource->Release();
             matched.rtv->Release();
         }
     }
 
-    g_last_bound_rtv = (num_views == 1 && rtvs && rtvs[0]) ? rtvs[0] : nullptr;
+    g_last_bound_res = incoming_res;
 
-    // Track 2D offscreen dashboard/GPS RT candidates (including DSV-clipped & mipmapped RTs)
-    if (num_views == 1 && rtvs && rtvs[0]) {
+    // Track 2D offscreen dashboard/GPS RT candidates (resource-identity deduplicated)
+    if (incoming_res && num_views == 1 && rtvs && rtvs[0]) {
         D3D11_RENDER_TARGET_VIEW_DESC rtvd = {};
         rtvs[0]->GetDesc(&rtvd);
         if (rtvd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D && IsColorNavFormat(rtvd.Format)) {
-            ID3D11Resource* res = nullptr;
-            rtvs[0]->GetResource(&res);
-            if (res) {
-                ID3D11Texture2D* tex = nullptr;
-                if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
-                    D3D11_TEXTURE2D_DESC td = {};
-                    tex->GetDesc(&td);
-                    const bool fmt_ok = IsColorOrTypelessNavFormat(td.Format);
-                    const bool has_srv = (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
-                    const bool has_dsv = (dsv != nullptr);
-                    const UINT score = ScoreNavRtCandidate(
-                        td.Width,
-                        td.Height,
-                        g_bb_width,
-                        g_bb_height,
-                        td.MipLevels,
-                        td.SampleDesc.Count,
-                        td.ArraySize,
-                        has_srv,
-                        fmt_ok,
-                        has_dsv);
-                    if (score > 0) {
-                        std::lock_guard<std::mutex> rl(g_rt_mutex);
-                        bool updated = false;
-                        for (auto& c : g_frame_candidates) {
-                            if (c.rtv == rtvs[0]) {
-                                if (score > c.score) {
-                                    c.score = score;
-                                    c.has_dsv = has_dsv;
-                                }
-                                updated = true;
-                                break;
+            ID3D11Texture2D* tex = nullptr;
+            if (SUCCEEDED(incoming_res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+                D3D11_TEXTURE2D_DESC td = {};
+                tex->GetDesc(&td);
+                const bool fmt_ok = IsColorOrTypelessNavFormat(td.Format);
+                const bool has_srv = (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
+                const bool has_dsv = (dsv != nullptr);
+                const UINT score = ScoreNavRtCandidate(
+                    td.Width,
+                    td.Height,
+                    g_bb_width,
+                    g_bb_height,
+                    td.MipLevels,
+                    td.SampleDesc.Count,
+                    td.ArraySize,
+                    has_srv,
+                    fmt_ok,
+                    has_dsv);
+                if (score > 0) {
+                    std::lock_guard<std::mutex> rl(g_rt_mutex);
+                    bool updated = false;
+                    for (auto& c : g_frame_candidates) {
+                        if (c.resource == incoming_res) {
+                            if (c.rtv != rtvs[0]) {
+                                rtvs[0]->AddRef();
+                                if (c.rtv) c.rtv->Release();
+                                c.rtv = rtvs[0];
+                                c.rtv_format = rtvd.Format;
                             }
-                        }
-                        if (!updated && g_frame_candidates.size() < kMaxRtCandidates) {
-                            rtvs[0]->AddRef();
-                            g_frame_candidates.push_back(RtCandidate{
-                                rtvs[0],
-                                td.Width,
-                                td.Height,
-                                rtvd.Format,
-                                td.Format,
-                                td.MipLevels,
-                                td.MiscFlags,
-                                has_dsv,
-                                g_frame_rt_order++,
-                                score,
-                            });
+                            if (score > c.score) {
+                                c.score = score;
+                                c.has_dsv = has_dsv;
+                            } else if (has_dsv && !c.has_dsv) {
+                                // Keep the lower score if any pass binds a DSV (3D mirror/camera guard)
+                                c.has_dsv = true;
+                                c.score = (std::min)(c.score, score);
+                            }
+                            updated = true;
+                            break;
                         }
                     }
-                    tex->Release();
+                    if (!updated && g_frame_candidates.size() < kMaxRtCandidates) {
+                        rtvs[0]->AddRef();
+                        incoming_res->AddRef();
+                        g_frame_candidates.push_back(RtCandidate{
+                            rtvs[0],
+                            incoming_res,
+                            td.Width,
+                            td.Height,
+                            rtvd.Format,
+                            td.Format,
+                            td.MipLevels,
+                            td.MiscFlags,
+                            has_dsv,
+                            g_frame_rt_order++,
+                            score,
+                        });
+                    }
                 }
-                res->Release();
+                tex->Release();
             }
         }
+    }
+
+    if (incoming_res) {
+        incoming_res->Release();
     }
 }
 
@@ -1612,7 +1455,7 @@ void HandleMainSwapChainResize(IDXGISwapChain* sc) {
         std::lock_guard<std::mutex> rl(g_rt_mutex);
         ClearRtVector(g_frame_candidates);
         ClearRtVector(g_committed_candidates);
-        g_last_bound_rtv = nullptr;
+        g_last_bound_res = nullptr;
     }
     ReleaseD3DResources();
     g_warmup_frames.store(kPostResizeWarmupStart, std::memory_order_relaxed);
@@ -1656,7 +1499,6 @@ void OnPresent(IDXGISwapChain* sc) {
     if (g_main_swapchain && g_game_hwnd && !IsWindow(g_game_hwnd)) {
         g_main_swapchain = nullptr;
         g_game_hwnd = NULL;
-        g_orig_wndproc = nullptr;
         g_warmup_frames.store(0u, std::memory_order_relaxed);
     }
 
@@ -1677,10 +1519,12 @@ void OnPresent(IDXGISwapChain* sc) {
         return;
     }
 
-    if ((warmup == kWarmupPresentFrames || (g_present_count % 60u) == 0u) &&
-        !g_overwolf_detected.load(std::memory_order_relaxed) &&
-        IsOverwolfOverlayLoaded()) {
-        g_overwolf_detected.store(true, std::memory_order_relaxed);
+    if ((warmup == kWarmupPresentFrames || (g_present_count % 60u) == 0u)) {
+        const uint32_t mask = DetectThirdPartyOverlayMask();
+        g_overlay_mask.store(mask, std::memory_order_relaxed);
+        if ((mask & kOverlayMaskOverwolf) != 0u && !g_overwolf_detected.load(std::memory_order_relaxed)) {
+            g_overwolf_detected.store(true, std::memory_order_relaxed);
+        }
     }
 
     if (!EnsureD3DResources(sc)) {
@@ -1700,7 +1544,7 @@ void OnPresent(IDXGISwapChain* sc) {
             g_committed_candidates.swap(g_frame_candidates);
         }
         g_frame_rt_order = 0;
-        g_last_bound_rtv = nullptr;
+        g_last_bound_res = nullptr;
     }
 
     g_present_count += 1;
@@ -1710,13 +1554,14 @@ void OnPresent(IDXGISwapChain* sc) {
         std::snprintf(
             hdr_line,
             sizeof(hdr_line),
-            "[diag] frame=%u bb=%ux%u ctx_hooks=%zu om_hits=%u nav_draws=%u overwolf=%u delayed=%u faulted=%u",
+            "[diag] frame=%u bb=%ux%u ctx_hooks=%zu om_hits=%u nav_draws=%u overlay_mask=0x%X overwolf=%u delayed=%u faulted=%u",
             g_present_count,
             g_bb_width,
             g_bb_height,
             g_ctx_hook_count.load(std::memory_order_acquire),
             g_om_hook_hits.load(std::memory_order_relaxed),
             g_nav_draw_count.load(std::memory_order_relaxed),
+            g_overlay_mask.load(std::memory_order_relaxed),
             g_overwolf_detected.load(std::memory_order_relaxed) ? 1u : 0u,
             g_hook_delayed.load(std::memory_order_relaxed) ? 1u : 0u,
             g_faulted.load(std::memory_order_relaxed) ? 1u : 0u);
@@ -1749,8 +1594,11 @@ void OnPresent(IDXGISwapChain* sc) {
         }
         if (g_frame_buf->header.extra_reset_seq != g_last_extra_reset_seq) {
             g_last_extra_reset_seq = g_frame_buf->header.extra_reset_seq;
-            g_extra_visible.store(true);
-            ResetExtraScreenProfile();
+            ResetNavTargetToAuto();
+        }
+        if (g_frame_buf->header.reserved[3] != g_last_rt_select_seq) {
+            g_last_rt_select_seq = g_frame_buf->header.reserved[3];
+            SetExplicitNavTarget(static_cast<int32_t>(g_frame_buf->header.reserved[4]));
         }
 
         g_frame_buf->header.game_heartbeat_ms = GetTickCount64();
@@ -1759,58 +1607,20 @@ void OnPresent(IDXGISwapChain* sc) {
             std::lock_guard<std::mutex> rl(g_rt_mutex);
             g_frame_buf->header.detected_rt_count = static_cast<uint32_t>(g_committed_candidates.size());
         }
-        g_frame_buf->header.extra_visible = g_extra_visible.load() ? 1u : 0u;
-        g_frame_buf->header.placement_mode = g_placement_mode.load() ? 1u : 0u;
-        g_frame_buf->header.touch_mode = g_touch_mode.load() ? 1u : 0u;
+        // Extra 3D overlay and input injection are handled exclusively by the native overlay window.
+        g_frame_buf->header.extra_visible = 0u;
+        g_frame_buf->header.placement_mode = 0u;
+        g_frame_buf->header.touch_mode = 0u;
         g_frame_buf->header.om_hook_hits = g_om_hook_hits.load(std::memory_order_relaxed);
         g_frame_buf->header.nav_draw_count = g_nav_draw_count.load(std::memory_order_relaxed);
         g_frame_buf->header.reserved[0] = ComputeCompatFlags();
+        g_frame_buf->header.reserved[5] = g_overlay_mask.load(std::memory_order_relaxed);
     }
 
-    PollHotkeysAndPlacement();
-    UploadLatestFrameIfNeeded();
-
-    if (g_extra_visible.load() && g_uploaded_seq != 0) {
-        ID3D11Texture2D* bb = nullptr;
-        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&bb))) && bb) {
-            ID3D11RenderTargetView* bb_rtv = nullptr;
-            if (SUCCEEDED(g_device->CreateRenderTargetView(bb, nullptr, &bb_rtv)) && bb_rtv) {
-                D3D11StateGuard guard(g_context);
-                {
-                    ScopedThreadFlag draw_guard(g_in_internal_draw);
-                    CallOrigOMSetRenderTargets(g_context, 1, &bb_rtv, nullptr);
-                }
-
-                ScreenProfile p;
-                {
-                    std::lock_guard<std::mutex> lock(g_profile_mutex);
-                    p = g_profile;
-                }
-                const uint32_t frame_flags = g_frame_buf ? g_frame_buf->header.flags : 0u;
-                const bool powered_off = (frame_flags & kFlagPoweredOff) != 0;
-                const bool dimmer = (frame_flags & kFlagNightDimmer) != 0 && g_low_beam.load();
-
-                ShaderConstants sc_data = {};
-                sc_data.pos_x = p.pos_x;
-                sc_data.pos_y = p.pos_y;
-                sc_data.scale_x = p.scale * (static_cast<float>(kFrameWidth) / static_cast<float>(kFrameHeight));
-                sc_data.scale_y = p.scale;
-                sc_data.yaw_rad = p.yaw_deg * 0.0174532925f;
-                sc_data.pitch_rad = p.pitch_deg * 0.0174532925f;
-                sc_data.distance = p.distance;
-                sc_data.aspect = (g_bb_height > 0) ? (static_cast<float>(g_bb_width) / static_cast<float>(g_bb_height)) : (16.0f / 9.0f);
-                sc_data.shake_x = std::clamp(g_cabin_offset_x.load() * 0.08f, -0.015f, 0.015f);
-                sc_data.shake_y = std::clamp(g_cabin_offset_y.load() * 0.08f, -0.015f, 0.015f);
-                sc_data.dimmer = dimmer ? 0.72f : 1.0f;
-                sc_data.powered_off = powered_off ? 1.0f : 0.0f;
-                sc_data.is_extra_screen = 1.0f;
-                sc_data.is_srgb_rt = 0.0f;
-
-                DrawQuadToCurrentTarget(sc_data, static_cast<float>(g_bb_width), static_cast<float>(g_bb_height));
-                bb_rtv->Release();
-            }
-            bb->Release();
-        }
+    // Upload the latest frame ahead of next frame's OMSetRenderTargets nav RT pass
+    const uint32_t nav_flags = g_frame_buf ? g_frame_buf->header.flags : 0u;
+    if ((nav_flags & kFlagNavEmbedEnabled) != 0) {
+        UploadLatestFrameIfNeeded();
     }
 }
 
@@ -1942,14 +1752,15 @@ void InstallDx11HooksThread() {
     SleepInterruptible(3000);
     if (!g_running.load() || g_shutting_down.load()) return;
 
-    // Coexistence with Trucky / Overwolf overlay:
-    // Let Overwolf inject (typically ~4s after SCS telemetry init) and finish its DXGI/VTable hooks
-    // before enjoy_dx11 attaches on top of the chain.
-    if (!IsOverwolfOverlayLoaded() && IsTruckyPluginLoaded()) {
-        WriteDiagLogLine("[init] TruckyTelemetry.dll detected; waiting up to 10s for Overwolf overlay injection");
+    // Coexistence with Trucky / Overwolf / TruckersMP / ReShade overlays:
+    // Wait for third-party hooks to finish initializing before attaching at the tail of the chain.
+    uint32_t mask = DetectThirdPartyOverlayMask();
+    if ((mask & kOverlayMaskOverwolf) == 0u && IsTruckyPluginLoaded()) {
+        WriteDiagLogLine("[init] Third-party telemetry plugin detected; waiting up to 10s for overlay injection");
         g_hook_delayed.store(true, std::memory_order_relaxed);
         for (int i = 0; i < 40 && g_running.load() && !g_shutting_down.load(); ++i) {
-            if (IsOverwolfOverlayLoaded()) {
+            mask = DetectThirdPartyOverlayMask();
+            if ((mask & kOverlayMaskOverwolf) != 0u) {
                 break;
             }
             SleepInterruptible(250);
@@ -1957,10 +1768,16 @@ void InstallDx11HooksThread() {
     }
     if (!g_running.load() || g_shutting_down.load()) return;
 
-    if (IsOverwolfOverlayLoaded()) {
-        g_overwolf_detected.store(true, std::memory_order_relaxed);
+    mask = DetectThirdPartyOverlayMask();
+    g_overlay_mask.store(mask, std::memory_order_relaxed);
+    if ((mask & (kOverlayMaskOverwolf | kOverlayMaskTruckersMp | kOverlayMaskReShade | kOverlayMaskSpecialK)) != 0u) {
+        if ((mask & kOverlayMaskOverwolf) != 0u) {
+            g_overwolf_detected.store(true, std::memory_order_relaxed);
+        }
         g_hook_delayed.store(true, std::memory_order_relaxed);
-        WriteDiagLogLine("[init] Overwolf overlay detected; waiting 3000ms for graphics hook settle");
+        char wait_line[160] = {};
+        std::snprintf(wait_line, sizeof(wait_line), "[init] Third-party overlay detected (mask=0x%X); waiting 3000ms for settle", mask);
+        WriteDiagLogLine(wait_line);
         UpdateCompatFlagsInSharedMemory();
         SleepInterruptible(3000);
     }
@@ -1986,16 +1803,50 @@ void InstallDx11HooksThread() {
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
+    // Prefer software WARP driver first so we do not disturb GPU hardware context/overlay probes;
+    // fall back to HARDWARE only if WARP is unavailable.
     IDXGISwapChain* sc = nullptr;
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-    const HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+    D3D_DRIVER_TYPE used_driver = D3D_DRIVER_TYPE_WARP;
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1,
         D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
+    if (FAILED(hr) || !sc || !ctx) {
+        if (ctx) { ctx->Release(); ctx = nullptr; }
+        if (dev) { dev->Release(); dev = nullptr; }
+        if (sc) { sc->Release(); sc = nullptr; }
+        used_driver = D3D_DRIVER_TYPE_HARDWARE;
+        hr = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &fl, 1,
+            D3D11_SDK_VERSION, &sd, &sc, &dev, nullptr, &ctx);
+    }
 
+    void** sc_vt = nullptr;
+    void** sc1_vt = nullptr;
+    void** sc3_vt = nullptr;
     if (SUCCEEDED(hr) && sc && ctx) {
-        g_swapchain_vtable = *reinterpret_cast<void***>(sc);
+        sc_vt = *reinterpret_cast<void***>(sc);
+        IDXGISwapChain1* sc1 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
+            sc1_vt = *reinterpret_cast<void***>(sc1);
+            sc1->Release();
+        }
+        IDXGISwapChain3* sc3 = nullptr;
+        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3))) && sc3) {
+            sc3_vt = *reinterpret_cast<void***>(sc3);
+            sc3->Release();
+        }
+    }
+
+    // Release probe objects BEFORE patching VTables so no overlay hook fires on the dummy swapchain.
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    if (sc) sc->Release();
+
+    if (sc_vt) {
+        g_swapchain_vtable = sc_vt;
         if (!g_orig_present) {
             g_orig_present = reinterpret_cast<PresentFn>(g_swapchain_vtable[8]);
         }
@@ -2006,55 +1857,26 @@ void InstallDx11HooksThread() {
         PatchVTableEntry(g_swapchain_vtable, 8, reinterpret_cast<void*>(&HookedPresent), nullptr);
         PatchVTableEntry(g_swapchain_vtable, 13, reinterpret_cast<void*>(&HookedResizeBuffers), nullptr);
 
-        IDXGISwapChain1* sc1 = nullptr;
-        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void**>(&sc1))) && sc1) {
-            g_swapchain1_vtable = *reinterpret_cast<void***>(sc1);
+        if (sc1_vt) {
+            g_swapchain1_vtable = sc1_vt;
             if (!g_orig_present1) {
                 g_orig_present1 = reinterpret_cast<Present1Fn>(g_swapchain1_vtable[22]);
             }
             std::atomic_thread_fence(std::memory_order_release);
             PatchVTableEntry(g_swapchain1_vtable, 22, reinterpret_cast<void*>(&HookedPresent1), nullptr);
-            sc1->Release();
         }
 
-        IDXGISwapChain3* sc3 = nullptr;
-        if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3))) && sc3) {
-            g_swapchain3_vtable = *reinterpret_cast<void***>(sc3);
+        if (sc3_vt) {
+            g_swapchain3_vtable = sc3_vt;
             if (!g_orig_resize1) {
                 g_orig_resize1 = reinterpret_cast<ResizeBuffers1Fn>(g_swapchain3_vtable[39]);
             }
             std::atomic_thread_fence(std::memory_order_release);
             PatchVTableEntry(g_swapchain3_vtable, 39, reinterpret_cast<void*>(&HookedResizeBuffers1), nullptr);
-            sc3->Release();
         }
 
-        EnsureContextVTableHooked(ctx);
         g_hooks_installed.store(true, std::memory_order_release);
     }
-
-    if (ctx) ctx->Release();
-    if (dev) dev->Release();
-    if (sc) sc->Release();
-
-    // Also pre-hook the single-threaded ID3D11DeviceContext vtable (used by ETS2/ATS)
-    ID3D11Device* st_dev = nullptr;
-    ID3D11DeviceContext* st_ctx = nullptr;
-    const HRESULT st_hr = D3D11CreateDevice(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        D3D11_CREATE_DEVICE_SINGLETHREADED,
-        &fl,
-        1,
-        D3D11_SDK_VERSION,
-        &st_dev,
-        nullptr,
-        &st_ctx);
-    if (SUCCEEDED(st_hr) && st_ctx) {
-        EnsureContextVTableHooked(st_ctx);
-    }
-    if (st_ctx) st_ctx->Release();
-    if (st_dev) st_dev->Release();
 
     UpdateCompatFlagsInSharedMemory();
 
@@ -2062,15 +1884,15 @@ void InstallDx11HooksThread() {
     std::snprintf(
         init_line,
         sizeof(init_line),
-        "[init] hooks=%u present1=%u resize1=%u ctx_vtables=%zu overwolf=%u delayed=%u hr=0x%08lX st_hr=0x%08lX",
+        "[init] hooks=%u driver=%s present1=%u resize1=%u overlay_mask=0x%X overwolf=%u delayed=%u hr=0x%08lX",
         g_hooks_installed.load() ? 1u : 0u,
+        used_driver == D3D_DRIVER_TYPE_WARP ? "warp" : "hw",
         g_orig_present1 ? 1u : 0u,
         g_orig_resize1 ? 1u : 0u,
-        g_ctx_hook_count.load(std::memory_order_acquire),
+        g_overlay_mask.load(std::memory_order_relaxed),
         g_overwolf_detected.load(std::memory_order_relaxed) ? 1u : 0u,
         g_hook_delayed.load(std::memory_order_relaxed) ? 1u : 0u,
-        static_cast<unsigned long>(hr),
-        static_cast<unsigned long>(st_hr));
+        static_cast<unsigned long>(hr));
     WriteDiagLogLine(init_line);
 
     DestroyWindow(dummy);
@@ -2091,6 +1913,7 @@ inline void Init(const char* telemetry_ini_path, bool enabled) {
     detail::g_faulted.store(false);
     detail::g_overwolf_detected.store(false);
     detail::g_hook_delayed.store(false);
+    detail::g_overlay_mask.store(0u);
     detail::g_warmup_frames.store(0u);
     {
         std::lock_guard<std::mutex> lock(detail::g_profile_mutex);
@@ -2180,18 +2003,9 @@ inline void Shutdown() {
         std::lock_guard<std::mutex> rl(detail::g_rt_mutex);
         detail::ClearRtVector(detail::g_frame_candidates);
         detail::ClearRtVector(detail::g_committed_candidates);
-        detail::g_last_bound_rtv = nullptr;
+        detail::g_last_bound_res = nullptr;
     }
-    if (detail::g_game_hwnd && detail::g_orig_wndproc) {
-        if (IsWindow(detail::g_game_hwnd)) {
-            const LONG_PTR current_proc = GetWindowLongPtrW(detail::g_game_hwnd, GWLP_WNDPROC);
-            if (current_proc == reinterpret_cast<LONG_PTR>(detail::HookedWndProc)) {
-                SetWindowLongPtrW(detail::g_game_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(detail::g_orig_wndproc));
-            }
-        }
-        detail::g_orig_wndproc = nullptr;
-        detail::g_game_hwnd = NULL;
-    }
+    detail::g_game_hwnd = NULL;
     {
         std::unique_lock<std::mutex> d3d_lock(detail::g_d3d_mutex, std::try_to_lock);
         if (d3d_lock.owns_lock()) {

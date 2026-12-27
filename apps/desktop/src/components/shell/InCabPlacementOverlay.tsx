@@ -1,10 +1,16 @@
 import React, { useEffect, useState } from "react";
-import { Check, Move, RotateCcw, SlidersHorizontal, X } from "lucide-react";
+import { Check, LayoutGrid, Move, RotateCcw, SlidersHorizontal, X } from "lucide-react";
 import type { InCabProfile } from "../../types/tachograph";
+import {
+  PLACEMENT_QUICK_PRESETS,
+  profileToNormalized,
+  scalePresetToViewport,
+} from "../../lib/inCabPresets";
 
 interface InCabPlacementOverlayProps {
   profile: InCabProfile;
   truckId: string;
+  placementHotkey?: string;
   onChangeProfile: (next: InCabProfile) => void;
   onSaveProfile: (truckId: string, next: InCabProfile) => void;
   onResetProfile: () => void;
@@ -21,6 +27,7 @@ const DEFAULT_CORNERS: [[number, number], [number, number], [number, number], [n
 export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
   profile,
   truckId,
+  placementHotkey = "Alt+P",
   onChangeProfile,
   onSaveProfile,
   onResetProfile,
@@ -45,7 +52,12 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
         onResetProfile();
       } else if (e.key === "Enter") {
         e.preventDefault();
-        onSaveProfile(truckId.trim() || "default", profile);
+        const normalized = profileToNormalized(
+          profile,
+          window.innerWidth || 1920,
+          window.innerHeight || 1080
+        );
+        onSaveProfile(truckId.trim() || "default", normalized);
         onClose();
       } else if (e.key === "Escape") {
         e.preventDefault();
@@ -206,8 +218,45 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
           </div>
           <span className="text-[10px] text-zinc-300 inline-flex items-center gap-1">
             <Move className="w-3 h-3" />
-            ホイール:サイズ / A・D:回転 / W・S:傾き / Q・E:遠近 / 矢印:移動 / Enter:確定 / Esc:戻す / Alt+Q:初期位置
+            ホイール:サイズ / A・D:回転 / W・S:傾き / 矢印:移動 / Enter:確定 / Esc・{placementHotkey}:戻す
           </span>
+        </div>
+
+        {/* One-click quick placement presets */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span className="inline-flex items-center gap-1 text-zinc-300 font-bold shrink-0">
+            <LayoutGrid className="w-3 h-3 text-[#ff1155]" />
+            <span>クイック配置:</span>
+          </span>
+          {PLACEMENT_QUICK_PRESETS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                const vw = typeof window !== "undefined" ? window.innerWidth || 1920 : 1920;
+                const vh = typeof window !== "undefined" ? window.innerHeight || 1080 : 1080;
+                const scaled = scalePresetToViewport(opt.preset, effectiveTruckKey, vw, vh);
+                onChangeProfile({
+                  ...profile,
+                  x: scaled.x,
+                  y: scaled.y,
+                  width: scaled.width,
+                  height: scaled.height,
+                  rel_x: scaled.rel_x,
+                  rel_y: scaled.rel_y,
+                  rel_w: scaled.rel_w,
+                  rel_h: scaled.rel_h,
+                  tilt_x_deg: scaled.tilt_x_deg,
+                  tilt_y_deg: scaled.tilt_y_deg,
+                  rotate_z_deg: scaled.rotate_z_deg,
+                  corner_offsets: null,
+                });
+              }}
+              className="px-2 py-0.5 rounded bg-white/10 hover:bg-[#ff1155]/30 border border-white/15 hover:border-[#ff1155]/60 text-zinc-100 font-bold"
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
@@ -323,7 +372,11 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => onSaveProfile(effectiveTruckKey, profile)}
+              onClick={() => {
+                const vw = typeof window !== "undefined" ? window.innerWidth || 1920 : 1920;
+                const vh = typeof window !== "undefined" ? window.innerHeight || 1080 : 1080;
+                onSaveProfile(effectiveTruckKey, profileToNormalized(profile, vw, vh));
+              }}
               className="px-3 py-1 rounded bg-[#ff1155] hover:bg-[#e00e4b] text-white font-bold inline-flex items-center gap-1"
             >
               <Check className="w-3.5 h-3.5" />
