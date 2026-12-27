@@ -34,15 +34,23 @@ fn default_companion_port() -> u16 {
 }
 
 fn default_in_cab_toggle_hotkey() -> String {
-    "F8".to_string()
+    "Alt+H".to_string()
 }
 
 fn default_in_cab_placement_hotkey() -> String {
-    "F9".to_string()
+    "Alt+P".to_string()
 }
 
 fn default_in_cab_interact_hotkey() -> String {
-    "Ctrl+1".to_string()
+    "Alt+T".to_string()
+}
+
+fn default_in_cab_cycle_nav_hotkey() -> String {
+    "Alt+N".to_string()
+}
+
+fn default_in_cab_hotkey_schema_version() -> u8 {
+    2
 }
 
 fn default_in_cab_width() -> f64 {
@@ -83,6 +91,14 @@ pub struct InCabProfile {
     pub width: f64,
     #[serde(default = "default_in_cab_height")]
     pub height: f64,
+    #[serde(default)]
+    pub rel_x: Option<f64>,
+    #[serde(default)]
+    pub rel_y: Option<f64>,
+    #[serde(default)]
+    pub rel_w: Option<f64>,
+    #[serde(default)]
+    pub rel_h: Option<f64>,
     pub tilt_x_deg: f64,
     pub tilt_y_deg: f64,
     pub rotate_z_deg: f64,
@@ -105,12 +121,16 @@ impl Default for InCabProfile {
     fn default() -> Self {
         Self {
             truck_id: "default".to_string(),
-            x: 24.0,
-            y: 24.0,
+            x: 1075.0,
+            y: 604.0,
             width: 420.0,
             height: 252.0,
-            tilt_x_deg: 0.0,
-            tilt_y_deg: 0.0,
+            rel_x: Some(0.56),
+            rel_y: Some(0.56),
+            rel_w: Some(0.22),
+            rel_h: Some(0.23),
+            tilt_x_deg: 4.0,
+            tilt_y_deg: -10.0,
             rotate_z_deg: 0.0,
             perspective_px: 900.0,
             corner_offsets: None,
@@ -118,7 +138,7 @@ impl Default for InCabProfile {
             bezel_enabled: false,
             dimmer_enabled: true,
             cabin_shake_strength: 0.35,
-            hide_on_pause: false,
+            hide_on_pause: true,
         }
     }
 }
@@ -133,6 +153,16 @@ pub struct InCabConfig {
     pub placement_mode_hotkey: String,
     #[serde(default = "default_in_cab_interact_hotkey")]
     pub interact_hotkey: String,
+    #[serde(default = "default_in_cab_cycle_nav_hotkey")]
+    pub cycle_nav_target_hotkey: String,
+    #[serde(default = "default_true")]
+    pub auto_return_to_game: bool,
+    #[serde(default = "default_true")]
+    pub hide_overlay_when_dx11_nav_active: bool,
+    #[serde(default = "default_true")]
+    pub auto_show_with_game: bool,
+    #[serde(default)]
+    pub hotkey_schema_version: u8,
     pub profiles: HashMap<String, InCabProfile>,
 }
 
@@ -145,9 +175,33 @@ impl Default for InCabConfig {
             toggle_visible_hotkey: default_in_cab_toggle_hotkey(),
             placement_mode_hotkey: default_in_cab_placement_hotkey(),
             interact_hotkey: default_in_cab_interact_hotkey(),
+            cycle_nav_target_hotkey: default_in_cab_cycle_nav_hotkey(),
+            auto_return_to_game: true,
+            hide_overlay_when_dx11_nav_active: true,
+            auto_show_with_game: true,
+            hotkey_schema_version: default_in_cab_hotkey_schema_version(),
             profiles,
         }
     }
+}
+
+pub fn migrate_legacy_in_cab_hotkeys(cfg: &mut InCabConfig) -> bool {
+    if cfg.hotkey_schema_version >= 2 {
+        return false;
+    }
+    let is_legacy_trio = cfg.toggle_visible_hotkey.trim().eq_ignore_ascii_case("F8")
+        && cfg.placement_mode_hotkey.trim().eq_ignore_ascii_case("F9")
+        && cfg.interact_hotkey.trim().eq_ignore_ascii_case("Ctrl+1");
+    if is_legacy_trio {
+        cfg.toggle_visible_hotkey = default_in_cab_toggle_hotkey();
+        cfg.placement_mode_hotkey = default_in_cab_placement_hotkey();
+        cfg.interact_hotkey = default_in_cab_interact_hotkey();
+    }
+    if cfg.cycle_nav_target_hotkey.trim().is_empty() {
+        cfg.cycle_nav_target_hotkey = default_in_cab_cycle_nav_hotkey();
+    }
+    cfg.hotkey_schema_version = 2;
+    true
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -965,9 +1019,10 @@ mod tests {
         assert_eq!(cfg.preferred_telemetry_port, 3001);
         assert_eq!(cfg.preferred_companion_port, 3002);
         assert!(!cfg.companion_pin_enabled);
-        assert_eq!(cfg.in_cab.toggle_visible_hotkey, "F8");
-        assert_eq!(cfg.in_cab.placement_mode_hotkey, "F9");
-        assert_eq!(cfg.in_cab.interact_hotkey, "Ctrl+1");
+        assert_eq!(cfg.in_cab.toggle_visible_hotkey, "Alt+H");
+        assert_eq!(cfg.in_cab.placement_mode_hotkey, "Alt+P");
+        assert_eq!(cfg.in_cab.interact_hotkey, "Alt+T");
+        assert_eq!(cfg.in_cab.cycle_nav_target_hotkey, "Alt+N");
         assert_eq!(cfg.ignition_power_mode, "always_on");
         assert_eq!(cfg.ignition_off_behavior, "blackout");
         assert_eq!(cfg.ignition_shutdown_delay_sec, 5);

@@ -31,6 +31,15 @@ impl Default for OverlayState {
 pub struct InCabRuntimeState {
     pub visible: bool,
     pub placement_mode: bool,
+    pub interaction_mode: bool,
+    pub interaction_pinned: bool,
+    pub game_detected: bool,
+    pub game_foreground: bool,
+    pub game_rect_x: i32,
+    pub game_rect_y: i32,
+    pub game_rect_width: u32,
+    pub game_rect_height: u32,
+    pub dx11_nav_displaying: bool,
 }
 
 impl Default for InCabRuntimeState {
@@ -38,8 +47,35 @@ impl Default for InCabRuntimeState {
         Self {
             visible: true,
             placement_mode: false,
+            interaction_mode: false,
+            interaction_pinned: false,
+            game_detected: false,
+            game_foreground: false,
+            game_rect_x: 0,
+            game_rect_y: 0,
+            game_rect_width: 0,
+            game_rect_height: 0,
+            dx11_nav_displaying: false,
         }
     }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct GameDisplayModeInfo {
+    pub game: String,
+    pub config_path: String,
+    pub fullscreen_exclusive: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameWindowInfo {
+    pub hwnd: isize,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_foreground: bool,
 }
 
 pub struct OverlayManager {
@@ -47,6 +83,7 @@ pub struct OverlayManager {
     pub in_cab_config: Arc<Mutex<InCabConfig>>,
     pub in_cab_runtime: Arc<Mutex<InCabRuntimeState>>,
     pub pre_in_cab_bounds: Arc<Mutex<Option<WindowBounds>>>,
+    pub last_game_hwnd: Arc<Mutex<isize>>,
 }
 
 impl Default for OverlayManager {
@@ -56,12 +93,440 @@ impl Default for OverlayManager {
             in_cab_config: Arc::new(Mutex::new(InCabConfig::default())),
             in_cab_runtime: Arc::new(Mutex::new(InCabRuntimeState::default())),
             pre_in_cab_bounds: Arc::new(Mutex::new(None)),
+            last_game_hwnd: Arc::new(Mutex::new(0)),
         }
     }
 }
 
-pub fn compute_in_cab_click_through(visible: bool, placement_mode: bool) -> bool {
-    !visible || !placement_mode
+pub fn compute_in_cab_click_through(
+    visible: bool,
+    placement_mode: bool,
+    interaction_mode: bool,
+) -> bool {
+    !visible || (!placement_mode && !interaction_mode)
+}
+
+pub fn should_hide_native_overlay_for_dx11(
+    dx11_nav_displaying: bool,
+    hide_when_dx11: bool,
+    interaction_mode: bool,
+    placement_mode: bool,
+) -> bool {
+    dx11_nav_displaying && hide_when_dx11 && !interaction_mode && !placement_mode
+}
+
+pub fn parse_scs_fullscreen_exclusive(content: &str) -> Option<bool> {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("uset r_fullscreen") {
+            let val = rest.trim().trim_matches('"').trim();
+            return match val {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_running_game_window() -> Option<GameWindowInfo> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn GetClientRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct SearchState {
+        fg_hwnd: isize,
+        found: Option<GameWindowInfo>,
+    }
+
+    extern "system" fn enum_cb(hwnd: isize, l_param: isize) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return 1;
+            }
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return 1;
+            }
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return 1;
+            }
+            let path = String::from_utf16_lossy(&buf[..size as usize]);
+            let exe = path.rsplit(['\\', '/']).next().unwrap_or("");
+            if !is_allowed_hotkey_process_name(exe) {
+                return 1;
+            }
+            let mut rc = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return 1;
+            }
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w < 640 || h < 360 {
+                return 1;
+            }
+            let mut pt = Point { x: 0, y: 0 };
+            ClientToScreen(hwnd, &mut pt);
+            let st = &mut *(l_param as *mut SearchState);
+            st.found = Some(GameWindowInfo {
+                hwnd,
+                x: pt.x,
+                y: pt.y,
+                width: w as u32,
+                height: h as u32,
+                is_foreground: hwnd == st.fg_hwnd,
+            });
+            0
+        }
+    }
+
+    let mut search = SearchState {
+        fg_hwnd: unsafe { GetForegroundWindow() },
+        found: None,
+    };
+    unsafe {
+        EnumWindows(enum_cb, (&mut search as *mut SearchState) as isize);
+    }
+    search.found
+}
+
+#[cfg(not(target_os = "windows"))]
+fn find_running_game_window() -> Option<GameWindowInfo> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn focus_window_reliably(target_hwnd: isize) {
+    if target_hwnd == 0 {
+        return;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn SetFocus(hwnd: isize) -> isize;
+        fn BringWindowToTop(hwnd: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    unsafe {
+        if IsWindow(target_hwnd) == 0 {
+            return;
+        }
+        if SetForegroundWindow(target_hwnd) != 0 && GetForegroundWindow() == target_hwnd {
+            let _ = SetFocus(target_hwnd);
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg != 0 {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let mut attached = false;
+        if fg_tid != 0 && fg_tid != cur_tid {
+            attached = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        }
+        let _ = BringWindowToTop(target_hwnd);
+        let _ = SetForegroundWindow(target_hwnd);
+        let _ = SetFocus(target_hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn focus_window_reliably(_target_hwnd: isize) {}
+
+#[cfg(target_os = "windows")]
+fn move_window_behind_game(window: &WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowPos(
+            hwnd: isize,
+            h_wnd_insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+    }
+    const HWND_BOTTOM: isize = 1;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    if let Ok(hwnd_raw) = window.hwnd() {
+        let hwnd = hwnd_raw.0 as isize;
+        unsafe {
+            SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn move_window_behind_game(_window: &WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+fn move_cursor_to(x: i32, y: i32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+    }
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn move_cursor_to(_x: i32, _y: i32) {}
+
+fn position_window_to_game_or_monitor(app: &AppHandle, game: Option<GameWindowInfo>) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let wmgr = app.state::<crate::window_mode::WindowModeManager>();
+    wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = window.set_fullscreen(false);
+    let _ = window.set_decorations(false);
+    let _ = window.set_shadow(false);
+    if let Some(g) = game {
+        let _ = window.set_position(Position::Physical(PhysicalPosition::new(g.x, g.y)));
+        let _ = window.set_size(Size::Physical(PhysicalSize::new(g.width, g.height)));
+    } else {
+        let target_name = wmgr
+            .config
+            .lock()
+            .ok()
+            .and_then(|g| g.target_monitor_name.clone());
+        let monitors = window.available_monitors().unwrap_or_default();
+        let target_mon = target_name
+            .as_ref()
+            .and_then(|name| {
+                monitors
+                    .iter()
+                    .find(|m| m.name().map(|n| n == name).unwrap_or(false))
+                    .cloned()
+            })
+            .or_else(|| window.current_monitor().ok().flatten())
+            .or_else(|| window.primary_monitor().ok().flatten())
+            .or_else(|| monitors.into_iter().next());
+        if let Some(mon) = target_mon {
+            let mp = *mon.position();
+            let ms = *mon.size();
+            let _ = window.set_position(Position::Physical(PhysicalPosition::new(mp.x, mp.y)));
+            let _ = window.set_size(Size::Physical(PhysicalSize::new(ms.width, ms.height)));
+        }
+    }
+    let _ = window.show();
+    wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn park_window_for_dx11_capture(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let bridge = app.state::<crate::in_game_bridge::InGameBridgeManager>();
+    if let Ok(mut opts) = bridge.options.lock() {
+        opts.crop_rect = None;
+    }
+    let wmgr = app.state::<crate::window_mode::WindowModeManager>();
+    wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = window.set_ignore_cursor_events(true);
+    set_windows_no_activate(&window, true);
+    let _ = window.set_always_on_top(false);
+    let _ = window.set_decorations(false);
+    let _ = window.set_shadow(false);
+    let _ = window.set_size(Size::Physical(PhysicalSize::new(800, 480)));
+    let _ = window.show();
+    move_window_behind_game(&window);
+    wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn enter_in_game_interaction_internal(
+    app: &AppHandle,
+    cursor_center: Option<(i32, i32)>,
+) -> Result<InCabRuntimeState, String> {
+    let ov_mgr = app.state::<OverlayManager>();
+    let game = find_running_game_window();
+    if let Some(g) = game {
+        if let Ok(mut gh) = ov_mgr.last_game_hwnd.lock() {
+            *gh = g.hwnd;
+        }
+    }
+
+    let next_rt = {
+        let mut rt = ov_mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+        rt.visible = true;
+        rt.placement_mode = false;
+        rt.interaction_mode = true;
+        if let Some(g) = game {
+            rt.game_detected = true;
+            rt.game_foreground = g.is_foreground;
+            rt.game_rect_x = g.x;
+            rt.game_rect_y = g.y;
+            rt.game_rect_width = g.width;
+            rt.game_rect_height = g.height;
+        }
+        rt.clone()
+    };
+
+    let next_ov = {
+        let mut ov = ov_mgr.state.lock().map_err(|e| e.to_string())?;
+        ov.enabled = true;
+        ov.always_on_top = true;
+        ov.click_through = false;
+        ov.clone()
+    };
+
+    position_window_to_game_or_monitor(app, game);
+    apply_overlay_to_window(app, &next_ov)?;
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd_raw) = window.hwnd() {
+            focus_window_reliably(hwnd_raw.0 as isize);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = window.set_focus();
+    }
+
+    if let Some((cx, cy)) = cursor_center {
+        move_cursor_to(cx, cy);
+    }
+
+    let _ = app.emit("in_cab_runtime_changed", &next_rt);
+    Ok(next_rt)
+}
+
+pub fn exit_in_game_interaction_internal(app: &AppHandle) -> Result<InCabRuntimeState, String> {
+    let ov_mgr = app.state::<OverlayManager>();
+    let in_cab_cfg = ov_mgr
+        .in_cab_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let dx11_nav_displaying = app
+        .state::<crate::in_game_bridge::InGameBridgeManager>()
+        .status
+        .lock()
+        .map(|s| s.dx11_hook_active && s.nav_embed_enabled && s.nav_draw_count > 0)
+        .unwrap_or(false);
+
+    let next_rt = {
+        let mut rt = ov_mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+        rt.interaction_mode = false;
+        rt.interaction_pinned = false;
+        rt.placement_mode = false;
+        rt.dx11_nav_displaying = dx11_nav_displaying;
+        rt.clone()
+    };
+
+    let hide_for_dx11 = should_hide_native_overlay_for_dx11(
+        dx11_nav_displaying,
+        in_cab_cfg.hide_overlay_when_dx11_nav_active,
+        false,
+        false,
+    );
+
+    if hide_for_dx11 {
+        let next_ov = {
+            let mut ov = ov_mgr.state.lock().map_err(|e| e.to_string())?;
+            ov.enabled = true;
+            ov.always_on_top = false;
+            ov.click_through = true;
+            ov.clone()
+        };
+        park_window_for_dx11_capture(app);
+        let _ = app.emit("overlay_state_changed", &next_ov);
+    } else {
+        let next_ov = {
+            let mut ov = ov_mgr.state.lock().map_err(|e| e.to_string())?;
+            ov.enabled = true;
+            ov.always_on_top = true;
+            ov.click_through = compute_in_cab_click_through(next_rt.visible, false, false);
+            ov.clone()
+        };
+        let _ = apply_overlay_to_window(app, &next_ov);
+    }
+
+    let game_hwnd = find_running_game_window()
+        .map(|g| g.hwnd)
+        .or_else(|| ov_mgr.last_game_hwnd.lock().ok().map(|h| *h))
+        .unwrap_or(0);
+    if game_hwnd != 0 {
+        focus_window_reliably(game_hwnd);
+    }
+
+    let _ = app.emit("in_cab_runtime_changed", &next_rt);
+    Ok(next_rt)
 }
 
 pub fn is_allowed_hotkey_process_name(exe_name: &str) -> bool {
@@ -402,6 +867,8 @@ pub fn toggle_overlay_mode_internal(app: &AppHandle) -> Result<OverlayState, Str
     if !next.enabled {
         if let Ok(mut rt) = ov_mgr.in_cab_runtime.lock() {
             rt.placement_mode = false;
+            rt.interaction_mode = false;
+            rt.interaction_pinned = false;
             rt.visible = true;
             let _ = app.emit("in_cab_runtime_changed", rt.clone());
         }
@@ -440,6 +907,8 @@ pub fn reset_window_to_normal_internal(app: &AppHandle) -> Result<(), String> {
         let mut guard = ov_mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
         guard.visible = true;
         guard.placement_mode = false;
+        guard.interaction_mode = false;
+        guard.interaction_pinned = false;
         guard.clone()
     };
 
@@ -613,7 +1082,7 @@ pub fn set_in_cab_config(
                 }
             }
 
-            let target_mon = {
+            let _target_mon = {
                 let target_name = wmgr
                     .config
                     .lock()
@@ -644,24 +1113,18 @@ pub fn set_in_cab_config(
                 let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
                 guard.visible = true;
                 guard.placement_mode = true;
+                guard.interaction_mode = false;
+                guard.interaction_pinned = false;
                 guard.clone()
             };
 
-            wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = window.set_fullscreen(false);
-            let _ = window.set_decorations(false);
-            let _ = window.set_shadow(false);
-            if let Some(mon) = target_mon {
-                let mp = *mon.position();
-                let ms = *mon.size();
-                let _ = window.set_position(Position::Physical(PhysicalPosition::new(mp.x, mp.y)));
-                let _ = window.set_size(Size::Physical(PhysicalSize::new(ms.width, ms.height)));
-            }
-            let _ = window.show();
-            let _ = window.set_focus();
-            wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
-
+            let game = find_running_game_window();
+            position_window_to_game_or_monitor(&app, game);
             let _ = apply_overlay_to_window(&app, &next_ov);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
             let _ = app.emit("in_cab_runtime_changed", &next_rt);
         } else {
             let next_ov = {
@@ -675,6 +1138,8 @@ pub fn set_in_cab_config(
                 let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
                 guard.visible = true;
                 guard.placement_mode = false;
+                guard.interaction_mode = false;
+                guard.interaction_pinned = false;
                 guard.clone()
             };
             let restore_bounds = mgr
@@ -735,27 +1200,96 @@ pub fn save_in_cab_profile(
 }
 
 #[tauri::command]
+pub fn enter_in_game_interaction(
+    app: AppHandle,
+    cursor_x: Option<i32>,
+    cursor_y: Option<i32>,
+) -> Result<InCabRuntimeState, String> {
+    let center = match (cursor_x, cursor_y) {
+        (Some(cx), Some(cy)) => Some((cx, cy)),
+        _ => None,
+    };
+    enter_in_game_interaction_internal(&app, center)
+}
+
+#[tauri::command]
+pub fn exit_in_game_interaction(app: AppHandle) -> Result<InCabRuntimeState, String> {
+    exit_in_game_interaction_internal(&app)
+}
+
+#[tauri::command]
+pub fn set_in_game_interaction_pinned(
+    app: AppHandle,
+    mgr: tauri::State<OverlayManager>,
+    pinned: bool,
+) -> Result<InCabRuntimeState, String> {
+    let next = {
+        let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
+        guard.interaction_pinned = pinned;
+        guard.clone()
+    };
+    let _ = app.emit("in_cab_runtime_changed", &next);
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn check_game_display_mode() -> Vec<GameDisplayModeInfo> {
+    let mut results = Vec::new();
+    for doc_dir in crate::plugin_manager::get_documents_dirs() {
+        for (folder, label) in [
+            ("Euro Truck Simulator 2", "ETS2"),
+            ("American Truck Simulator", "ATS"),
+        ] {
+            let cfg_path = doc_dir.join(folder).join("config.cfg");
+            if let Ok(content) = std::fs::read_to_string(&cfg_path) {
+                if let Some(fullscreen) = parse_scs_fullscreen_exclusive(&content) {
+                    results.push(GameDisplayModeInfo {
+                        game: label.to_string(),
+                        config_path: cfg_path.to_string_lossy().to_string(),
+                        fullscreen_exclusive: fullscreen,
+                    });
+                }
+            }
+        }
+    }
+    results
+}
+
+#[tauri::command]
 pub fn set_in_cab_runtime_state(
     app: AppHandle,
     mgr: tauri::State<OverlayManager>,
     visible: bool,
     placement_mode: bool,
 ) -> Result<InCabRuntimeState, String> {
-    let next = InCabRuntimeState {
-        visible,
-        placement_mode,
-    };
-    {
+    let (was_placement, next) = {
         let mut guard = mgr.in_cab_runtime.lock().map_err(|e| e.to_string())?;
-        *guard = next.clone();
-    }
+        let was_p = guard.placement_mode;
+        guard.visible = visible;
+        guard.placement_mode = placement_mode;
+        if placement_mode {
+            guard.interaction_mode = false;
+            guard.interaction_pinned = false;
+        }
+        (was_p, guard.clone())
+    };
     let in_cab_enabled = mgr
         .in_cab_config
         .lock()
         .map(|g| g.enabled)
         .unwrap_or(false);
     if in_cab_enabled || placement_mode {
-        let click_through = compute_in_cab_click_through(visible, placement_mode);
+        if placement_mode {
+            let game = find_running_game_window();
+            if let Some(g) = game {
+                if let Ok(mut gh) = mgr.last_game_hwnd.lock() {
+                    *gh = g.hwnd;
+                }
+            }
+            position_window_to_game_or_monitor(&app, game);
+        }
+        let click_through =
+            compute_in_cab_click_through(visible, placement_mode, next.interaction_mode);
         let next_ov = {
             let mut guard = mgr.state.lock().map_err(|e| e.to_string())?;
             guard.enabled = true;
@@ -764,6 +1298,24 @@ pub fn set_in_cab_runtime_state(
             guard.clone()
         };
         let _ = apply_overlay_to_window(&app, &next_ov);
+        if placement_mode {
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd_raw) = window.hwnd() {
+                    focus_window_reliably(hwnd_raw.0 as isize);
+                }
+                #[cfg(not(target_os = "windows"))]
+                let _ = window.set_focus();
+            }
+        } else if was_placement {
+            let game_hwnd = find_running_game_window()
+                .map(|g| g.hwnd)
+                .or_else(|| mgr.last_game_hwnd.lock().ok().map(|h| *h))
+                .unwrap_or(0);
+            if game_hwnd != 0 {
+                focus_window_reliably(game_hwnd);
+            }
+        }
     }
     let _ = app.emit("in_cab_runtime_changed", &next);
     Ok(next)
@@ -854,8 +1406,13 @@ pub fn spawn_alt_d_hotkey_listener(
             let mut prev_interact = false;
             let mut prev_toggle_vis = false;
             let mut prev_placement = false;
+            let mut prev_cycle_nav = false;
             let mut prev_unlock = false;
             let mut topmost_tick: u32 = 0;
+            let mut prev_game_rect: Option<(i32, i32, u32, u32)> = None;
+            let mut prev_game_fg = false;
+            let mut prev_dx11_nav = false;
+            let mut prev_game_detected = false;
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(40));
@@ -866,10 +1423,102 @@ pub fn spawn_alt_d_hotkey_listener(
                     .map(|g| g.clone())
                     .unwrap_or_default();
 
-                // Re-assert HWND_TOPMOST about once per second while in-cab overlay is visible
+                // Poll game window rect & foreground state every ~200ms
+                let mut game_opt: Option<GameWindowInfo> = None;
+                let check_game = topmost_tick % 5 == 0;
+                if check_game {
+                    game_opt = find_running_game_window();
+                    let dx11_nav = app
+                        .state::<crate::in_game_bridge::InGameBridgeManager>()
+                        .status
+                        .lock()
+                        .map(|s| s.dx11_hook_active && s.nav_embed_enabled && s.nav_draw_count > 0)
+                        .unwrap_or(false);
+
+                    let ov_mgr = app.state::<OverlayManager>();
+                    if let Some(g) = game_opt {
+                        if let Ok(mut gh) = ov_mgr.last_game_hwnd.lock() {
+                            *gh = g.hwnd;
+                        }
+                    }
+
+                    let (rt_snap, rt_changed) = {
+                        let mut rt = in_cab_rt_arc.lock().unwrap();
+                        let detected = game_opt.is_some();
+                        let fg = game_opt.map(|g| g.is_foreground).unwrap_or(false);
+                        let (gx, gy, gw, gh) = game_opt
+                            .map(|g| (g.x, g.y, g.width, g.height))
+                            .unwrap_or((rt.game_rect_x, rt.game_rect_y, rt.game_rect_width, rt.game_rect_height));
+                        let changed = detected != prev_game_detected
+                            || fg != prev_game_fg
+                            || dx11_nav != prev_dx11_nav
+                            || (detected && prev_game_rect != Some((gx, gy, gw, gh)));
+                        rt.game_detected = detected;
+                        rt.game_foreground = fg;
+                        rt.game_rect_x = gx;
+                        rt.game_rect_y = gy;
+                        rt.game_rect_width = gw;
+                        rt.game_rect_height = gh;
+                        rt.dx11_nav_displaying = dx11_nav;
+                        prev_game_detected = detected;
+                        prev_game_fg = fg;
+                        prev_dx11_nav = dx11_nav;
+                        if detected {
+                            prev_game_rect = Some((gx, gy, gw, gh));
+                        }
+                        (rt.clone(), changed)
+                    };
+
+                    if rt_changed {
+                        let _ = app.emit("in_cab_runtime_changed", &rt_snap);
+                    }
+
+                    // Auto-follow game window & auto-hide when game loses focus (unless interacting/placing)
+                    if in_cab_cfg.enabled && in_cab_cfg.auto_show_with_game && !rt_snap.interaction_mode && !rt_snap.placement_mode {
+                        let hide_for_dx11 = should_hide_native_overlay_for_dx11(
+                            dx11_nav,
+                            in_cab_cfg.hide_overlay_when_dx11_nav_active,
+                            false,
+                            false,
+                        );
+                        if rt_changed {
+                            if hide_for_dx11 {
+                                park_window_for_dx11_capture(&app);
+                            } else if let Some(g) = game_opt {
+                                if g.is_foreground && rt_snap.visible {
+                                    position_window_to_game_or_monitor(&app, Some(g));
+                                    let next_ov = {
+                                        let mut guard = state_arc.lock().unwrap();
+                                        guard.enabled = true;
+                                        guard.always_on_top = true;
+                                        guard.click_through = true;
+                                        guard.clone()
+                                    };
+                                    let _ = apply_overlay_to_window(&app, &next_ov);
+                                } else if !g.is_foreground {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.set_always_on_top(false);
+                                        move_window_behind_game(&win);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Re-assert HWND_TOPMOST about once per second while native overlay is actively visible
                 if topmost_tick % 25 == 0 && in_cab_cfg.enabled {
-                    let is_vis = in_cab_rt_arc.lock().map(|g| g.visible).unwrap_or(false);
-                    if is_vis {
+                    let rt_snap = in_cab_rt_arc.lock().map(|g| g.clone()).unwrap_or_default();
+                    let hide_for_dx11 = should_hide_native_overlay_for_dx11(
+                        rt_snap.dx11_nav_displaying,
+                        in_cab_cfg.hide_overlay_when_dx11_nav_active,
+                        rt_snap.interaction_mode,
+                        rt_snap.placement_mode,
+                    );
+                    if rt_snap.visible
+                        && !hide_for_dx11
+                        && (rt_snap.game_foreground || rt_snap.interaction_mode || rt_snap.placement_mode)
+                    {
                         if let Some(win) = app.get_webview_window("main") {
                             enforce_windows_topmost(&win);
                         }
@@ -878,19 +1527,27 @@ pub fn spawn_alt_d_hotkey_listener(
 
                 let context_active = is_hotkey_context_active();
 
-                // Configurable interact hotkey (default Ctrl+1)
+                // Configurable interaction mode hotkey (default Alt+T)
                 let interact_now = parse_hotkey(&in_cab_cfg.interact_hotkey)
                     .map(|hk| is_pressed(&hk))
                     .unwrap_or(false);
                 if should_trigger_overlay_hotkey(context_active, interact_now, prev_interact) {
                     let ov_enabled = state_arc.lock().map(|g| g.enabled).unwrap_or(false);
-                    if in_cab_cfg.enabled || ov_enabled {
+                    if in_cab_cfg.enabled {
+                        let currently_interacting =
+                            in_cab_rt_arc.lock().map(|g| g.interaction_mode).unwrap_or(false);
+                        if currently_interacting {
+                            let _ = exit_in_game_interaction_internal(&app);
+                        } else {
+                            let _ = enter_in_game_interaction_internal(&app, None);
+                        }
+                    } else if ov_enabled {
                         let _ = toggle_click_through_internal(&app);
                     }
                 }
                 prev_interact = interact_now;
 
-                // Configurable visibility toggle hotkey (default F8)
+                // Configurable visibility toggle hotkey (default Alt+H)
                 let vis_now = parse_hotkey(&in_cab_cfg.toggle_visible_hotkey)
                     .map(|hk| is_pressed(&hk))
                     .unwrap_or(false);
@@ -902,15 +1559,20 @@ pub fn spawn_alt_d_hotkey_listener(
                         guard.visible = !guard.visible;
                         if !guard.visible {
                             guard.placement_mode = false;
+                            guard.interaction_mode = false;
+                            guard.interaction_pinned = false;
                         }
                         guard.clone()
                     };
                     let next_ov = {
                         let mut guard = state_arc.lock().unwrap();
                         guard.enabled = true;
-                        guard.always_on_top = true;
-                        guard.click_through =
-                            compute_in_cab_click_through(next_rt.visible, next_rt.placement_mode);
+                        guard.always_on_top = next_rt.visible;
+                        guard.click_through = compute_in_cab_click_through(
+                            next_rt.visible,
+                            next_rt.placement_mode,
+                            next_rt.interaction_mode,
+                        );
                         guard.clone()
                     };
                     let _ = apply_overlay_to_window(&app, &next_ov);
@@ -918,33 +1580,71 @@ pub fn spawn_alt_d_hotkey_listener(
                 }
                 prev_toggle_vis = vis_now;
 
-                // Configurable placement mode hotkey (default F9)
+                // Configurable placement mode hotkey (default Alt+P)
                 let place_now = parse_hotkey(&in_cab_cfg.placement_mode_hotkey)
                     .map(|hk| is_pressed(&hk))
                     .unwrap_or(false);
                 if should_trigger_overlay_hotkey(context_active, place_now, prev_placement)
                     && in_cab_cfg.enabled
                 {
-                    let next_rt = {
+                    let entering = {
                         let mut guard = in_cab_rt_arc.lock().unwrap();
                         guard.placement_mode = !guard.placement_mode;
                         if guard.placement_mode {
                             guard.visible = true;
+                            guard.interaction_mode = false;
+                            guard.interaction_pinned = false;
                         }
-                        guard.clone()
+                        guard.placement_mode
                     };
+                    let next_rt = in_cab_rt_arc.lock().unwrap().clone();
+                    if entering {
+                        let g = game_opt.or_else(find_running_game_window);
+                        position_window_to_game_or_monitor(&app, g);
+                    }
                     let next_ov = {
                         let mut guard = state_arc.lock().unwrap();
                         guard.enabled = true;
                         guard.always_on_top = true;
-                        guard.click_through =
-                            compute_in_cab_click_through(next_rt.visible, next_rt.placement_mode);
+                        guard.click_through = compute_in_cab_click_through(
+                            next_rt.visible,
+                            next_rt.placement_mode,
+                            next_rt.interaction_mode,
+                        );
                         guard.clone()
                     };
                     let _ = apply_overlay_to_window(&app, &next_ov);
+                    if entering {
+                        if let Some(win) = app.get_webview_window("main") {
+                            if let Ok(hwnd_raw) = win.hwnd() {
+                                focus_window_reliably(hwnd_raw.0 as isize);
+                            }
+                        }
+                    } else {
+                        let ov_mgr = app.state::<OverlayManager>();
+                        let gh = find_running_game_window()
+                            .map(|g| g.hwnd)
+                            .or_else(|| ov_mgr.last_game_hwnd.lock().ok().map(|h| *h))
+                            .unwrap_or(0);
+                        if gh != 0 {
+                            focus_window_reliably(gh);
+                        }
+                    }
                     let _ = app.emit("in_cab_runtime_changed", &next_rt);
                 }
                 prev_placement = place_now;
+
+                // Configurable DX11 nav RT target cycle hotkey (default Alt+N)
+                let cycle_now = parse_hotkey(&in_cab_cfg.cycle_nav_target_hotkey)
+                    .map(|hk| is_pressed(&hk))
+                    .unwrap_or(false);
+                if should_trigger_overlay_hotkey(context_active, cycle_now, prev_cycle_nav) {
+                    let bridge = app.state::<crate::in_game_bridge::InGameBridgeManager>();
+                    if let Ok(mut opts) = bridge.options.lock() {
+                        opts.nav_cycle_seq = opts.nav_cycle_seq.wrapping_add(1);
+                    }
+                }
+                prev_cycle_nav = cycle_now;
 
                 // Emergency unlock shortcut (Ctrl+Shift+L)
                 let unlock_now = is_pressed(&ctrl_shift_l);
@@ -1043,10 +1743,59 @@ mod tests {
 
     #[test]
     fn in_cab_click_through_prevents_game_input_blocking() {
-        assert!(!compute_in_cab_click_through(true, true));
-        assert!(compute_in_cab_click_through(true, false));
-        assert!(compute_in_cab_click_through(false, false));
-        assert!(compute_in_cab_click_through(false, true));
+        assert!(!compute_in_cab_click_through(true, true, false));
+        assert!(!compute_in_cab_click_through(true, false, true));
+        assert!(!compute_in_cab_click_through(true, true, true));
+        assert!(compute_in_cab_click_through(true, false, false));
+        assert!(compute_in_cab_click_through(false, false, false));
+        assert!(compute_in_cab_click_through(false, true, false));
+        assert!(compute_in_cab_click_through(false, false, true));
+    }
+
+    #[test]
+    fn should_hide_native_overlay_for_dx11_respects_interaction_and_placement() {
+        assert!(should_hide_native_overlay_for_dx11(true, true, false, false));
+        assert!(!should_hide_native_overlay_for_dx11(true, true, true, false));
+        assert!(!should_hide_native_overlay_for_dx11(true, true, false, true));
+        assert!(!should_hide_native_overlay_for_dx11(true, false, false, false));
+        assert!(!should_hide_native_overlay_for_dx11(false, true, false, false));
+    }
+
+    #[test]
+    fn parse_scs_fullscreen_exclusive_parses_config_cfg() {
+        assert_eq!(parse_scs_fullscreen_exclusive("uset r_fullscreen \"1\"\n"), Some(true));
+        assert_eq!(parse_scs_fullscreen_exclusive("uset r_fullscreen \"0\"\n"), Some(false));
+        assert_eq!(parse_scs_fullscreen_exclusive("uset r_mode_width \"1920\"\n"), None);
+    }
+
+    #[test]
+    fn migrate_legacy_in_cab_hotkeys_updates_default_trio_only() {
+        let mut legacy = InCabConfig {
+            toggle_visible_hotkey: "F8".to_string(),
+            placement_mode_hotkey: "F9".to_string(),
+            interact_hotkey: "Ctrl+1".to_string(),
+            hotkey_schema_version: 0,
+            ..InCabConfig::default()
+        };
+        assert!(crate::telemetry::migrate_legacy_in_cab_hotkeys(&mut legacy));
+        assert_eq!(legacy.toggle_visible_hotkey, "Alt+H");
+        assert_eq!(legacy.placement_mode_hotkey, "Alt+P");
+        assert_eq!(legacy.interact_hotkey, "Alt+T");
+        assert_eq!(legacy.hotkey_schema_version, 2);
+        assert!(!crate::telemetry::migrate_legacy_in_cab_hotkeys(&mut legacy));
+
+        let mut custom = InCabConfig {
+            toggle_visible_hotkey: "F10".to_string(),
+            placement_mode_hotkey: "F9".to_string(),
+            interact_hotkey: "Ctrl+1".to_string(),
+            hotkey_schema_version: 0,
+            ..InCabConfig::default()
+        };
+        assert!(crate::telemetry::migrate_legacy_in_cab_hotkeys(&mut custom));
+        assert_eq!(custom.toggle_visible_hotkey, "F10");
+        assert_eq!(custom.placement_mode_hotkey, "F9");
+        assert_eq!(custom.interact_hotkey, "Ctrl+1");
+        assert_eq!(custom.hotkey_schema_version, 2);
     }
 
     #[test]

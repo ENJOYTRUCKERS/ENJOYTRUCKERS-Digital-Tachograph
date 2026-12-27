@@ -19,6 +19,102 @@ pub const COMPAT_OVERWOLF_DETECTED: u32 = 1 << 0;
 pub const COMPAT_DX11_FAULTED: u32 = 1 << 1;
 pub const COMPAT_HOOK_DELAYED: u32 = 1 << 2;
 pub const COMPAT_WARMUP_DONE: u32 = 1 << 3;
+pub const COMPAT_THIRD_PARTY_OVERLAY: u32 = 1 << 4;
+
+pub const OVERLAY_MASK_OVERWOLF: u32 = 1 << 0;
+pub const OVERLAY_MASK_TRUCKERSMP: u32 = 1 << 1;
+pub const OVERLAY_MASK_RESHADE: u32 = 1 << 2;
+pub const OVERLAY_MASK_OBS: u32 = 1 << 3;
+pub const OVERLAY_MASK_RTSS: u32 = 1 << 4;
+pub const OVERLAY_MASK_DISCORD: u32 = 1 << 5;
+pub const OVERLAY_MASK_STEAM: u32 = 1 << 6;
+pub const OVERLAY_MASK_SPECIALK: u32 = 1 << 7;
+
+pub fn decode_overlay_mask(mask: u32) -> Vec<String> {
+    let entries = [
+        (OVERLAY_MASK_OVERWOLF, "Overwolf"),
+        (OVERLAY_MASK_TRUCKERSMP, "TruckersMP"),
+        (OVERLAY_MASK_RESHADE, "ReShade"),
+        (OVERLAY_MASK_OBS, "OBS"),
+        (OVERLAY_MASK_RTSS, "RTSS"),
+        (OVERLAY_MASK_DISCORD, "Discord"),
+        (OVERLAY_MASK_STEAM, "Steam"),
+        (OVERLAY_MASK_SPECIALK, "SpecialK"),
+    ];
+    entries
+        .iter()
+        .filter_map(|(bit, name)| {
+            if (mask & *bit) != 0 {
+                Some((*name).to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn compute_clamped_crop_rect(
+    src_w: i32,
+    src_h: i32,
+    crop: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32, i32, i32) {
+    if src_w <= 0 || src_h <= 0 {
+        return (0, 0, 0, 0);
+    }
+    let Some((x, y, w, h)) = crop else {
+        return (0, 0, src_w, src_h);
+    };
+    if w < 16 || h < 16 {
+        return (0, 0, src_w, src_h);
+    }
+    let cx = x.clamp(0, src_w - 1);
+    let cy = y.clamp(0, src_h - 1);
+    let cw = w.clamp(1, src_w - cx);
+    let ch = h.clamp(1, src_h - cy);
+    (cx, cy, cw, ch)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientCropRect {
+    pub win_w: i32,
+    pub win_h: i32,
+    pub crop_x: i32,
+    pub crop_y: i32,
+    pub crop_w: i32,
+    pub crop_h: i32,
+}
+
+pub fn compute_client_crop_rect(
+    win_left: i32,
+    win_top: i32,
+    win_right: i32,
+    win_bottom: i32,
+    client_screen_left: i32,
+    client_screen_top: i32,
+    client_w: i32,
+    client_h: i32,
+) -> Option<ClientCropRect> {
+    let win_w = win_right - win_left;
+    let win_h = win_bottom - win_top;
+    if win_w <= 0 || win_h <= 0 || client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    let crop_x = (client_screen_left - win_left).clamp(0, win_w - 1);
+    let crop_y = (client_screen_top - win_top).clamp(0, win_h - 1);
+    let crop_w = client_w.min(win_w - crop_x);
+    let crop_h = client_h.min(win_h - crop_y);
+    if crop_w <= 0 || crop_h <= 0 {
+        return None;
+    }
+    Some(ClientCropRect {
+        win_w,
+        win_h,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
+    })
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +171,8 @@ pub struct InGameRenderStatus {
     pub active_rt_index: i32,
     pub active_rt_width: u32,
     pub active_rt_height: u32,
+    pub active_rt_format: u32,
+    pub active_rt_score: u32,
     pub desired_rt_index: i32,
     pub extra_visible: bool,
     pub placement_mode: bool,
@@ -86,6 +184,8 @@ pub struct InGameRenderStatus {
     pub overwolf_detected: bool,
     pub dx11_faulted: bool,
     pub hook_delayed: bool,
+    pub detected_overlay_mask: u32,
+    pub detected_overlays: Vec<String>,
     pub bridge_error: Option<String>,
 }
 
@@ -99,6 +199,8 @@ impl Default for InGameRenderStatus {
             active_rt_index: -1,
             active_rt_width: 0,
             active_rt_height: 0,
+            active_rt_format: 0,
+            active_rt_score: 0,
             desired_rt_index: -1,
             extra_visible: false,
             placement_mode: false,
@@ -110,6 +212,8 @@ impl Default for InGameRenderStatus {
             overwolf_detected: false,
             dx11_faulted: false,
             hook_delayed: false,
+            detected_overlay_mask: 0,
+            detected_overlays: Vec::new(),
             bridge_error: None,
         }
     }
@@ -132,6 +236,9 @@ pub struct InGameRenderOptions {
     pub night_dimmer: bool,
     pub nav_cycle_seq: u32,
     pub extra_reset_seq: u32,
+    pub rt_select_seq: u32,
+    pub requested_rt_index: i32,
+    pub crop_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl Default for InGameRenderOptions {
@@ -143,6 +250,9 @@ impl Default for InGameRenderOptions {
             night_dimmer: true,
             nav_cycle_seq: 0,
             extra_reset_seq: 0,
+            rt_select_seq: 0,
+            requested_rt_index: -1,
+            crop_rect: None,
         }
     }
 }
@@ -233,6 +343,38 @@ pub fn reset_in_game_extra_screen(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub fn select_in_game_nav_target(
+    mgr: State<'_, InGameBridgeManager>,
+    rt_index: i32,
+) -> Result<InGameRenderStatus, String> {
+    let clamped = if rt_index < -2 { -1 } else { rt_index };
+    let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
+    opts.requested_rt_index = clamped;
+    opts.rt_select_seq = opts.rt_select_seq.wrapping_add(1);
+    drop(opts);
+
+    let mut st = mgr.status.lock().map_err(|e| e.to_string())?;
+    st.desired_rt_index = clamped;
+    Ok(st.clone())
+}
+
+#[tauri::command]
+pub fn set_in_game_capture_crop(
+    mgr: State<'_, InGameBridgeManager>,
+    x: Option<i32>,
+    y: Option<i32>,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<(), String> {
+    let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
+    opts.crop_rect = match (x, y, width, height) {
+        (Some(cx), Some(cy), Some(cw), Some(ch)) if cw >= 16 && ch >= 16 => Some((cx, cy, cw, ch)),
+        _ => None,
+    };
+    Ok(())
+}
+
 pub fn spawn_in_game_bridge_loop(
     app: AppHandle,
     options_arc: Arc<Mutex<InGameRenderOptions>>,
@@ -321,9 +463,17 @@ pub fn spawn_in_game_bridge_loop(
             fn GetTickCount64() -> u64;
         }
 
+        #[repr(C)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
         #[link(name = "user32")]
         extern "system" {
             fn GetClientRect(hWnd: *mut c_void, lpRect: *mut Rect) -> i32;
+            fn GetWindowRect(hWnd: *mut c_void, lpRect: *mut Rect) -> i32;
+            fn ClientToScreen(hWnd: *mut c_void, lpPoint: *mut Point) -> i32;
             fn IsIconic(hWnd: *mut c_void) -> i32;
             fn GetDC(hWnd: *mut c_void) -> *mut c_void;
             fn ReleaseDC(hWnd: *mut c_void, hDC: *mut c_void) -> i32;
@@ -668,6 +818,9 @@ pub fn spawn_in_game_bridge_loop(
                     dimmer,
                     nav_cycle_seq,
                     extra_reset_seq,
+                    rt_select_seq,
+                    requested_rt_index,
+                    crop_rect,
                 ) = options_arc
                     .lock()
                     .map(|o| {
@@ -678,9 +831,12 @@ pub fn spawn_in_game_bridge_loop(
                             o.night_dimmer,
                             o.nav_cycle_seq,
                             o.extra_reset_seq,
+                            o.rt_select_seq,
+                            o.requested_rt_index,
+                            o.crop_rect,
                         )
                     })
-                    .unwrap_or((true, true, false, true, 0, 0));
+                    .unwrap_or((true, true, false, true, 0, 0, 0, -1, None));
 
                 let (
                     hook_active,
@@ -688,6 +844,8 @@ pub fn spawn_in_game_bridge_loop(
                     active_rt_index,
                     active_rt_width,
                     active_rt_height,
+                    active_rt_format,
+                    active_rt_score,
                     desired_rt_index,
                     extra_visible,
                     placement_mode,
@@ -695,10 +853,13 @@ pub fn spawn_in_game_bridge_loop(
                     om_hook_hits,
                     nav_draw_count,
                     compat_flags,
+                    overlay_mask,
                 ) = unsafe {
                     (*hdr).flags = build_render_flags(nav_on, powered_off, dimmer);
                     (*hdr).nav_cycle_seq = nav_cycle_seq;
                     (*hdr).extra_reset_seq = extra_reset_seq;
+                    (*hdr).reserved[4] = requested_rt_index as u32;
+                    (*hdr).reserved[3] = rt_select_seq;
                     let now_ms = GetTickCount64();
                     let hb = (*hdr).game_heartbeat_ms;
                     let alive =
@@ -709,6 +870,8 @@ pub fn spawn_in_game_bridge_loop(
                         (*hdr).active_rt_index,
                         (*hdr).active_rt_width,
                         (*hdr).active_rt_height,
+                        (*hdr).reserved[1],
+                        (*hdr).reserved[2],
                         (*hdr).desired_rt_index,
                         (*hdr).extra_visible != 0,
                         (*hdr).placement_mode != 0,
@@ -716,6 +879,7 @@ pub fn spawn_in_game_bridge_loop(
                         (*hdr).om_hook_hits,
                         (*hdr).nav_draw_count,
                         (*hdr).reserved[0],
+                        (*hdr).reserved[5],
                     )
                 };
 
@@ -769,14 +933,62 @@ pub fn spawn_in_game_bridge_loop(
                                         right: 0,
                                         bottom: 0,
                                     };
+                                    let mut win_rc = Rect {
+                                        left: 0,
+                                        top: 0,
+                                        right: 0,
+                                        bottom: 0,
+                                    };
+                                    let mut client_origin = Point { x: 0, y: 0 };
                                     if GetClientRect(hwnd, &mut rc) != 0
                                         && rc.right > rc.left
                                         && rc.bottom > rc.top
                                     {
-                                        let src_w = rc.right - rc.left;
-                                        let src_h = rc.bottom - rc.top;
-                                        if gdi_cache.ensure(hwnd, src_w, src_h, &bmi) {
-                                            let captured = PrintWindow(
+                                        let client_w = rc.right - rc.left;
+                                        let client_h = rc.bottom - rc.top;
+                                        let full_crop = if GetWindowRect(hwnd, &mut win_rc) != 0
+                                            && ClientToScreen(hwnd, &mut client_origin) != 0
+                                        {
+                                            compute_client_crop_rect(
+                                                win_rc.left,
+                                                win_rc.top,
+                                                win_rc.right,
+                                                win_rc.bottom,
+                                                client_origin.x,
+                                                client_origin.y,
+                                                client_w,
+                                                client_h,
+                                            )
+                                        } else {
+                                            None
+                                        };
+
+                                        let mut captured_ok = false;
+                                        let mut blit_origin_x = 0;
+                                        let mut blit_origin_y = 0;
+                                        let mut blit_w = client_w;
+                                        let mut blit_h = client_h;
+
+                                        if let Some(crop) = full_crop {
+                                            if gdi_cache.ensure(hwnd, crop.win_w, crop.win_h, &bmi)
+                                                && PrintWindow(
+                                                    hwnd,
+                                                    gdi_cache.src_dc,
+                                                    PW_RENDERFULLCONTENT,
+                                                ) != 0
+                                            {
+                                                captured_ok = true;
+                                                blit_origin_x = crop.crop_x;
+                                                blit_origin_y = crop.crop_y;
+                                                blit_w = crop.crop_w;
+                                                blit_h = crop.crop_h;
+                                            }
+                                        }
+
+                                        if !captured_ok
+                                            && gdi_cache.ensure(hwnd, client_w, client_h, &bmi)
+                                        {
+                                            captured_ok = PrintWindow(
                                                 hwnd,
                                                 gdi_cache.src_dc,
                                                 PW_CLIENTONLY | PW_RENDERFULLCONTENT,
@@ -786,37 +998,44 @@ pub fn spawn_in_game_bridge_loop(
                                                     gdi_cache.src_dc,
                                                     PW_RENDERFULLCONTENT,
                                                 ) != 0;
-                                            if captured {
-                                                StretchBlt(
-                                                    gdi_cache.dst_dc,
-                                                    0,
-                                                    0,
-                                                    FRAME_WIDTH as i32,
-                                                    FRAME_HEIGHT as i32,
-                                                    gdi_cache.src_dc,
-                                                    0,
-                                                    0,
-                                                    src_w,
-                                                    src_h,
-                                                    SRCCOPY,
-                                                );
-                                                let next_slot = ((*hdr).active_slot ^ 1) & 1;
-                                                let pixels_base = frame_ptr.add(
-                                                    size_of::<SharedFrameHeader>()
-                                                        + (next_slot as usize) * FRAME_BYTES,
-                                                );
-                                                std::ptr::copy_nonoverlapping(
-                                                    gdi_cache.dib_bits as *const u8,
-                                                    pixels_base,
-                                                    FRAME_BYTES,
-                                                );
-                                                std::sync::atomic::fence(
-                                                    std::sync::atomic::Ordering::Release,
-                                                );
-                                                (*hdr).active_slot = next_slot;
-                                                local_frame_seq = local_frame_seq.wrapping_add(1);
-                                                (*hdr).frame_seq = local_frame_seq;
-                                            }
+                                            blit_origin_x = 0;
+                                            blit_origin_y = 0;
+                                            blit_w = client_w;
+                                            blit_h = client_h;
+                                        }
+
+                                        if captured_ok {
+                                            let (rel_x, rel_y, cw, ch) =
+                                                compute_clamped_crop_rect(blit_w, blit_h, crop_rect);
+                                            StretchBlt(
+                                                gdi_cache.dst_dc,
+                                                0,
+                                                0,
+                                                FRAME_WIDTH as i32,
+                                                FRAME_HEIGHT as i32,
+                                                gdi_cache.src_dc,
+                                                blit_origin_x + rel_x,
+                                                blit_origin_y + rel_y,
+                                                cw,
+                                                ch,
+                                                SRCCOPY,
+                                            );
+                                            let next_slot = ((*hdr).active_slot ^ 1) & 1;
+                                            let pixels_base = frame_ptr.add(
+                                                size_of::<SharedFrameHeader>()
+                                                    + (next_slot as usize) * FRAME_BYTES,
+                                            );
+                                            std::ptr::copy_nonoverlapping(
+                                                gdi_cache.dib_bits as *const u8,
+                                                pixels_base,
+                                                FRAME_BYTES,
+                                            );
+                                            std::sync::atomic::fence(
+                                                std::sync::atomic::Ordering::Release,
+                                            );
+                                            (*hdr).active_slot = next_slot;
+                                            local_frame_seq = local_frame_seq.wrapping_add(1);
+                                            (*hdr).frame_seq = local_frame_seq;
                                         }
                                     } else {
                                         minimized = true;
@@ -835,6 +1054,8 @@ pub fn spawn_in_game_bridge_loop(
                     st.active_rt_index = active_rt_index;
                     st.active_rt_width = active_rt_width;
                     st.active_rt_height = active_rt_height;
+                    st.active_rt_format = active_rt_format;
+                    st.active_rt_score = active_rt_score;
                     st.desired_rt_index = desired_rt_index;
                     st.extra_visible = extra_visible;
                     st.placement_mode = placement_mode;
@@ -846,6 +1067,8 @@ pub fn spawn_in_game_bridge_loop(
                     st.overwolf_detected = (compat_flags & COMPAT_OVERWOLF_DETECTED) != 0;
                     st.dx11_faulted = (compat_flags & COMPAT_DX11_FAULTED) != 0;
                     st.hook_delayed = (compat_flags & COMPAT_HOOK_DELAYED) != 0;
+                    st.detected_overlay_mask = overlay_mask;
+                    st.detected_overlays = decode_overlay_mask(overlay_mask);
                 }
 
                 if !capture_active {
@@ -935,5 +1158,82 @@ mod tests {
         let dim = GdiCaptureDimensions { src_w: 800, src_h: 480 };
         assert!(!dim.needs_reallocate(800, 480));
         assert!(dim.needs_reallocate(1280, 720));
+    }
+
+    #[test]
+    fn crop_rect_clamps_to_source_and_handles_invalid_sizes() {
+        assert_eq!(compute_clamped_crop_rect(1920, 1080, None), (0, 0, 1920, 1080));
+        assert_eq!(
+            compute_clamped_crop_rect(1920, 1080, Some((1000, 500, 420, 252))),
+            (1000, 500, 420, 252)
+        );
+        assert_eq!(
+            compute_clamped_crop_rect(1920, 1080, Some((1800, 1000, 420, 252))),
+            (1800, 1000, 120, 80)
+        );
+        assert_eq!(
+            compute_clamped_crop_rect(1920, 1080, Some((10, 10, 8, 8))),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(
+            compute_clamped_crop_rect(0, 0, Some((0, 0, 100, 100))),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn decode_overlay_mask_returns_expected_names() {
+        let names = decode_overlay_mask(OVERLAY_MASK_OVERWOLF | OVERLAY_MASK_TRUCKERSMP | OVERLAY_MASK_RESHADE);
+        assert_eq!(names, vec!["Overwolf", "TruckersMP", "ReShade"]);
+        assert!(decode_overlay_mask(0).is_empty());
+    }
+
+    #[test]
+    fn client_crop_rect_strips_titlebar_and_handles_borderless_and_invalid() {
+        // Standard window with 8px side borders, 31px titlebar, 8px bottom border
+        let decorated = compute_client_crop_rect(100, 100, 916, 619, 108, 131, 800, 480);
+        assert_eq!(
+            decorated,
+            Some(ClientCropRect {
+                win_w: 816,
+                win_h: 519,
+                crop_x: 8,
+                crop_y: 31,
+                crop_w: 800,
+                crop_h: 480,
+            })
+        );
+
+        // Borderless overlay window
+        let borderless = compute_client_crop_rect(0, 0, 800, 480, 0, 0, 800, 480);
+        assert_eq!(
+            borderless,
+            Some(ClientCropRect {
+                win_w: 800,
+                win_h: 480,
+                crop_x: 0,
+                crop_y: 0,
+                crop_w: 800,
+                crop_h: 480,
+            })
+        );
+
+        // Out-of-bounds clamping
+        let clamped = compute_client_crop_rect(100, 100, 500, 400, 90, 95, 450, 350);
+        assert_eq!(
+            clamped,
+            Some(ClientCropRect {
+                win_w: 400,
+                win_h: 300,
+                crop_x: 0,
+                crop_y: 0,
+                crop_w: 400,
+                crop_h: 300,
+            })
+        );
+
+        // Zero / negative dimensions rejected
+        assert_eq!(compute_client_crop_rect(0, 0, 0, 480, 0, 0, 800, 480), None);
+        assert_eq!(compute_client_crop_rect(0, 0, 800, 480, 0, 0, 0, 480), None);
     }
 }

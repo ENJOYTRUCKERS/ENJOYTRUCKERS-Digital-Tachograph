@@ -318,6 +318,8 @@ export interface InGameRenderStatus {
   activeRtIndex: number;
   activeRtWidth: number;
   activeRtHeight: number;
+  activeRtFormat?: number;
+  activeRtScore?: number;
   desiredRtIndex: number;
   extraVisible: boolean;
   placementMode: boolean;
@@ -329,6 +331,8 @@ export interface InGameRenderStatus {
   overwolfDetected?: boolean;
   dx11Faulted?: boolean;
   hookDelayed?: boolean;
+  detectedOverlayMask?: number;
+  detectedOverlays?: string[];
   bridgeError?: string | null;
 }
 
@@ -338,6 +342,10 @@ export interface InCabProfile {
   y: number;
   width: number;
   height: number;
+  rel_x?: number | null;
+  rel_y?: number | null;
+  rel_w?: number | null;
+  rel_h?: number | null;
   tilt_x_deg: number;
   tilt_y_deg: number;
   rotate_z_deg: number;
@@ -355,12 +363,32 @@ export interface InCabConfig {
   toggle_visible_hotkey: string;
   placement_mode_hotkey: string;
   interact_hotkey: string;
+  cycle_nav_target_hotkey?: string;
+  auto_return_to_game?: boolean;
+  hide_overlay_when_dx11_nav_active?: boolean;
+  auto_show_with_game?: boolean;
+  hotkey_schema_version?: number;
   profiles: Record<string, InCabProfile>;
 }
 
 export interface InCabRuntimeState {
   visible: boolean;
   placementMode: boolean;
+  interactionMode?: boolean;
+  interactionPinned?: boolean;
+  gameDetected?: boolean;
+  gameForeground?: boolean;
+  gameRectX?: number;
+  gameRectY?: number;
+  gameRectWidth?: number;
+  gameRectHeight?: number;
+  dx11NavDisplaying?: boolean;
+}
+
+export interface GameDisplayModeInfo {
+  game: string;
+  configPath: string;
+  fullscreenExclusive: boolean;
 }
 
 export interface WindowBounds {
