@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createInitialPowerState,
   isIgnitionPowerConditionMet,
+  resolvePostSplashView,
   stepPowerState,
 } from "../powerStateMachine";
 
@@ -151,5 +152,77 @@ describe("powerStateMachine", () => {
         manualOverride: false,
       }).next.state
     ).toBe("on");
+  });
+
+  it("resolves post-splash view preserving active duty, rest, and authenticated driver", () => {
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: true,
+        isAcademyTestMode: false,
+        workStatus: "Resting",
+        workType: "rest",
+        isAuthenticatedDriver: true,
+      })
+    ).toBe("academy_exam");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: true,
+        workStatus: "Working",
+        workType: "driving",
+        isAuthenticatedDriver: true,
+      })
+    ).toBe("academy_exam");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Working",
+        workType: "driving",
+        isAuthenticatedDriver: true,
+      })
+    ).toBe("driving");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Working",
+        workType: "bus_deadhead",
+        isAuthenticatedDriver: true,
+      })
+    ).toBe("driving");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Resting",
+        workType: "rest",
+        isAuthenticatedDriver: true,
+      })
+    ).toBe("active_work");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Idle",
+        workType: "idle",
+        isAuthenticatedDriver: true,
+      })
+    ).toBe("pre_departure");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Idle",
+        workType: "idle",
+        isAuthenticatedDriver: false,
+      })
+    ).toBe("login");
   });
 });

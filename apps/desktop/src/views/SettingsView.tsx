@@ -701,11 +701,7 @@ interface SettingsViewProps {
   voiceEnabled: boolean;
   voiceCabDspEnabled?: boolean;
   drivingPattern: "A" | "B" | "C" | "D";
-  hardwareFrameEnabled?: boolean;
-  sixStatusWidgetEnabled?: boolean;
   dtsTealTheme?: boolean;
-  onToggleHardwareFrame?: () => void;
-  onToggleSixStatusWidget?: () => void;
   onToggleTealTheme?: () => void;
   overlayState: OverlayState;
   companionInfo: CompanionInfo | null;
@@ -788,11 +784,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   voiceEnabled,
   voiceCabDspEnabled = false,
   drivingPattern,
-  hardwareFrameEnabled = true,
-  sixStatusWidgetEnabled = false,
   dtsTealTheme = true,
-  onToggleHardwareFrame,
-  onToggleSixStatusWidget,
   onToggleTealTheme,
   overlayState,
   companionInfo,
@@ -1631,11 +1623,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         <PeripheralManagerPanel
-          hardwareFrameEnabled={hardwareFrameEnabled}
-          sixStatusWidgetEnabled={sixStatusWidgetEnabled}
           dtsTealTheme={dtsTealTheme}
-          onToggleHardwareFrame={onToggleHardwareFrame}
-          onToggleSixStatusWidget={onToggleSixStatusWidget}
           onToggleTealTheme={onToggleTealTheme}
         />
 

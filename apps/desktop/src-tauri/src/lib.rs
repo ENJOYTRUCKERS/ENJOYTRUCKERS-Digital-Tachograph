@@ -95,6 +95,7 @@ pub struct AppState {
     pub last_tick: Mutex<Instant>,
     pub prev_paused: Mutex<bool>,
     pub prev_sim_time: Mutex<f64>,
+    pub prev_cargo_loaded: Mutex<bool>,
     pub last_gameplay_seq: Mutex<u64>,
     pub last_smart_proposal_unix: Mutex<u64>,
     pub active_telemetry_port: Arc<AtomicU16>,
@@ -118,6 +119,15 @@ pub struct SessionUploadSummary {
     pub session_id: String,
     pub flushed: usize,
     pub remaining: usize,
+}
+
+pub fn detect_cargo_loaded_rising_edge(
+    prev_cargo_loaded: &mut bool,
+    current_cargo_loaded: bool,
+) -> bool {
+    let rising = current_cargo_loaded && !*prev_cargo_loaded;
+    *prev_cargo_loaded = current_cargo_loaded;
+    rising
 }
 
 fn work_type_to_status(wt: &WorkType) -> WorkStatus {
@@ -211,6 +221,7 @@ fn apply_work_transition(
                 ws.max_speed = 0.0;
                 ws.work_seconds = 0;
                 ws.rest_seconds = 0;
+                ws.active_work_elapsed_seconds = 0;
                 rec.two_man_mode = ws.two_man_mode;
                 rec.co_driver_id = ws.co_driver_id.clone();
                 rec.co_driver_name = ws.co_driver_name.clone();
@@ -226,6 +237,7 @@ fn apply_work_transition(
                 );
                 ws.active_session_id = sid;
             } else if ws.work_type != new_work_type {
+                ws.active_work_elapsed_seconds = 0;
                 rec.switch_work_log(
                     app,
                     &tel_snapshot,
@@ -1050,8 +1062,16 @@ fn spawn_telemetry_listener(
                             }
                         }
 
-                        if parsed.cargo_loaded && !ws.is_loaded {
+                        let cargo_loaded_rising = {
+                            if let Ok(mut prev_loaded) = state.prev_cargo_loaded.lock() {
+                                detect_cargo_loaded_rising_edge(&mut prev_loaded, parsed.cargo_loaded)
+                            } else {
+                                false
+                            }
+                        };
+                        if cargo_loaded_rising && !ws.is_loaded {
                             ws.is_loaded = true;
+                            ws_updated = Some(ws.clone());
                         }
 
                         if ws.status != WorkStatus::Idle {
@@ -1076,6 +1096,7 @@ fn spawn_telemetry_listener(
                                     parsed.g_lateral,
                                     parsed.g_vertical,
                                     parsed.g_longitudinal,
+                                    ws.is_loaded,
                                 );
                                 for gev in gevs {
                                     recorder_g_entries
@@ -1341,6 +1362,7 @@ pub fn run() {
             last_tick: Mutex::new(Instant::now()),
             prev_paused: Mutex::new(false),
             prev_sim_time: Mutex::new(0.0),
+            prev_cargo_loaded: Mutex::new(false),
             last_gameplay_seq: Mutex::new(0),
             last_smart_proposal_unix: Mutex::new(0),
             active_telemetry_port: active_tel_port,
@@ -1698,6 +1720,9 @@ pub fn run() {
                                 WorkStatus::Resting => ws.rest_seconds += elapsed,
                                 WorkStatus::Idle => {}
                             }
+                            if !(tel_snapshot.paused && ws.work_type.is_driving_work()) {
+                                ws.active_work_elapsed_seconds += elapsed;
+                            }
 
                             let mut g_lat = tel_snapshot.g_lateral;
                             let mut g_vert = tel_snapshot.g_vertical;
@@ -1956,5 +1981,19 @@ mod tests {
         assert!((TELEMETRY_FALLBACK_START..=TELEMETRY_FALLBACK_END).contains(&bound_port));
         drop(server);
         drop(blocker);
+    }
+
+    #[test]
+    fn detect_cargo_loaded_rising_edge_allows_manual_empty_override() {
+        let mut prev = false;
+        assert!(!detect_cargo_loaded_rising_edge(&mut prev, false));
+        // Transition false -> true triggers auto loaded once
+        assert!(detect_cargo_loaded_rising_edge(&mut prev, true));
+        // While cargo_loaded stays true, manual empty toggle must NOT be overwritten
+        assert!(!detect_cargo_loaded_rising_edge(&mut prev, true));
+        assert!(!detect_cargo_loaded_rising_edge(&mut prev, true));
+        // Unload then load again triggers rising edge for the next job
+        assert!(!detect_cargo_loaded_rising_edge(&mut prev, false));
+        assert!(detect_cargo_loaded_rising_edge(&mut prev, true));
     }
 }

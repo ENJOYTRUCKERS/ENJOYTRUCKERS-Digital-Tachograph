@@ -242,6 +242,7 @@ export interface WorkState {
   current_break_seconds: number;
   total_break_seconds: number;
   break_bank_seconds: number;
+  active_work_elapsed_seconds?: number;
   max_continuous_driving_sec: number;
   start_odometer: number;
   max_speed: number;

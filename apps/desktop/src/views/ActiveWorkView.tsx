@@ -118,10 +118,22 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
     }, 1200);
   };
 
-  const elapsedSec = Math.max(0, Math.floor(workState.current_break_seconds || 0));
+  const elapsedSec = Math.max(
+    0,
+    Math.floor(
+      (workState.active_work_elapsed_seconds ??
+        workState.current_break_seconds) ||
+        0
+    )
+  );
   const elapsedHrs = Math.floor(elapsedSec / 3600);
   const elapsedMins = Math.floor((elapsedSec % 3600) / 60);
   const elapsedRemSecs = elapsedSec % 60;
+
+  const is430ResetDone =
+    workState.continuous_driving_seconds === 0 &&
+    workState.break_bank_seconds === 0 &&
+    workState.total_break_seconds > 0;
 
   const effectiveLabel = displayLabel || workState.work_status_label || "作業中";
   const isWashMode = workState.work_type === "wash" || effectiveLabel === "洗車中";
@@ -179,9 +191,9 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   };
 
   const slateBtn =
-    "bg-[#525074] hover:bg-[#62608a] active:bg-[#434160] text-white h-10 px-4 text-sm font-bold rounded-[2px]";
+    "bg-[#3d3f44] hover:bg-[#4c4e54] active:bg-[#2f3034] text-white h-10 px-4 text-sm font-bold rounded-[2px]";
   const cyanFinishBtn =
-    "bg-gradient-to-b from-[#55b9ea] to-[#3999cb] hover:from-[#65c4f2] hover:to-[#45a5d6] text-white h-10 px-9 text-base font-bold rounded-[2px]";
+    "bg-[#0e7a82] hover:bg-[#128f98] active:bg-[#0a5a61] text-white h-10 px-9 text-base font-bold rounded-[2px]";
 
   // 1. Sub-screen: 燃料量入力 (#43-#49)
   if (subScreen === "fuel") {
@@ -722,9 +734,9 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
 
   // Main Active Work View (給油中 / 荷積中 / 荷卸中 / 待機中 / 休憩中 / 洗車中 / 休息中)
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0">
-      {/* Cyan Banner */}
-      <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center justify-between text-white shrink-0">
+    <div className="flex-1 bg-black flex flex-col justify-between min-h-0">
+      {/* Teal Banner (matching real DTS-G1D3 g1d3_img10.jpg) */}
+      <div className="h-11 bg-[#0c6b73] px-4 flex items-center justify-between text-white shrink-0">
         <div className="flex items-center gap-2.5 font-bold text-lg">
           {renderBannerIcon()}
           <span>{effectiveLabel}</span>
@@ -755,11 +767,13 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
 
         {(isWaitOrRest || workState.work_type === "ferry" || workState.work_type === "train") && (
           <div className="mt-3 text-xs text-zinc-300">
-            430有効休憩: {Math.min(30, totalEffectiveBreakMin)}分 / 30分（
-            {splitQualified
-              ? "10分以上有効加算中"
-              : `10分以上から有効・あと${Math.max(1, Math.ceil((600 - elapsedSec) / 60))}分`}
-            ）
+            {is430ResetDone
+              ? "430連続走行リセット済（次の走行開始まで 0:00）"
+              : `430有効休憩: ${Math.min(30, totalEffectiveBreakMin)}分 / 30分（${
+                  splitQualified
+                    ? "10分以上有効加算中"
+                    : `10分以上から有効・あと${Math.max(1, Math.ceil((600 - workState.current_break_seconds) / 60))}分`
+                }）`}
           </div>
         )}
 
@@ -775,8 +789,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
         )}
       </div>
 
-      {/* Bottom Dark Slate Action Bar matching exact DTS-G1D layout per work type */}
-      <div className="bg-[#222436] px-3 py-2 border-t border-[#32344a] shrink-0">
+      {/* Bottom Dark Gray Action Bar matching exact DTS-G1D3 layout per work type */}
+      <div className="bg-[#1a1b1f] px-3 py-2 border-t border-[#2c2e33] shrink-0">
         {isRefuel ? (
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5">

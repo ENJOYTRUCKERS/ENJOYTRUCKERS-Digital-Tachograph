@@ -62,12 +62,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
   const widthClass = compact ? "w-[54px]" : "w-[126px]";
   const activeStyle =
-    "bg-[#4e4c73] hover:bg-[#5c5a86] active:bg-[#3f3d60] text-white border-b border-[#242438] cursor-pointer";
+    "bg-[#3b3c40] hover:bg-[#484a4f] active:bg-[#2f3034] text-white border-b border-[#1c1d20] cursor-pointer";
   const disabledStyle =
-    "bg-[#1b1c2a] text-[#55576b] border-b border-[#161724] cursor-not-allowed";
+    "bg-[#232427] text-[#66686e] border-b border-[#18191c] cursor-not-allowed";
 
   const roadDisabled = isActiveWork;
-  const loadedDisabled = isActiveWork;
+  const loadedDisabled = false;
   const cameraDisabled = isCapturingDashcam || !featureFlags.feat_auto_dashcam;
   const contactDisabled =
     !compact && (isDrivingMoving || !featureFlags.feat_office_chat);
@@ -90,7 +90,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
   return (
     <aside
-      className={`${widthClass} bg-[#1b1c2a] flex flex-col border-l border-[#242438] z-10 shrink-0`}
+      className={`${widthClass} bg-[#1f2023] flex flex-col border-l border-[#141517] z-10 shrink-0`}
     >
       {/* 1. 撮影 (Dashcam) */}
       <button

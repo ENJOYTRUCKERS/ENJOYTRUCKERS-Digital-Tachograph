@@ -56,6 +56,42 @@ export function isIgnitionPowerConditionMet(
   return Boolean(engineEnabled);
 }
 
+export interface PostSplashViewInput {
+  isTraineeOnly: boolean;
+  isAcademyTestMode: boolean;
+  workStatus: "Idle" | "Working" | "Resting";
+  workType: string;
+  isAuthenticatedDriver: boolean;
+}
+
+export type PostSplashTargetView =
+  | "academy_exam"
+  | "driving"
+  | "active_work"
+  | "pre_departure"
+  | "login";
+
+/**
+ * Resolves where to navigate after splash completes (including ignition-linked re-boot).
+ * Keeps active duty/rest sessions and authenticated drivers from being sent back to login.
+ */
+export function resolvePostSplashView(
+  input: PostSplashViewInput
+): PostSplashTargetView {
+  if (input.isTraineeOnly || input.isAcademyTestMode) {
+    return "academy_exam";
+  }
+  if (input.workStatus !== "Idle") {
+    return input.workType === "driving" || input.workType === "bus_deadhead"
+      ? "driving"
+      : "active_work";
+  }
+  if (input.isAuthenticatedDriver) {
+    return "pre_departure";
+  }
+  return "login";
+}
+
 /**
  * Pure power state machine for ignition-linked tachograph boot/shutdown.
  * Never mutates or clears active duty/work sessions on engine stop.

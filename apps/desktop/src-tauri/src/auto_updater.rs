@@ -664,7 +664,9 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                                     });
                                 }
                                 Ok(()) => {
-                                    let staged = staged_update.take().unwrap();
+                                    let Some(staged) = staged_update.take() else {
+                                        return;
+                                    };
                                     let wrote_marker = mark_restore_hidden_if_needed(&app);
                                     manager.update_status(&app, |st| {
                                         st.phase = "installing".to_string();

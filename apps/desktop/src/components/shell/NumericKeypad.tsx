@@ -22,11 +22,11 @@ export const NumericKeypad: React.FC<NumericKeypadProps> = ({
   const row1 = ["1", "2", "3", "4", "5"];
   const row2 = ["6", "7", "8", "9", "0"];
   const keyClass =
-    "bg-[#43455c] hover:bg-[#525470] active:bg-[#35374a] text-white h-[54px] text-xl font-bold select-none";
+    "bg-[#3d3f44] hover:bg-[#4c4e54] active:bg-[#2f3034] text-white h-[54px] text-xl font-bold select-none";
 
   if (variant === "login") {
     return (
-      <div className="grid grid-cols-7 grid-rows-2 gap-[2px] bg-[#181a26] p-[2px] select-none">
+      <div className="grid grid-cols-7 grid-rows-2 gap-[2px] bg-[#141518] p-[2px] select-none">
         {row1.map((n) => (
           <button
             key={n}
@@ -43,7 +43,7 @@ export const NumericKeypad: React.FC<NumericKeypadProps> = ({
         <button
           type="button"
           onClick={onClear ?? onBackspace}
-          className="bg-[#43455c] hover:bg-[#525470] active:bg-[#35374a] text-white h-[54px] text-xs font-bold leading-tight px-1"
+          className="bg-[#3d3f44] hover:bg-[#4c4e54] active:bg-[#2f3034] text-white h-[54px] text-xs font-bold leading-tight px-1"
         >
           積算修正
         </button>
@@ -58,11 +58,11 @@ export const NumericKeypad: React.FC<NumericKeypadProps> = ({
             {n}
           </button>
         ))}
-        <div className="bg-[#2b2d3e] h-[54px]" aria-hidden="true" />
+        <div className="bg-[#242529] h-[54px]" aria-hidden="true" />
         <button
           type="button"
           onClick={onConfirm}
-          className="bg-[#26939e] hover:bg-[#2daab6] active:bg-[#1e7680] text-white h-[54px] text-base font-bold"
+          className="bg-[#0e7a82] hover:bg-[#128f98] active:bg-[#0a5a61] text-white h-[54px] text-base font-bold"
         >
           {confirmLabel}
         </button>
@@ -71,7 +71,7 @@ export const NumericKeypad: React.FC<NumericKeypadProps> = ({
   }
 
   return (
-    <div className="grid grid-cols-7 grid-rows-2 gap-[2px] bg-[#181a26] p-[2px] select-none">
+    <div className="grid grid-cols-7 grid-rows-2 gap-[2px] bg-[#141518] p-[2px] select-none">
       {row1.map((n) => (
         <button
           key={n}
@@ -110,7 +110,7 @@ export const NumericKeypad: React.FC<NumericKeypadProps> = ({
       <button
         type="button"
         onClick={onConfirm}
-        className="col-span-2 bg-[#5b597c] hover:bg-[#6b698f] active:bg-[#4a4866] text-white h-[54px] text-base font-bold"
+        className="col-span-2 bg-[#4a4c52] hover:bg-[#5a5c63] active:bg-[#3a3c42] text-white h-[54px] text-base font-bold"
       >
         {confirmLabel}
       </button>

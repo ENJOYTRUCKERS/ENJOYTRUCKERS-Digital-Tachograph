@@ -287,19 +287,6 @@ export const InCabPlacementOverlay: React.FC<InCabPlacementOverlayProps> = ({
             <button
               type="button"
               onClick={() =>
-                onChangeProfile({ ...profile, bezel_enabled: !profile.bezel_enabled })
-              }
-              className={`px-2 py-1 rounded text-[11px] font-bold border ${
-                profile.bezel_enabled
-                  ? "bg-[#ff1155]/20 border-[#ff1155] text-white"
-                  : "bg-white/5 border-white/10 text-zinc-400"
-              }`}
-            >
-              実機ベゼル {profile.bezel_enabled ? "ON" : "OFF"}
-            </button>
-            <button
-              type="button"
-              onClick={() =>
                 onChangeProfile({ ...profile, dimmer_enabled: !profile.dimmer_enabled })
               }
               className={`px-2 py-1 rounded text-[11px] font-bold border ${

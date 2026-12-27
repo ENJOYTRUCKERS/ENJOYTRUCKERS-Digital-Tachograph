@@ -43,7 +43,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   };
 
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between relative min-h-0">
+    <div className="flex-1 bg-black flex flex-col justify-between relative min-h-0">
       <div className="absolute top-1.5 right-3 text-[11px] text-zinc-400 font-sans pointer-events-none">
         Ver.{appVersion}
       </div>

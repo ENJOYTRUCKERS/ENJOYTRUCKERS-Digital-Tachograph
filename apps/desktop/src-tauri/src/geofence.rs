@@ -9,7 +9,7 @@ pub struct GeofenceZone {
     pub id: String,
     pub name: String,
     pub x: f64,
-    pub y: f64, // maps to SCS z coordinate
+    pub z: f64, // maps to SCS z coordinate
     pub radius_m: f64,
     pub suppress_recording: bool,
     pub auto_city_road: bool,
@@ -42,6 +42,7 @@ pub struct GeofenceEvent {
 pub struct GeofenceEvaluator {
     pub zones: Vec<GeofenceZone>,
     active_zone_ids: HashSet<String>,
+    grid: std::collections::HashMap<(i32, i32), Vec<usize>>,
 }
 
 impl Default for GeofenceEvaluator {
@@ -49,6 +50,7 @@ impl Default for GeofenceEvaluator {
         Self {
             zones: Vec::new(),
             active_zone_ids: HashSet::new(),
+            grid: std::collections::HashMap::new(),
         }
     }
 }
@@ -58,6 +60,19 @@ impl GeofenceEvaluator {
         let valid_ids: HashSet<String> = zones.iter().map(|z| z.id.clone()).collect();
         self.active_zone_ids.retain(|id| valid_ids.contains(id));
         self.zones = zones;
+        self.grid.clear();
+        for (i, zone) in self.zones.iter().enumerate() {
+            let cell_size = 500.0;
+            let min_x = ((zone.x - zone.radius_m) / cell_size).floor() as i32;
+            let max_x = ((zone.x + zone.radius_m) / cell_size).floor() as i32;
+            let min_z = ((zone.z - zone.radius_m) / cell_size).floor() as i32;
+            let max_z = ((zone.z + zone.radius_m) / cell_size).floor() as i32;
+            for gx in min_x..=max_x {
+                for gz in min_z..=max_z {
+                    self.grid.entry((gx, gz)).or_default().push(i);
+                }
+            }
+        }
     }
 
     pub fn is_recording_suppressed(&self) -> bool {
@@ -69,40 +84,51 @@ impl GeofenceEvaluator {
     /// Evaluates vehicle position (x, z) with 15% exit hysteresis to prevent flicker.
     pub fn evaluate(&mut self, x: f64, z: f64) -> Vec<GeofenceEvent> {
         let mut events = Vec::new();
-        for zone in &self.zones {
-            if !zone.enabled || zone.radius_m <= 0.0 {
-                continue;
-            }
-            let dx = x - zone.x;
-            let dz = z - zone.y;
-            let dist = (dx * dx + dz * dz).sqrt();
-            let inside = self.active_zone_ids.contains(&zone.id);
+        let cell_size = 500.0;
+        let gx = (x / cell_size).floor() as i32;
+        let gz = (z / cell_size).floor() as i32;
+        let mut checked = HashSet::new();
 
-            if !inside && dist <= zone.radius_m {
-                self.active_zone_ids.insert(zone.id.clone());
-                events.push(GeofenceEvent {
-                    zone_id: zone.id.clone(),
-                    zone_name: zone.name.clone(),
-                    transition: GeofenceTransitionKind::Enter,
-                    suppress_recording: zone.suppress_recording,
-                    auto_city_road: zone.auto_city_road,
-                    voice_caution: zone.voice_caution,
-                    caution_text: zone.caution_text.clone(),
-                    auto_work_type: zone.auto_work_type.clone(),
-                });
-            } else if inside && dist > zone.radius_m * 1.15 {
-                self.active_zone_ids.remove(&zone.id);
-                events.push(GeofenceEvent {
-                    zone_id: zone.id.clone(),
-                    zone_name: zone.name.clone(),
-                    transition: GeofenceTransitionKind::Exit,
-                    suppress_recording: zone.suppress_recording,
-                    auto_city_road: false,
-                    voice_caution: false,
-                    caution_text: None,
-                    auto_work_type: None,
-                });
+        for dx_cell in -1..=1 {
+            for dz_cell in -1..=1 {
+                if let Some(indices) = self.grid.get(&(gx + dx_cell, gz + dz_cell)) {
+                    for &idx in indices {
+                    if !checked.insert(idx) { continue; }
+                    let zone = &self.zones[idx];
+                    if !zone.enabled || zone.radius_m <= 0.0 { continue; }
+                    let dx = x - zone.x;
+                    let dz = z - zone.z;
+                    let dist = (dx * dx + dz * dz).sqrt();
+                    let inside = self.active_zone_ids.contains(&zone.id);
+
+                    if !inside && dist <= zone.radius_m {
+                        self.active_zone_ids.insert(zone.id.clone());
+                        events.push(GeofenceEvent {
+                            zone_id: zone.id.clone(),
+                            zone_name: zone.name.clone(),
+                            transition: GeofenceTransitionKind::Enter,
+                            suppress_recording: zone.suppress_recording,
+                            auto_city_road: zone.auto_city_road,
+                            voice_caution: zone.voice_caution,
+                            caution_text: zone.caution_text.clone(),
+                            auto_work_type: zone.auto_work_type.clone(),
+                        });
+                    } else if inside && dist > zone.radius_m * 1.15 {
+                        self.active_zone_ids.remove(&zone.id);
+                        events.push(GeofenceEvent {
+                            zone_id: zone.id.clone(),
+                            zone_name: zone.name.clone(),
+                            transition: GeofenceTransitionKind::Exit,
+                            suppress_recording: zone.suppress_recording,
+                            auto_city_road: false,
+                            voice_caution: false,
+                            caution_text: None,
+                            auto_work_type: None,
+                        });
+                    }
+                }
             }
+        }
         }
         events
     }
@@ -150,7 +176,7 @@ mod tests {
             id: "z1".to_string(),
             name: "東京配送センター".to_string(),
             x: 100.0,
-            y: 200.0,
+            z: 200.0,
             radius_m: 100.0,
             suppress_recording: true,
             auto_city_road: true,

@@ -42,6 +42,18 @@ let currentHtmlAudio: HTMLAudioElement | null = null;
 let pendingBootPrompt = false;
 let speechQueue: Promise<void> = Promise.resolve();
 let activeRunToken = 0;
+let resumeInFlight: Promise<void> | null = null;
+
+function ensureAudioContextResumed(ctx: AudioContext): void {
+  if (ctx.state === "suspended" && !resumeInFlight) {
+    resumeInFlight = ctx
+      .resume()
+      .catch(() => {})
+      .finally(() => {
+        resumeInFlight = null;
+      });
+  }
+}
 
 export function getVoiceEngineConfig(): Readonly<VoiceEngineConfig> {
   return engineConfig;
@@ -73,10 +85,10 @@ function getAudioContext(): AudioContext | null {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (Ctx) {
       audioCtx = new Ctx();
-      if (audioCtx.state === "suspended") {
-        audioCtx.resume().catch(() => {});
-      }
     }
+  }
+  if (audioCtx) {
+    ensureAudioContextResumed(audioCtx);
   }
   return audioCtx;
 }
@@ -397,6 +409,9 @@ export function playDtsChime(kind: ChimeKind, enabled = true): void {
   if (!enabled) return;
   const ctx = getAudioContext();
   if (!ctx) return;
+  if (ctx.state === "suspended") {
+    ensureAudioContextResumed(ctx);
+  }
 
   const now = ctx.currentTime;
   const playTone = (

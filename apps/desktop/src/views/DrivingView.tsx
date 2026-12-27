@@ -125,6 +125,17 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       : 0);
   const drivePct = Math.min(100, (continuousSec / 14400) * 100);
   const breakPct = Math.min(100, (effectiveBreakSec / 1800) * 100);
+  const liveRestDisplaySec =
+    workState.current_break_seconds > 0
+      ? workState.current_break_seconds
+      : workState.status === "Resting"
+      ? workState.active_work_elapsed_seconds ?? 0
+      : 0;
+  const showLiveRestHint =
+    (workState.status === "Resting" &&
+      workState.current_break_seconds < 600) ||
+    (workState.current_break_seconds > 0 &&
+      workState.current_break_seconds < 600);
 
   const gxPx = Math.max(-34, Math.min(34, workState.live_g_lat * 76));
   const gzPx = Math.max(-34, Math.min(34, -workState.live_g_long * 76));
@@ -144,171 +155,138 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
   const ringRadius = 64;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - breakPct / 100);
-  const remainDriveMin = Math.max(0, Math.ceil((14400 - continuousSec) / 60));
 
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between overflow-hidden min-h-0">
-      {/* PATTERN D: DTS-G1D3 最新標準「法令順守通知画面」(ITP-WebServiceV3-DTS-G1D3.pdf p.2) */}
+    <div className="flex-1 bg-black flex flex-col justify-between overflow-hidden min-h-0">
+      {/* PATTERN D: DTS-G1D3 実機「法令順守通知画面」(ITP-WebServiceV3-DTS-G1D3.pdf p.2 左上) */}
       {pattern === "D" && (
-        <div className="flex-1 flex flex-col justify-between px-5 py-3 min-h-0">
-          <div className="flex items-center justify-between text-xs text-zinc-300">
-            <span className="font-bold text-[#64c4ed]">
-              DTS-G1D3 法令順守モニター（{workState.vehicle_mode === "bus" ? "バスモード" : "トラックモード"}）
-            </span>
-            <span className="tabular-nums font-bold text-white">
-              速度 {speedKmh} km/h{limitKmh > 0 ? ` / 制限 ${limitKmh}` : ""}
-            </span>
-          </div>
-
-          <div className="flex-1 grid grid-cols-12 gap-4 items-center min-h-0 py-1">
-            {/* Left: 連続走行横バー + 違反件数 */}
-            <div className="col-span-7 bg-[#121626] border border-[#2a2e45] rounded p-4 space-y-3">
+        <div className="flex-1 flex items-center justify-between gap-6 px-7 py-4 min-h-0 bg-black">
+          {/* 左カラム (約65%): 連続走行 + 30セグメントバー + 違反行 */}
+          <div className="w-[65%] flex flex-col justify-center space-y-5">
+            <div className="space-y-2">
               <div className="flex items-baseline justify-between">
-                <span className="text-sm font-bold text-zinc-300">連続走行</span>
+                <span className="text-[18px] font-bold text-white">連続走行</span>
                 <div className="flex items-baseline gap-1 text-white">
-                  <span className="text-4xl font-bold tabular-nums leading-none">
+                  <span className="text-[44px] font-bold tabular-nums leading-none">
                     {contHrs}
                   </span>
-                  <span className="text-sm font-bold text-zinc-300">時間</span>
-                  <span className="text-4xl font-bold tabular-nums leading-none ml-1">
+                  <span className="text-[15px] font-bold text-zinc-200">時間</span>
+                  <span className="text-[44px] font-bold tabular-nums leading-none ml-1">
                     {String(contMins).padStart(2, "0")}
                   </span>
-                  <span className="text-sm font-bold text-zinc-300">分</span>
+                  <span className="text-[15px] font-bold text-zinc-200">分</span>
                 </div>
               </div>
 
-              <div className="w-full h-5 bg-[#090c14] border border-[#2e344e] rounded-[2px] overflow-hidden relative">
-                <div
-                  className={`h-full transition-all duration-300 ${
-                    workState.is_430_violation
-                      ? "bg-red-500"
-                      : workState.is_430_warning
-                      ? "bg-amber-400"
-                      : "bg-[#22b8cf]"
-                  }`}
-                  style={{ width: `${drivePct}%` }}
-                />
-                <div
-                  className="absolute top-0 bottom-0 w-[2px] bg-amber-300/80"
-                  style={{ left: "87.5%" }}
-                  title="3時間30分 警告ライン"
-                />
+              <div
+                className="grid gap-[2px] h-6"
+                style={{ gridTemplateColumns: "repeat(30, minmax(0, 1fr))" }}
+              >
+                {Array.from({ length: 30 }).map((_, idx) => {
+                  const isLit = idx < litSegments;
+                  let bg = "#3a3b40";
+                  if (idx >= 21 && idx < 24) {
+                    bg = isLit ? "#f5b82e" : "#5e5628";
+                  } else if (idx >= 24) {
+                    bg = isLit ? "#ef4444" : "#5a282c";
+                  } else if (isLit) {
+                    bg = "#48b8e0";
+                  }
+                  return <div key={idx} style={{ backgroundColor: bg }} />;
+                })}
               </div>
 
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-zinc-400 tabular-nums">
-                  残り運転可能: <strong className="text-white">{remainDriveMin}分</strong> / 4:00
+              <div className="relative h-4 text-[11px] font-bold text-zinc-300 tabular-nums">
+                <span className="absolute left-0">0</span>
+                <span className="absolute left-[20%] -translate-x-1/2">1</span>
+                <span className="absolute left-[40%] -translate-x-1/2">2</span>
+                <span className="absolute left-[60%] -translate-x-1/2">3</span>
+                <span className="absolute left-[70%] -translate-x-1/2 text-amber-300">
+                  30
                 </span>
+                <span className="absolute left-[80%] -translate-x-1/2 text-red-400">
+                  4
+                </span>
+                <span className="absolute right-0 text-red-400">5</span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onChangePattern("C")}
+              className="w-full text-left border-b border-zinc-500 pb-1.5 hover:opacity-90 transition-opacity"
+              title="クリックで運転状況・違反詳細を表示"
+            >
+              <div className="flex items-baseline justify-between">
+                <span className="text-[18px] font-bold text-white">違反</span>
                 <span
-                  className={`px-2.5 py-0.5 font-bold rounded-[2px] tabular-nums ${
-                    totalViolations === 0
-                      ? "bg-[#0c6b73] text-white"
-                      : "bg-red-600 text-white"
+                  className={`text-[30px] font-bold tabular-nums leading-none ${
+                    totalViolations > 0 ? "text-amber-400" : "text-white"
                   }`}
                 >
-                  違反 {totalViolations}
+                  {totalViolations}
                 </span>
               </div>
-            </div>
-
-            {/* Right: 休憩取得円形リングゲージ */}
-            <div className="col-span-5 bg-[#121626] border border-[#2a2e45] rounded p-3 flex flex-col items-center justify-center">
-              <div className="text-xs font-bold text-zinc-300 mb-1">休憩取得</div>
-              <svg width="152" height="152" viewBox="0 0 160 160">
-                <circle
-                  cx="80"
-                  cy="80"
-                  r={ringRadius}
-                  fill="none"
-                  stroke="#252a3f"
-                  strokeWidth="14"
-                />
-                <circle
-                  cx="80"
-                  cy="80"
-                  r={ringRadius}
-                  fill="none"
-                  stroke={breakPct >= 100 ? "#4ee05c" : "#26b5c4"}
-                  strokeWidth="14"
-                  strokeLinecap="round"
-                  strokeDasharray={ringCircumference}
-                  strokeDashoffset={ringOffset}
-                  transform="rotate(-90 80 80)"
-                />
-                <text
-                  x="80"
-                  y="78"
-                  textAnchor="middle"
-                  fontSize="30"
-                  fontWeight="700"
-                  fill="#ffffff"
-                >
-                  {Math.floor(effectiveBreakSec / 60)}
-                  <tspan fontSize="14" fill="#cbd5e1">
-                    分
-                  </tspan>
-                </text>
-                <text
-                  x="80"
-                  y="102"
-                  textAnchor="middle"
-                  fontSize="11"
-                  fontWeight="600"
-                  fill="#94a3b8"
-                >
-                  目標 30分
-                </text>
-              </svg>
-              {((workState.status === "Resting" &&
-                workState.current_break_seconds < 600) ||
-                (workState.current_break_seconds > 0 &&
-                  workState.current_break_seconds < 600)) && (
-                <div className="mt-1 text-[11px] font-bold text-[#64c4ed] tabular-nums">
-                  計測中 {Math.floor(workState.current_break_seconds / 60)}:
-                  {String(workState.current_break_seconds % 60).padStart(
-                    2,
-                    "0"
-                  )}{" "}
-                  (10分〜有効)
-                </div>
-              )}
-            </div>
+            </button>
           </div>
 
-          <div className="flex items-center justify-between gap-2 pt-1">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => onSetRoadType("local")}
-                className={`px-3 py-1.5 text-xs font-bold rounded-[2px] flex items-center gap-1.5 ${
-                  !isHighwaySelected
-                    ? "bg-[#0c6b73] text-white"
-                    : "bg-[#22263a] text-zinc-300"
-                }`}
+          {/* 右カラム (約35%): 休憩時間 円形リングゲージ（カード枠なし） */}
+          <div className="w-[35%] flex flex-col items-center justify-center">
+            <svg width="168" height="168" viewBox="0 0 160 160">
+              <circle
+                cx="80"
+                cy="80"
+                r={ringRadius}
+                fill="none"
+                stroke="#3a3b40"
+                strokeWidth="14"
+              />
+              <circle
+                cx="80"
+                cy="80"
+                r={ringRadius}
+                fill="none"
+                stroke={breakPct >= 100 ? "#4ee05c" : "#1398a3"}
+                strokeWidth="14"
+                strokeLinecap="round"
+                strokeDasharray={ringCircumference}
+                strokeDashoffset={ringOffset}
+                transform="rotate(-90 80 80)"
+              />
+              <text
+                x="80"
+                y="67"
+                textAnchor="middle"
+                fontSize="14"
+                fontWeight="700"
+                fill="#d4d4d8"
               >
-                <DtsLocalRoadIcon className="w-4 h-4" />
-                一般道
-              </button>
-              <button
-                type="button"
-                onClick={() => onSetRoadType("highway")}
-                className={`px-3 py-1.5 text-xs font-bold rounded-[2px] flex items-center gap-1.5 ${
-                  isHighwaySelected
-                    ? "bg-[#0c6b73] text-white"
-                    : "bg-[#22263a] text-zinc-300"
-                }`}
+                休憩時間
+              </text>
+              <text
+                x="80"
+                y="100"
+                textAnchor="middle"
+                fontSize="30"
+                fontWeight="700"
+                fill="#ffffff"
               >
-                <DtsHighwayIcon className="w-4 h-4" />
-                高速道
-              </button>
-            </div>
-            <div className="text-xs text-zinc-300 font-bold">
-              {workState.is_430_violation
-                ? "速やかに安全な場所で休憩を取得してください"
-                : workState.is_430_warning
-                ? "まもなく連続運転上限です。休憩場所をご計画ください"
-                : "法令順守良好・安全運転を継続してください"}
-            </div>
+                {Math.floor(effectiveBreakSec / 60)}
+                <tspan fontSize="14" fill="#d4d4d8" dx="2">
+                  分
+                </tspan>
+              </text>
+            </svg>
+            {showLiveRestHint && (
+              <div className="mt-1 text-[11px] font-bold text-[#64c4ed] tabular-nums">
+                計測中 {Math.floor(liveRestDisplaySec / 60)}:
+                {String(liveRestDisplaySec % 60).padStart(
+                  2,
+                  "0"
+                )}{" "}
+                (10分〜有効)
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -342,7 +320,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               <path
                 d={describeArc(108, 92, 65, 135, 405)}
                 fill="none"
-                stroke="#36394a"
+                stroke="#36373b"
                 strokeWidth="12"
               />
               {/* Live speed white arc */}
@@ -451,7 +429,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               <path
                 d={describeArc(108, 92, 65, 135, 405)}
                 fill="none"
-                stroke="#36394a"
+                stroke="#36373b"
                 strokeWidth="12"
               />
               {/* Live RPM green arc */}
@@ -776,13 +754,10 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                       style={{ width: `${breakPct}%` }}
                     />
                   </div>
-                  {((workState.status === "Resting" &&
-                    workState.current_break_seconds < 600) ||
-                    (workState.current_break_seconds > 0 &&
-                      workState.current_break_seconds < 600)) && (
+                  {showLiveRestHint && (
                     <div className="mt-1 text-[11px] font-bold text-[#64c4ed] tabular-nums text-right">
-                      計測中 {Math.floor(workState.current_break_seconds / 60)}:
-                      {String(workState.current_break_seconds % 60).padStart(
+                      計測中 {Math.floor(liveRestDisplaySec / 60)}:
+                      {String(liveRestDisplaySec % 60).padStart(
                         2,
                         "0"
                       )}{" "}
@@ -838,8 +813,8 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
         </div>
       )}
 
-      {/* Bottom Message Strip above Footer (matching real DTS-G1D) */}
-      <div className="h-8 border-t border-[#222536] px-4 flex items-center justify-between text-xs shrink-0">
+      {/* Bottom Message Strip above Footer (matching real DTS-G1D3) */}
+      <div className="h-8 bg-black border-t border-[#222326] px-4 flex items-center justify-between text-xs shrink-0">
         {hazardWarningText ? (
           <span className="text-red-400 font-bold flex items-center gap-1 truncate animate-pulse">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -857,14 +832,14 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
           <button
             type="button"
             onClick={cyclePattern}
-            className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-200 text-[11px] font-bold rounded-[2px]"
+            className="px-2 py-0.5 bg-[#2e3035] hover:bg-[#3d3f45] text-zinc-200 text-[11px] font-bold rounded-[2px]"
           >
             表示切替
           </button>
           <button
             type="button"
             onClick={() => onNavigate("work_menu")}
-            className="px-2 py-0.5 bg-[#2d2f45] hover:bg-[#3d3f5a] text-zinc-200 text-[11px] font-bold rounded-[2px]"
+            className="px-2 py-0.5 bg-[#2e3035] hover:bg-[#3d3f45] text-zinc-200 text-[11px] font-bold rounded-[2px]"
           >
             メニュー
           </button>

@@ -199,7 +199,7 @@ export function computeNightDimmerBrightness(
   telemetry: InCabTelemetrySample
 ): number {
   if (!dimmerEnabled) return 1;
-  return telemetry.low_beam || telemetry.parking_light
+  if (!Number.isFinite(telemetry.low_beam) || !Number.isFinite(telemetry.parking_light)) return 1; return telemetry.low_beam || telemetry.parking_light
     ? NIGHT_DIMMER_BRIGHTNESS
     : 1;
 }

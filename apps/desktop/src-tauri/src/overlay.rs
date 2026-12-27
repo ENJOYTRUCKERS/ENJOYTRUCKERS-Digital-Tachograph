@@ -64,6 +64,19 @@ pub fn compute_in_cab_click_through(visible: bool, placement_mode: bool) -> bool
     !visible || !placement_mode
 }
 
+pub fn is_allowed_hotkey_process_name(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    lower == "eurotrucks2.exe" || lower == "amtrucks.exe"
+}
+
+pub fn should_trigger_overlay_hotkey(
+    context_active: bool,
+    pressed_now: bool,
+    prev_pressed: bool,
+) -> bool {
+    context_active && pressed_now && !prev_pressed
+}
+
 pub fn set_windows_no_activate(window: &WebviewWindow, no_activate: bool) {
     #[cfg(target_os = "windows")]
     {
@@ -767,11 +780,63 @@ pub fn spawn_alt_d_hotkey_listener(
         #[link(name = "user32")]
         extern "system" {
             fn GetAsyncKeyState(vKey: i32) -> i16;
+            fn GetForegroundWindow() -> isize;
+            fn GetWindowThreadProcessId(hwnd: isize, lpdwProcessId: *mut u32) -> u32;
         }
 
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dwDesiredAccess: u32,
+                bInheritHandle: i32,
+                dwProcessId: u32,
+            ) -> *mut std::ffi::c_void;
+            fn QueryFullProcessImageNameW(
+                hProcess: *mut std::ffi::c_void,
+                dwFlags: u32,
+                lpExeName: *mut u16,
+                lpdwSize: *mut u32,
+            ) -> i32;
+            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        }
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
         const VK_CONTROL: i32 = 0x11;
         const VK_MENU: i32 = 0x12;
         const VK_SHIFT: i32 = 0x10;
+
+        let is_hotkey_context_active = || -> bool {
+            let fg = unsafe { GetForegroundWindow() };
+            if fg == 0 {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(fg, &mut pid);
+            }
+            if pid == 0 {
+                return false;
+            }
+            if pid == std::process::id() {
+                return true;
+            }
+            let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if proc_handle.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 1024];
+            let mut size = buf.len() as u32;
+            let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut size) };
+            unsafe {
+                CloseHandle(proc_handle);
+            }
+            if ok == 0 || size == 0 {
+                return false;
+            }
+            let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+            let exe_name = full_path.rsplit(['\\', '/']).next().unwrap_or("");
+            is_allowed_hotkey_process_name(exe_name)
+        };
 
         let is_pressed = |hk: &ParsedHotkey| -> bool {
             let key_down = unsafe { (GetAsyncKeyState(hk.vk) as u16 & 0x8000) != 0 };
@@ -811,11 +876,13 @@ pub fn spawn_alt_d_hotkey_listener(
                     }
                 }
 
+                let context_active = is_hotkey_context_active();
+
                 // Configurable interact hotkey (default Ctrl+1)
                 let interact_now = parse_hotkey(&in_cab_cfg.interact_hotkey)
                     .map(|hk| is_pressed(&hk))
                     .unwrap_or(false);
-                if interact_now && !prev_interact {
+                if should_trigger_overlay_hotkey(context_active, interact_now, prev_interact) {
                     let ov_enabled = state_arc.lock().map(|g| g.enabled).unwrap_or(false);
                     if in_cab_cfg.enabled || ov_enabled {
                         let _ = toggle_click_through_internal(&app);
@@ -827,7 +894,9 @@ pub fn spawn_alt_d_hotkey_listener(
                 let vis_now = parse_hotkey(&in_cab_cfg.toggle_visible_hotkey)
                     .map(|hk| is_pressed(&hk))
                     .unwrap_or(false);
-                if vis_now && !prev_toggle_vis && in_cab_cfg.enabled {
+                if should_trigger_overlay_hotkey(context_active, vis_now, prev_toggle_vis)
+                    && in_cab_cfg.enabled
+                {
                     let next_rt = {
                         let mut guard = in_cab_rt_arc.lock().unwrap();
                         guard.visible = !guard.visible;
@@ -853,7 +922,9 @@ pub fn spawn_alt_d_hotkey_listener(
                 let place_now = parse_hotkey(&in_cab_cfg.placement_mode_hotkey)
                     .map(|hk| is_pressed(&hk))
                     .unwrap_or(false);
-                if place_now && !prev_placement && in_cab_cfg.enabled {
+                if should_trigger_overlay_hotkey(context_active, place_now, prev_placement)
+                    && in_cab_cfg.enabled
+                {
                     let next_rt = {
                         let mut guard = in_cab_rt_arc.lock().unwrap();
                         guard.placement_mode = !guard.placement_mode;
@@ -1038,5 +1109,25 @@ mod tests {
         let mut high = current.clone();
         apply_opacity_update(&mut high, 1.5);
         assert!((high.opacity - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hotkey_process_allowlist_matches_ets2_and_ats_only() {
+        assert!(is_allowed_hotkey_process_name("eurotrucks2.exe"));
+        assert!(is_allowed_hotkey_process_name("EuroTrucks2.EXE"));
+        assert!(is_allowed_hotkey_process_name("amtrucks.exe"));
+        assert!(is_allowed_hotkey_process_name("  AMTrucks.exe  "));
+        assert!(!is_allowed_hotkey_process_name("discord.exe"));
+        assert!(!is_allowed_hotkey_process_name("chrome.exe"));
+        assert!(!is_allowed_hotkey_process_name(""));
+    }
+
+    #[test]
+    fn should_trigger_overlay_hotkey_requires_active_context_and_rising_edge() {
+        assert!(!should_trigger_overlay_hotkey(false, true, false));
+        assert!(!should_trigger_overlay_hotkey(false, false, false));
+        assert!(should_trigger_overlay_hotkey(true, true, false));
+        assert!(!should_trigger_overlay_hotkey(true, true, true));
+        assert!(!should_trigger_overlay_hotkey(true, false, true));
     }
 }

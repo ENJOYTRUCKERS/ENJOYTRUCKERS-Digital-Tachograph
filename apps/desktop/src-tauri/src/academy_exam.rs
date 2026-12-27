@@ -23,6 +23,7 @@ use sysinfo::System;
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 
+/// ETS2/ATS save file (ScsC) public decryption key (Not a secret key)
 const SCS_SAVE_AES_KEY: &[u8; 32] = &[
     0x2a, 0x5f, 0xcb, 0x17, 0x9d, 0xd2, 0x2f, 0xb6,
     0x02, 0x45, 0xb3, 0xd8, 0x36, 0x9e, 0xd0, 0xb2,
@@ -105,11 +106,19 @@ pub fn detect_recording_profile() -> SystemRecordingProfile {
                     cpu_threads, total_memory_gb
                 ),
             )
-        } else {
+        } else if cpu_threads >= 2 && total_memory_gb >= 8.0 {
             (
                 "standard_720p30".to_string(),
                 format!(
                     "CPU {}スレッド / メモリ {:.1}GB のため安定した動作と高速送信を優先し 720p 30fps を自動選択しました。",
+                    cpu_threads, total_memory_gb
+                ),
+            )
+        } else {
+            (
+                "low_480p30".to_string(),
+                format!(
+                    "CPU {}スレッド / メモリ {:.1}GB のため最低限の動作を確保する 480p 30fps を選択しました。",
                     cpu_threads, total_memory_gb
                 ),
             )

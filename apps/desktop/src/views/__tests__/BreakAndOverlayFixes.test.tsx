@@ -292,4 +292,60 @@ describe("Break timer display and 430 feedback", () => {
     expect(html).toContain("計測中 0:00 (10分〜有効)");
     expect(OS_EMOJI_REGEX.test(html)).toBe(false);
   });
+
+  it("tracks active_work_elapsed_seconds independently and shows reset state after 30m break", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(ActiveWorkView, {
+        workState: createWorkState({
+          work_type: "rest",
+          continuous_driving_seconds: 0,
+          break_bank_seconds: 0,
+          current_break_seconds: 0,
+          active_work_elapsed_seconds: 72,
+          total_break_seconds: 1800,
+        }),
+        telemetry: createTelemetry(),
+        displayLabel: "休憩中",
+        alarmMinutesRemaining: null,
+        onSetAlarmMinutes: () => {},
+        onToggleLoaded: () => {},
+        onFinishWork: () => {},
+        onOpenDrivingStatus: () => {},
+        onNavigate: () => {},
+      })
+    );
+    expect(html).toContain("01");
+    expect(html).toContain("12");
+    expect(html).toContain("430連続走行リセット済（次の走行開始まで 0:00）");
+    expect(OS_EMOJI_REGEX.test(html)).toBe(false);
+  });
+
+  it("resets BottomTelemetryBar break display to 0:00 after 30m cycle reset when Working and ticks while Resting", () => {
+    const workingResetHtml = renderToStaticMarkup(
+      React.createElement(BottomTelemetryBar, {
+        workState: createWorkState({
+          status: "Working",
+          work_type: "driving",
+          break_bank_seconds: 0,
+          current_break_seconds: 0,
+          total_break_seconds: 1800,
+        }),
+      })
+    );
+    expect(workingResetHtml).toContain("0:00");
+    expect(workingResetHtml).not.toContain("0:30");
+
+    const restingHtml = renderToStaticMarkup(
+      React.createElement(BottomTelemetryBar, {
+        workState: createWorkState({
+          status: "Resting",
+          current_break_seconds: 0,
+          active_work_elapsed_seconds: 45,
+        }),
+      })
+    );
+    expect(restingHtml).toContain("00:00:45");
+    expect(OS_EMOJI_REGEX.test(workingResetHtml)).toBe(false);
+    expect(OS_EMOJI_REGEX.test(restingHtml)).toBe(false);
+  });
 });

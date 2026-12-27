@@ -448,7 +448,7 @@ pub fn detect_installed_dlcs() -> DlcDetectionResult {
         if let Ok(acf) = fs::read_to_string(steamapps.join("appmanifest_227300.acf")) {
             for id in parse_acf_installed_dlcs(&acf) {
                 if ets2_ids.insert(id.clone()) {
-                    let name = get_ets2_dlc_name(&id).unwrap_or(&id).to_string();
+                    let name = get_ets2_dlc_name(&id).map(|s| s.to_string()).unwrap_or_else(|| id.clone());
                     result.ets2.push(DetectedDlc { id: Some(id), name });
                 }
             }
@@ -456,7 +456,7 @@ pub fn detect_installed_dlcs() -> DlcDetectionResult {
         if let Ok(acf) = fs::read_to_string(steamapps.join("appmanifest_270880.acf")) {
             for id in parse_acf_installed_dlcs(&acf) {
                 if ats_ids.insert(id.clone()) {
-                    let name = get_ats_dlc_name(&id).unwrap_or(&id).to_string();
+                    let name = get_ats_dlc_name(&id).map(|s| s.to_string()).unwrap_or_else(|| id.clone());
                     result.ats.push(DetectedDlc { id: Some(id), name });
                 }
             }

@@ -8,20 +8,12 @@ import type {
 } from "../types/tachograph";
 
 interface PeripheralManagerPanelProps {
-  hardwareFrameEnabled?: boolean;
-  sixStatusWidgetEnabled?: boolean;
   dtsTealTheme?: boolean;
-  onToggleHardwareFrame?: () => void;
-  onToggleSixStatusWidget?: () => void;
   onToggleTealTheme?: () => void;
 }
 
 export const PeripheralManagerPanel: React.FC<PeripheralManagerPanelProps> = ({
-  hardwareFrameEnabled = true,
-  sixStatusWidgetEnabled = false,
   dtsTealTheme = true,
-  onToggleHardwareFrame,
-  onToggleSixStatusWidget,
   onToggleTealTheme,
 }) => {
   const [devices, setDevices] = useState<PeripheralDeviceInfo[]>([]);
@@ -109,40 +101,18 @@ export const PeripheralManagerPanel: React.FC<PeripheralManagerPanelProps> = ({
         </button>
       </div>
 
-      {/* 実機外観トグル */}
-      <div className="grid grid-cols-3 gap-1.5 text-[10px]">
-        <button
-          type="button"
-          onClick={onToggleHardwareFrame}
-          className={`px-2 py-1 border font-bold ${
-            hardwareFrameEnabled
-              ? "bg-[#0c6b73] border-[#49c5cf] text-white"
-              : "bg-[#0e101c] border-[#25283d] text-zinc-400"
-          }`}
-        >
-          実機筐体・物理3キー {hardwareFrameEnabled ? "ON" : "OFF"}
-        </button>
+      {/* 画面テーマトグル */}
+      <div className="flex items-center gap-1.5 text-[10px]">
         <button
           type="button"
           onClick={onToggleTealTheme}
-          className={`px-2 py-1 border font-bold ${
+          className={`px-2.5 py-1 border font-bold ${
             dtsTealTheme
               ? "bg-[#0c6b73] border-[#49c5cf] text-white"
               : "bg-[#0e101c] border-[#25283d] text-zinc-400"
           }`}
         >
           G1D3 ティール配色 {dtsTealTheme ? "ON" : "OFF"}
-        </button>
-        <button
-          type="button"
-          onClick={onToggleSixStatusWidget}
-          className={`px-2 py-1 border font-bold ${
-            sixStatusWidgetEnabled
-              ? "bg-[#0c6b73] border-[#49c5cf] text-white"
-              : "bg-[#0e101c] border-[#25283d] text-zinc-400"
-          }`}
-        >
-          外付け6ステータスSW {sixStatusWidgetEnabled ? "ON" : "OFF"}
         </button>
       </div>
 

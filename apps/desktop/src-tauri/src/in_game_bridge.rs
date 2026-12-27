@@ -188,15 +188,15 @@ pub fn set_in_game_render_options(
     night_dimmer: bool,
     dx11_plugin_enabled: Option<bool>,
 ) -> Result<InGameRenderStatus, String> {
-    {
-        let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
-        opts.nav_embed_enabled = nav_embed_enabled;
-        opts.powered_off = powered_off;
-        opts.night_dimmer = night_dimmer;
-        if let Some(enabled) = dx11_plugin_enabled {
-            opts.dx11_plugin_enabled = enabled;
-        }
+    let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
+    opts.nav_embed_enabled = nav_embed_enabled;
+    opts.powered_off = powered_off;
+    opts.night_dimmer = night_dimmer;
+    if let Some(enabled) = dx11_plugin_enabled {
+        opts.dx11_plugin_enabled = enabled;
     }
+    drop(opts);
+
     let mut st = mgr.status.lock().map_err(|e| e.to_string())?;
     st.nav_embed_enabled = nav_embed_enabled;
     if let Some(enabled) = dx11_plugin_enabled {
@@ -209,10 +209,10 @@ pub fn set_in_game_render_options(
 pub fn cycle_in_game_nav_target(
     mgr: State<'_, InGameBridgeManager>,
 ) -> Result<InGameRenderStatus, String> {
-    {
-        let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
-        opts.nav_cycle_seq = opts.nav_cycle_seq.wrapping_add(1);
-    }
+    let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
+    opts.nav_cycle_seq = opts.nav_cycle_seq.wrapping_add(1);
+    drop(opts);
+
     mgr.status
         .lock()
         .map(|g| g.clone())
@@ -223,10 +223,10 @@ pub fn cycle_in_game_nav_target(
 pub fn reset_in_game_extra_screen(
     mgr: State<'_, InGameBridgeManager>,
 ) -> Result<InGameRenderStatus, String> {
-    {
-        let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
-        opts.extra_reset_seq = opts.extra_reset_seq.wrapping_add(1);
-    }
+    let mut opts = mgr.options.lock().map_err(|e| e.to_string())?;
+    opts.extra_reset_seq = opts.extra_reset_seq.wrapping_add(1);
+    drop(opts);
+
     mgr.status
         .lock()
         .map(|g| g.clone())
@@ -861,8 +861,14 @@ pub fn spawn_in_game_bridge_loop(
                 if !input_ptr.is_null() {
                     UnmapViewOfFile(input_ptr as *const c_void);
                 }
+                if !input_map.is_null() {
+                    CloseHandle(input_map);
+                }
                 if !frame_ptr.is_null() {
                     UnmapViewOfFile(frame_ptr as *const c_void);
+                }
+                if !frame_map.is_null() {
+                    CloseHandle(frame_map);
                 }
             }
         });
