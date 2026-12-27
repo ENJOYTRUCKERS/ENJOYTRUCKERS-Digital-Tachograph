@@ -5,6 +5,7 @@ pub mod game_assets;
 pub mod hashfs;
 pub mod lan_sync;
 pub mod nav_graph;
+pub mod pmtiles_builder;
 pub mod pmg_bbox;
 pub mod pmg_mesh;
 pub mod ppd;
@@ -241,6 +242,14 @@ impl LccProjection {
         let rho0 = EARTH_RADIUS_M * f * (PI / 4.0 + phi0 / 2.0).tan().powf(-n);
 
         Self { n, f, rho0, lam0 }
+    }
+
+    fn forward(&self, lng_deg: f64, lat_deg: f64) -> (f64, f64) {
+        let lam = lng_deg * DEG_TO_RAD;
+        let phi = lat_deg * DEG_TO_RAD;
+        let theta = self.n * (lam - self.lam0);
+        let rho = EARTH_RADIUS_M * self.f * (PI / 4.0 + phi / 2.0).tan().powf(-self.n);
+        (rho * theta.sin(), self.rho0 - rho * theta.cos())
     }
 
     fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
@@ -546,6 +555,44 @@ pub fn game_to_lng_lat(game_x: f64, game_z: f64, dataset: &str) -> (f64, f64) {
             let px = r * ETS2_MAP_FACTOR.1 * BW;
             let py = s * ETS2_MAP_FACTOR.0 * BW;
             proj.inverse(px, py)
+        }
+    }
+}
+
+/// Inverse transforms WGS84 `(lng_deg, lat_deg)` into SCS game coordinates `(game_x, game_z)`.
+pub fn lng_lat_to_game(lng_deg: f64, lat_deg: f64, dataset: &str) -> (f64, f64) {
+    if !lng_deg.is_finite() || !lat_deg.is_finite() {
+        return (0.0, 0.0);
+    }
+
+    match dataset {
+        "sakurajimap" | "japan" => {
+            let proj = LccProjection::new(33.0, 40.0, 36.0, 138.0);
+            let (px, py) = proj.forward(lng_deg, lat_deg);
+            (px, -py)
+        }
+        "ats" | "atspm" => {
+            let proj = LccProjection::new(33.0, 45.0, 39.0, -96.0);
+            let (px, py) = proj.forward(lng_deg, lat_deg);
+            (px / (ATS_MAP_FACTOR.1 * BW), py / (ATS_MAP_FACTOR.0 * BW))
+        }
+        _ => {
+            let proj = LccProjection::new(37.0, 65.0, 50.0, 15.0);
+            let (px, py) = proj.forward(lng_deg, lat_deg);
+            let r = px / (ETS2_MAP_FACTOR.1 * BW);
+            let s = py / (ETS2_MAP_FACTOR.0 * BW);
+
+            let check_x = r / UK_SCALE - UK_OFFSET.0 / 2.0 + ETS2_MAP_OFFSET.0;
+            let check_z = s / UK_SCALE - UK_OFFSET.1 / 2.0 + ETS2_MAP_OFFSET.1;
+            let sec_x = ((check_x + 1e-6) / 4000.0).floor() as i32;
+            let sec_z = ((check_z + 1e-6) / 4000.0).floor() as i32;
+
+            let (rr, ss) = if is_uk_sector(sec_x, sec_z) {
+                (r / UK_SCALE - UK_OFFSET.0 / 2.0, s / UK_SCALE - UK_OFFSET.1 / 2.0)
+            } else {
+                (r, s)
+            };
+            (rr + ETS2_MAP_OFFSET.0, ss + ETS2_MAP_OFFSET.1)
         }
     }
 }
