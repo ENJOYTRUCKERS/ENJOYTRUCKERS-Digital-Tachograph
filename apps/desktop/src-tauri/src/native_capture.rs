@@ -550,6 +550,12 @@ mod win_impl {
                     let _ = enc.finish();
                 }
             }
+            self.hdr_bgra_bottom_up.clear();
+            self.hdr_bgra_bottom_up.shrink_to_fit();
+            self.scratch_raw.clear();
+            self.scratch_raw.shrink_to_fit();
+            self.scaled_bgra.clear();
+            self.scaled_bgra.shrink_to_fit();
             let _ = self.flags.app.emit("academy_native_capture_closed", ());
             Ok(())
         }

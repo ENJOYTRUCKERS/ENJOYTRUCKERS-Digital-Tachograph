@@ -91,7 +91,7 @@ pub struct InCabProfile {
     pub corner_offsets: Option<[[f64; 2]; 4]>,
     #[serde(default = "default_overlay_opacity")]
     pub opacity: f64,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub bezel_enabled: bool,
     #[serde(default = "default_true")]
     pub dimmer_enabled: bool,
@@ -115,7 +115,7 @@ impl Default for InCabProfile {
             perspective_px: 900.0,
             corner_offsets: None,
             opacity: 0.94,
-            bezel_enabled: true,
+            bezel_enabled: false,
             dimmer_enabled: true,
             cabin_shake_strength: 0.35,
             hide_on_pause: false,
@@ -657,6 +657,8 @@ pub struct WorkState {
     pub current_break_seconds: u64,
     pub total_break_seconds: u64,
     pub break_bank_seconds: u64,
+    #[serde(default)]
+    pub active_work_elapsed_seconds: u64,
     pub max_continuous_driving_sec: u64,
     pub start_odometer: f64,
     pub max_speed: f64,
@@ -711,6 +713,7 @@ impl Default for WorkState {
             current_break_seconds: 0,
             total_break_seconds: 0,
             break_bank_seconds: 0,
+            active_work_elapsed_seconds: 0,
             max_continuous_driving_sec: 0,
             start_odometer: 0.0,
             max_speed: 0.0,
@@ -790,7 +793,7 @@ pub struct AppConfig {
     pub vehicle_mode_auto: bool,
     #[serde(default)]
     pub auto_empty_after_unload: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub hardware_frame_enabled: bool,
     #[serde(default)]
     pub six_status_widget_enabled: bool,
@@ -826,7 +829,7 @@ impl Default for AppConfig {
             vehicle_mode: VehicleMode::Truck,
             vehicle_mode_auto: default_true(),
             auto_empty_after_unload: false,
-            hardware_frame_enabled: default_true(),
+            hardware_frame_enabled: false,
             six_status_widget_enabled: false,
             dts_teal_theme: default_true(),
             custom_work_labels: HashMap::new(),

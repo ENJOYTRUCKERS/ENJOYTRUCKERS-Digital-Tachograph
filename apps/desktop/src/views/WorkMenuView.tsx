@@ -403,7 +403,7 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
   const currentTiles = pages[page] || page2Tiles;
 
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col items-center justify-center relative px-3 py-2 min-h-0">
+    <div className="flex-1 bg-black flex flex-col items-center justify-center relative px-3 py-2 min-h-0">
       <div className="flex items-center justify-center gap-3 w-full">
         <button
           type="button"
@@ -439,7 +439,7 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
             ) : (
               <div
                 key={`empty-${idx}`}
-                className="h-[88px] rounded-[3px] bg-[#161928] border border-[#22263b]"
+                className="h-[88px] rounded-[3px] bg-[#141518] border border-[#222327]"
                 aria-hidden="true"
               />
             )

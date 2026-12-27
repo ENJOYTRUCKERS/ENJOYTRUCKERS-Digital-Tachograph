@@ -86,6 +86,10 @@ pub const RULE_430_WARNING_SEC: u64 = 12_600; // 3.5 hours
 pub const RULE_430_REQUIRED_BREAK_SEC: u64 = 1_800; // 30 minutes cumulative
 pub const RULE_430_MIN_SPLIT_SEC: u64 = 600; // 10 minutes minimum per split
 
+pub const HARSH_G_MIN_SUSTAIN_SEC: f64 = 1.5;
+pub const IMPACT_MIN_SUSTAIN_SEC: f64 = 0.10;
+pub const JERK_MIN_SUSTAIN_SEC: f64 = 0.20;
+
 pub struct SafetyAnalyzer {
     window_buf: VecDeque<RawSample>,
     excluded_until_sec: f64,
@@ -257,6 +261,7 @@ impl SafetyAnalyzer {
         g_lat: f64,
         g_vert: f64,
         g_long: f64,
+        is_loaded: bool,
     ) -> Vec<DetectedGEvent> {
         let mut emitted = Vec::new();
         if !t_sec.is_finite() {
@@ -346,8 +351,6 @@ impl SafetyAnalyzer {
             self.max_vertical_g = abs_gy;
         }
 
-        const MIN_SUSTAIN: f64 = 0.45;
-        const IMPACT_SUSTAIN: f64 = 0.10;
         const COOLDOWN: f64 = 3.0;
 
         fn check_hold(
@@ -378,68 +381,75 @@ impl SafetyAnalyzer {
             false
         }
 
-        if check_hold(
-            forward_g >= 0.30,
-            &mut self.accel_start,
-            MIN_SUSTAIN,
-            &mut self.last_accel_trigger,
-            t_sec,
-            dt_prev,
-        ) {
-            self.harsh_accel_count += 1;
-            emitted.push(DetectedGEvent {
-                kind: DetectedGEventKind::HarshAccel,
-                g_force: forward_g,
-                speed_kmh,
-                speed_limit_kmh,
-                x,
-                y: z,
-            });
-        }
+        if is_loaded {
+            if check_hold(
+                forward_g >= 0.30,
+                &mut self.accel_start,
+                HARSH_G_MIN_SUSTAIN_SEC,
+                &mut self.last_accel_trigger,
+                t_sec,
+                dt_prev,
+            ) {
+                self.harsh_accel_count += 1;
+                emitted.push(DetectedGEvent {
+                    kind: DetectedGEventKind::HarshAccel,
+                    g_force: forward_g,
+                    speed_kmh,
+                    speed_limit_kmh,
+                    x,
+                    y: z,
+                });
+            }
 
-        if check_hold(
-            brake_g >= 0.35,
-            &mut self.brake_start,
-            MIN_SUSTAIN,
-            &mut self.last_brake_trigger,
-            t_sec,
-            dt_prev,
-        ) {
-            self.harsh_brake_count += 1;
-            emitted.push(DetectedGEvent {
-                kind: DetectedGEventKind::HarshBrake,
-                g_force: brake_g,
-                speed_kmh,
-                speed_limit_kmh,
-                x,
-                y: z,
-            });
-        }
+            if check_hold(
+                brake_g >= 0.35,
+                &mut self.brake_start,
+                HARSH_G_MIN_SUSTAIN_SEC,
+                &mut self.last_brake_trigger,
+                t_sec,
+                dt_prev,
+            ) {
+                self.harsh_brake_count += 1;
+                emitted.push(DetectedGEvent {
+                    kind: DetectedGEventKind::HarshBrake,
+                    g_force: brake_g,
+                    speed_kmh,
+                    speed_limit_kmh,
+                    x,
+                    y: z,
+                });
+            }
 
-        if check_hold(
-            abs_gx >= 0.35,
-            &mut self.corner_start,
-            MIN_SUSTAIN,
-            &mut self.last_corner_trigger,
-            t_sec,
-            dt_prev,
-        ) {
-            self.harsh_corner_count += 1;
-            emitted.push(DetectedGEvent {
-                kind: DetectedGEventKind::HarshCorner,
-                g_force: abs_gx,
-                speed_kmh,
-                speed_limit_kmh,
-                x,
-                y: z,
-            });
+            if check_hold(
+                abs_gx >= 0.35,
+                &mut self.corner_start,
+                HARSH_G_MIN_SUSTAIN_SEC,
+                &mut self.last_corner_trigger,
+                t_sec,
+                dt_prev,
+            ) {
+                self.harsh_corner_count += 1;
+                emitted.push(DetectedGEvent {
+                    kind: DetectedGEventKind::HarshCorner,
+                    g_force: abs_gx,
+                    speed_kmh,
+                    speed_limit_kmh,
+                    x,
+                    y: z,
+                });
+            }
+        } else {
+            self.accel_start = None;
+            self.brake_start = None;
+            self.corner_start = None;
+            self.jerk_start = None;
         }
 
         let is_impact = abs_gy >= 0.80 || composite_g >= 0.90;
         if check_hold(
             is_impact,
             &mut self.impact_start,
-            IMPACT_SUSTAIN,
+            IMPACT_MIN_SUSTAIN_SEC,
             &mut self.last_impact_trigger,
             t_sec,
             dt_prev,
@@ -455,29 +465,31 @@ impl SafetyAnalyzer {
             });
         }
 
-        if let Some(prev_t) = self.prev_active_t_sec {
-            if t_sec > prev_t {
-                let jdt = (t_sec - prev_t).max(0.05);
-                let jmag = (((avg_gx - self.prev_avg_gx) / jdt).powi(2)
-                    + ((avg_gz - self.prev_avg_gz) / jdt).powi(2))
-                .sqrt();
-                if check_hold(
-                    jmag >= 0.85,
-                    &mut self.jerk_start,
-                    0.20,
-                    &mut self.last_jerk_trigger,
-                    t_sec,
-                    dt_prev,
-                ) {
-                    self.high_jerk_count += 1;
-                    emitted.push(DetectedGEvent {
-                        kind: DetectedGEventKind::HighJerk,
-                        g_force: jmag,
-                        speed_kmh,
-                        speed_limit_kmh,
-                        x,
-                        y: z,
-                    });
+        if is_loaded {
+            if let Some(prev_t) = self.prev_active_t_sec {
+                if t_sec > prev_t {
+                    let jdt = (t_sec - prev_t).max(0.05);
+                    let jmag = (((avg_gx - self.prev_avg_gx) / jdt).powi(2)
+                        + ((avg_gz - self.prev_avg_gz) / jdt).powi(2))
+                    .sqrt();
+                    if check_hold(
+                        jmag >= 0.85,
+                        &mut self.jerk_start,
+                        JERK_MIN_SUSTAIN_SEC,
+                        &mut self.last_jerk_trigger,
+                        t_sec,
+                        dt_prev,
+                    ) {
+                        self.high_jerk_count += 1;
+                        emitted.push(DetectedGEvent {
+                            kind: DetectedGEventKind::HighJerk,
+                            g_force: jmag,
+                            speed_kmh,
+                            speed_limit_kmh,
+                            x,
+                            y: z,
+                        });
+                    }
                 }
             }
         }
@@ -492,6 +504,8 @@ impl SafetyAnalyzer {
     fn reset_430_cycle(&mut self) {
         self.continuous_driving_sec = 0;
         self.break_bank_sec = 0;
+        self.current_non_driving_streak_sec = 0;
+        self.flushed_non_driving_sec = 0;
         self.is_430_warning = false;
         self.is_430_violation = false;
         self.alerted_430_warning = false;
@@ -650,17 +664,22 @@ impl SafetyAnalyzer {
             self.speeding_streak_sec = 0;
             self.rpm_over_streak_sec = 0;
             self.offroad_streak_sec = 0;
-            self.current_non_driving_streak_sec += dt;
 
-            let unflushed = self
-                .current_non_driving_streak_sec
-                .saturating_sub(self.flushed_non_driving_sec);
-            if self.current_non_driving_streak_sec >= RULE_430_MIN_SPLIT_SEC
-                && self.break_bank_sec + unflushed >= RULE_430_REQUIRED_BREAK_SEC
-            {
-                self.total_valid_break_sec += unflushed;
-                self.flushed_non_driving_sec = self.current_non_driving_streak_sec;
-                self.reset_430_cycle();
+            if self.continuous_driving_sec > 0 || self.break_bank_sec > 0 {
+                self.current_non_driving_streak_sec += dt;
+
+                let unflushed = self
+                    .current_non_driving_streak_sec
+                    .saturating_sub(self.flushed_non_driving_sec);
+                if self.current_non_driving_streak_sec >= RULE_430_MIN_SPLIT_SEC
+                    && self.break_bank_sec + unflushed >= RULE_430_REQUIRED_BREAK_SEC
+                {
+                    self.total_valid_break_sec += unflushed;
+                    self.reset_430_cycle();
+                }
+            } else {
+                self.current_non_driving_streak_sec = 0;
+                self.flushed_non_driving_sec = 0;
             }
 
             if !is_paused && engine_enabled && !is_moving {
@@ -781,15 +800,102 @@ mod tests {
     fn on_20hz_sample_emits_event_with_y_set_to_z() {
         let mut analyzer = SafetyAnalyzer::new();
         let mut events = Vec::new();
-        for i in 0..15 {
+        for i in 0..35 {
             let t = 10.0 + (i as f64) * 0.05;
-            let emitted = analyzer.on_20hz_sample(t, false, 60.0, 80.0, 123.5, -456.25, 0.0, 0.0, 0.5);
+            let emitted = analyzer.on_20hz_sample(t, false, 60.0, 80.0, 123.5, -456.25, 0.0, 0.0, 0.5, true);
             events.extend(emitted);
         }
         assert!(!events.is_empty(), "Expected harsh_accel event to be emitted");
         let ev = &events[0];
         assert!((ev.x - 123.5).abs() < 1e-9);
         assert!((ev.y - (-456.25)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn on_20hz_sample_skips_harsh_braking_when_empty_but_keeps_impact() {
+        let mut analyzer = SafetyAnalyzer::new();
+        let mut events = Vec::new();
+        // 2.0s sustained harsh braking (-0.50G) while empty -> must NOT count harsh_brake
+        for i in 0..42 {
+            let t = 10.0 + (i as f64) * 0.05;
+            let emitted = analyzer.on_20hz_sample(t, false, 60.0, 80.0, 0.0, 0.0, 0.0, 0.0, -0.50, false);
+            events.extend(emitted);
+        }
+        assert_eq!(analyzer.harsh_brake_count, 0);
+        assert!(events.is_empty());
+
+        // Impact event while empty MUST still trigger
+        let mut impact_events = Vec::new();
+        for i in 0..10 {
+            let t = 20.0 + (i as f64) * 0.05;
+            let emitted = analyzer.on_20hz_sample(t, false, 60.0, 80.0, 0.0, 0.0, 0.0, 1.2, 0.0, false);
+            impact_events.extend(emitted);
+        }
+        assert_eq!(analyzer.impact_count, 1);
+        assert!(impact_events.iter().any(|e| matches!(e.kind, DetectedGEventKind::Impact)));
+    }
+
+    #[test]
+    fn on_20hz_sample_requires_1_5s_sustain_when_loaded() {
+        let mut analyzer = SafetyAnalyzer::new();
+        // 1.0s sustained harsh braking (-0.50G) while loaded -> below 1.5s threshold
+        for i in 0..20 {
+            let t = 10.0 + (i as f64) * 0.05;
+            analyzer.on_20hz_sample(t, false, 60.0, 80.0, 0.0, 0.0, 0.0, 0.0, -0.50, true);
+        }
+        assert_eq!(analyzer.harsh_brake_count, 0);
+
+        // Continue beyond 1.5s -> triggers exactly once
+        for i in 20..35 {
+            let t = 10.0 + (i as f64) * 0.05;
+            analyzer.on_20hz_sample(t, false, 60.0, 80.0, 0.0, 0.0, 0.0, 0.0, -0.50, true);
+        }
+        assert_eq!(analyzer.harsh_brake_count, 1);
+    }
+
+    #[test]
+    fn on_1hz_tick_resets_continuous_driving_and_break_immediately_at_30min_while_stationary_in_driving_mode() {
+        let mut analyzer = SafetyAnalyzer::new();
+        // Drive for 2 hours
+        for _ in 0..1440 {
+            analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 7200);
+
+        // Stop stationary in driving mode for 30 minutes (360 * 5s = 1800s) without manual rest end
+        for _ in 0..360 {
+            analyzer.on_1hz_tick(true, false, true, 0.0, 80.0, 600.0, 2200.0, false, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert_eq!(analyzer.break_bank_sec, 0);
+        assert_eq!(analyzer.current_non_driving_streak_sec, 0);
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
+    }
+
+    #[test]
+    fn on_1hz_tick_keeps_break_zero_after_30min_reset_until_driving_resumes() {
+        let mut analyzer = SafetyAnalyzer::new();
+        for _ in 0..720 {
+            analyzer.on_1hz_tick(true, false, true, 70.0, 80.0, 1400.0, 2200.0, true, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 3600);
+
+        // 30-min rest resets everything immediately
+        for _ in 0..360 {
+            analyzer.on_1hz_tick(true, false, false, 0.0, 80.0, 0.0, 2200.0, false, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert_eq!(analyzer.current_non_driving_streak_sec, 0);
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
+
+        // Stay in rest for another 10 minutes -> break streak & continuous driving stay 0
+        for _ in 0..120 {
+            analyzer.on_1hz_tick(true, false, false, 0.0, 80.0, 0.0, 2200.0, false, false, 5);
+        }
+        assert_eq!(analyzer.continuous_driving_sec, 0);
+        assert_eq!(analyzer.break_bank_sec, 0);
+        assert_eq!(analyzer.current_non_driving_streak_sec, 0);
+        assert_eq!(analyzer.total_valid_break_sec, 1800);
     }
 
     #[test]

@@ -13,7 +13,6 @@ import { DtsShell } from "./components/shell/DtsShell";
 import { GreenModal } from "./components/shell/GreenModal";
 import { InCabPlacementOverlay } from "./components/shell/InCabPlacementOverlay";
 import { RightSidebar } from "./components/shell/RightSidebar";
-import { SixStatusCompactBar } from "./components/shell/SixStatusCompactBar";
 import { TopStatusBar } from "./components/shell/TopStatusBar";
 import {
   configureVoiceEngine,
@@ -25,6 +24,7 @@ import {
 import {
   createInitialPowerState,
   isIgnitionPowerConditionMet,
+  resolvePostSplashView,
   stepPowerState,
   type IgnitionOffBehavior,
   type IgnitionPowerMode,
@@ -67,7 +67,10 @@ import {
   type WorkState,
   type WorkType,
 } from "./types/tachograph";
-import { resolveLoadedStateOnWorkFinish } from "./lib/phase1Helpers";
+import {
+  resolveLoadedStateOnWorkFinish,
+  resolveWorkStartPhraseId,
+} from "./lib/phase1Helpers";
 import { ActiveWorkView } from "./views/ActiveWorkView";
 import { AcademyExamView } from "./views/AcademyExamView";
 import { ContactView } from "./views/ContactView";
@@ -95,7 +98,7 @@ const DEFAULT_IN_CAB_PROFILE: InCabProfile = {
   perspective_px: 900,
   corner_offsets: null,
   opacity: 0.94,
-  bezel_enabled: true,
+  bezel_enabled: false,
   dimmer_enabled: true,
   cabin_shake_strength: 0.35,
   hide_on_pause: false,
@@ -271,6 +274,7 @@ const INITIAL_WORK_STATE: WorkState = {
   current_break_seconds: 0,
   total_break_seconds: 0,
   break_bank_seconds: 0,
+  active_work_elapsed_seconds: 0,
   max_continuous_driving_sec: 0,
   start_odometer: 0,
   max_speed: 0,
@@ -401,9 +405,7 @@ function App() {
   const [workState, setWorkState] = useState<WorkState>(INITIAL_WORK_STATE);
   const [activeWorkDisplayLabel, setActiveWorkDisplayLabel] =
     useState<string>("");
-  const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C" | "D">("D");
-  const [hardwareFrameEnabled, setHardwareFrameEnabled] = useState(true);
-  const [sixStatusWidgetEnabled, setSixStatusWidgetEnabled] = useState(false);
+  const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C" | "D">("A");
   const [dtsTealTheme, setDtsTealTheme] = useState(true);
   const [customWorkLabels, setCustomWorkLabels] = useState<Record<string, string>>({});
   const [voiceEnabled, setVoiceEnabled] = useState(true);
@@ -483,6 +485,7 @@ function App() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const pressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const workStateRef = useRef<WorkState>(workState);
+  const loginIdRef = useRef<string>(loginId);
   const currentViewRef = useRef<DtsViewId>(currentView);
   const lastSpoken430StopRef = useRef<string | null>(null);
   const previousViewRef = useRef<DtsViewId>(previousView);
@@ -506,6 +509,10 @@ function App() {
   useEffect(() => {
     workStateRef.current = workState;
   }, [workState]);
+
+  useEffect(() => {
+    loginIdRef.current = loginId;
+  }, [loginId]);
 
   useEffect(() => {
     currentViewRef.current = currentView;
@@ -1021,7 +1028,15 @@ function App() {
   useEffect(() => {
     if (currentView !== "splash") return;
     const t = setTimeout(() => {
-      setCurrentView(isTraineeOnlyRef.current ? "academy_exam" : "login");
+      setCurrentView(
+        resolvePostSplashView({
+          isTraineeOnly: isTraineeOnlyRef.current,
+          isAcademyTestMode: isAcademyTestModeRef.current,
+          workStatus: workStateRef.current.status,
+          workType: workStateRef.current.work_type,
+          isAuthenticatedDriver: Boolean(loginIdRef.current),
+        })
+      );
     }, 3000);
     return () => clearTimeout(t);
   }, [currentView]);
@@ -1142,8 +1157,6 @@ function App() {
         setVoiceEnabled(cfg.voice_enabled ?? true);
         setVoiceCabDsp(cfg.voice_extra_cab_eq ?? false);
         setAutoEmptyAfterUnload(cfg.auto_empty_after_unload ?? false);
-        setHardwareFrameEnabled(cfg.hardware_frame_enabled ?? true);
-        setSixStatusWidgetEnabled(cfg.six_status_widget_enabled ?? false);
         setDtsTealTheme(cfg.dts_teal_theme ?? true);
         setCustomWorkLabels(cfg.custom_work_labels ?? {});
         if (cfg.in_cab) {
@@ -1407,8 +1420,16 @@ function App() {
       (event) => {
         const p = event.payload;
         const wt = (p.suggested_work_type || "rest") as WorkType;
-        playDtsChime("confirm", voiceEnabledRef.current);
-        if (!p.auto_applied) {
+        if (p.auto_applied) {
+          setActiveWorkDisplayLabel("");
+          const phraseId = resolveWorkStartPhraseId(wt);
+          if (phraseId) {
+            playDtsPhrase(phraseId, voiceEnabledRef.current);
+          } else {
+            playDtsChime("confirm", voiceEnabledRef.current);
+          }
+        } else {
+          playDtsChime("confirm", voiceEnabledRef.current);
           setModalProposal({
             open: true,
             workType: wt,
@@ -2327,25 +2348,15 @@ function App() {
       setActiveWorkDisplayLabel(displayLabel || ws.work_status_label || "");
       if (wt === "driving" || wt === "bus_deadhead") {
         playDtsChime("confirm", voiceEnabledRef.current);
+        if (wt === "bus_deadhead") {
+          playDtsPhrase("bus_deadhead", voiceEnabledRef.current);
+        }
         setCurrentView("driving");
       } else {
         playDtsChime("beep", voiceEnabledRef.current);
-        if (wt === "loading") {
-          playDtsPhrase("work_loading", voiceEnabledRef.current);
-        } else if (wt === "unloading") {
-          playDtsPhrase("work_unloading", voiceEnabledRef.current);
-        } else if (wt === "refuel") {
-          playDtsPhrase("work_refuel", voiceEnabledRef.current);
-        } else if (wt === "rest") {
-          playDtsPhrase("work_rest", voiceEnabledRef.current);
-        } else if (wt === "wash" || (wt === "wait" && displayLabel.includes("洗車"))) {
-          playDtsPhrase("work_wash", voiceEnabledRef.current);
-        } else if (
-          wt === "wait" ||
-          wt === "bus_passenger_wait" ||
-          wt === "bus_sightseeing_wait"
-        ) {
-          playDtsPhrase("work_wait", voiceEnabledRef.current);
+        const phraseId = resolveWorkStartPhraseId(wt, displayLabel);
+        if (phraseId) {
+          playDtsPhrase(phraseId, voiceEnabledRef.current);
         }
         setCurrentView("active_work");
       }
@@ -3321,25 +3332,6 @@ function App() {
     <DtsShell
       overlayState={overlayState}
       isSos={workState.is_sos}
-      isRecording={workState.status !== "Idle"}
-      hardwareFrameEnabled={hardwareFrameEnabled}
-      onTopKeyPlus={() => {
-        if (currentView === "nav") requestNavFullscreen();
-        else playDtsChime("beep", voiceEnabledRef.current);
-      }}
-      onTopKeyMinus={() => {
-        if (isFullScreenMap) setIsFullScreenMap(false);
-        else playDtsChime("beep", voiceEnabledRef.current);
-      }}
-      onTopKeyAction={() => {
-        if (currentView === "driving") {
-          setDrivingPattern((p) =>
-            p === "D" ? "A" : p === "A" ? "B" : p === "B" ? "C" : "D"
-          );
-        } else {
-          void handleCaptureDashcam();
-        }
-      }}
       inCabEnabled={isDesktopTauri && inCabConfig.enabled}
       inCabVisible={inCabRuntime.visible}
       inCabPlacementMode={inCabRuntime.placementMode}
@@ -3405,7 +3397,17 @@ function App() {
       {currentView === "splash" && (
         <SplashView
           appVersion={appVersion}
-          onStart={() => setCurrentView("login")}
+          onStart={() =>
+            setCurrentView(
+              resolvePostSplashView({
+                isTraineeOnly: isTraineeOnlyRef.current,
+                isAcademyTestMode: isAcademyTestModeRef.current,
+                workStatus: workStateRef.current.status,
+                workType: workStateRef.current.work_type,
+                isAuthenticatedDriver: Boolean(loginIdRef.current),
+              })
+            )
+          }
         />
       )}
 
@@ -3612,33 +3614,7 @@ function App() {
           voiceEnabled={voiceEnabled}
           voiceCabDspEnabled={voiceCabDsp}
           drivingPattern={drivingPattern}
-          hardwareFrameEnabled={hardwareFrameEnabled}
-          sixStatusWidgetEnabled={sixStatusWidgetEnabled}
           dtsTealTheme={dtsTealTheme}
-          onToggleHardwareFrame={async () => {
-            const next = !hardwareFrameEnabled;
-            setHardwareFrameEnabled(next);
-            try {
-              const cfg = await invoke<AppConfig>("get_config");
-              await invoke("save_app_preferences", {
-                preferences: { ...cfg, hardware_frame_enabled: next },
-              });
-            } catch {
-              // ignore
-            }
-          }}
-          onToggleSixStatusWidget={async () => {
-            const next = !sixStatusWidgetEnabled;
-            setSixStatusWidgetEnabled(next);
-            try {
-              const cfg = await invoke<AppConfig>("get_config");
-              await invoke("save_app_preferences", {
-                preferences: { ...cfg, six_status_widget_enabled: next },
-              });
-            } catch {
-              // ignore
-            }
-          }}
           onToggleTealTheme={async () => {
             const next = !dtsTealTheme;
             setDtsTealTheme(next);
@@ -3805,7 +3781,7 @@ function App() {
           if (modalProposal) {
             const wt = modalProposal.workType;
             setModalProposal(null);
-            handleSelectWorkType(wt, wt);
+            handleSelectWorkType(wt, "");
           }
         }}
         onCancel={() => setModalProposal(null)}
@@ -3842,25 +3818,6 @@ function App() {
         onConfirm={() => setAlarmTriggeredModal(false)}
         onCancel={() => setAlarmTriggeredModal(false)}
       />
-      {sixStatusWidgetEnabled && showChrome && (
-        <SixStatusCompactBar
-          vehicleMode={workState.vehicle_mode || "truck"}
-          onSelectSlot={(slot) => {
-            invoke<WorkState>("trigger_six_status_switch", { slot })
-              .then((ws) => {
-                setWorkState(ws);
-                setActiveWorkDisplayLabel(ws.work_status_label || "");
-                setCurrentView(
-                  ws.work_type === "driving" || ws.work_type === "bus_deadhead"
-                    ? "driving"
-                    : "active_work"
-                );
-                playDtsChime("beep", voiceEnabledRef.current);
-              })
-              .catch(() => {});
-          }}
-        />
-      )}
     </DtsShell>
     </>
   );

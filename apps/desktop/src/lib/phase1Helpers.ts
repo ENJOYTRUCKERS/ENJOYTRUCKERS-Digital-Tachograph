@@ -1,4 +1,5 @@
 import type { VehicleMode, WorkType } from "../types/tachograph";
+import type { DtsPhraseId } from "./dtsVoiceCatalog";
 
 export const DAILY_INSPECTION_ITEMS = [
   "ブレーキの効き・エア圧",
@@ -55,6 +56,36 @@ export function evaluateAlcoholCheck(mgL: number): {
     passed,
     label: passed ? "異常なし (0.00 mg/L)" : `検知あり (${safe.toFixed(2)} mg/L)`,
   };
+}
+
+export function resolveWorkStartPhraseId(
+  workType: WorkType,
+  displayLabel = ""
+): DtsPhraseId | null {
+  switch (workType) {
+    case "loading":
+      return "work_loading";
+    case "unloading":
+      return "work_unloading";
+    case "refuel":
+      return "work_refuel";
+    case "rest":
+    case "break":
+      return "work_rest";
+    case "wash":
+      return "work_wash";
+    case "wait":
+      return displayLabel.includes("洗車") ? "work_wash" : "work_wait";
+    case "bus_passenger_wait":
+    case "bus_sightseeing_wait":
+      return "work_wait";
+    case "bus_boarding":
+      return "bus_boarding";
+    case "bus_deadhead":
+      return "bus_deadhead";
+    default:
+      return null;
+  }
 }
 
 export function formatCargoDetailSummary(input: {

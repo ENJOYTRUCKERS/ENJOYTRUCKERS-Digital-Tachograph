@@ -60,7 +60,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
     <header
       onMouseDown={handleHeaderMouseDown}
       data-tauri-drag-region={canDrag ? true : undefined}
-      className={`h-8 bg-[#1b1e2c] border-b border-[#4aa8d8] px-3 flex items-center justify-between select-none shrink-0 ${
+      className={`h-8 bg-[#222326] border-b border-[#0d6e75] px-3 flex items-center justify-between select-none shrink-0 ${
         canDrag ? "cursor-move" : ""
       }`}
     >
@@ -131,12 +131,12 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
           </span>
         )}
         {activeDestinationLabel && (
-          <span className="px-2 py-0.5 bg-[#0c6b73]/80 text-white text-[11px] font-bold truncate max-w-[200px]">
+          <span className="text-white text-[13px] font-bold truncate max-w-[260px]">
             ▶ {activeDestinationLabel}
           </span>
         )}
         {unreadMessageCount > 0 && (
-          <span className="flex items-center gap-1 text-amber-300 text-[11px] font-bold shrink-0">
+          <span className="flex items-center gap-1 text-[#f5c518] text-[11px] font-bold shrink-0">
             <Phone className="w-3.5 h-3.5" />
             <Mail className="w-3.5 h-3.5" />
             <span className="tabular-nums">{unreadMessageCount}</span>

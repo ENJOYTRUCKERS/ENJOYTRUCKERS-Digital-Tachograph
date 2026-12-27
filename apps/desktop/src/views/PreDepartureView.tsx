@@ -67,7 +67,7 @@ export const PreDepartureView: React.FC<PreDepartureViewProps> = ({
   const effectiveTwoMan = twoManMode || localTwoManMode;
 
   const btnStyle =
-    "bg-[#494968] hover:bg-[#57577a] active:bg-[#3c3c56] text-white h-[56px] text-[15px] font-bold flex items-center justify-center relative select-none";
+    "bg-[#3d3f44] hover:bg-[#4c4e54] active:bg-[#2f3034] text-white h-[56px] text-[15px] font-bold flex items-center justify-center relative select-none";
 
   const toggleItem = (item: string) => {
     setCheckedItems((prev) =>
@@ -76,7 +76,7 @@ export const PreDepartureView: React.FC<PreDepartureViewProps> = ({
   };
 
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0 relative">
+    <div className="flex-1 bg-black flex flex-col justify-between min-h-0 relative">
       <div className="flex-1 flex flex-col justify-center px-8 space-y-3">
         {/* 車両モード切替（トラック / Coach DLC バス / 自動） */}
         <div className="flex items-center gap-2 pb-1">
@@ -179,7 +179,7 @@ export const PreDepartureView: React.FC<PreDepartureViewProps> = ({
       </div>
 
       {/* 実機 5列×2行 始業操作パッド */}
-      <div className="grid grid-cols-5 grid-rows-2 gap-[2px] bg-[#1a1c2a] p-[2px] select-none">
+      <div className="grid grid-cols-5 grid-rows-2 gap-[2px] bg-[#141518] p-[2px] select-none">
         <button
           type="button"
           onClick={() => setShowInspectionModal(true)}
@@ -255,12 +255,12 @@ export const PreDepartureView: React.FC<PreDepartureViewProps> = ({
           コース
         </button>
 
-        <div className="bg-[#1b1c2a] h-[56px]" aria-hidden="true" />
+        <div className="bg-[#1f2024] h-[56px]" aria-hidden="true" />
 
         <button
           type="button"
           onClick={() => onDepart(effectiveTwoMan)}
-          className="bg-gradient-to-b from-[#49b3e3] to-[#3293c4] hover:from-[#57bef0] hover:to-[#3ea1d2] active:from-[#2c88b5] active:to-[#24729b] text-white h-[56px] text-[18px] font-bold"
+          className="bg-[#0e7a82] hover:bg-[#128f98] active:bg-[#0a5a61] text-white h-[56px] text-[18px] font-bold"
         >
           出庫
         </button>

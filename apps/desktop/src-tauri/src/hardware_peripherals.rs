@@ -125,7 +125,7 @@ impl Default for PeripheralManager {
     }
 }
 
-/// Strictly non-PII IC card UID/PUPI hash generator (no PIN, no personal info read).
+/// Strictly non-PII IC card UID/PUPI hash generator (No PIN, no personal info read).
 pub fn hash_card_uid_non_pii(uid_bytes: &[u8], local_salt: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(local_salt.as_bytes());

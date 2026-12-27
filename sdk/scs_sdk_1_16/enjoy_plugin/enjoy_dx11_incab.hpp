@@ -203,6 +203,10 @@ inline uint32_t ScoreNavRtCandidate(
     return score > 0 ? static_cast<uint32_t>(score) : 1u;
 }
 
+inline bool ShouldTriggerGameHotkey(bool game_foreground, bool pressed_now, bool prev_pressed) {
+    return game_foreground && pressed_now && !prev_pressed;
+}
+
 inline int32_t SelectCommittedRtIndex(int32_t desired_rt_index, size_t committed_count) {
     if (desired_rt_index == -2) {
         return -1;
@@ -267,12 +271,12 @@ constexpr const wchar_t* kInputMapName = L"Local\\ENJOY_DTS_INPUT_V1";
 constexpr size_t kMaxRtCandidates = 32;
 
 struct ScreenProfile {
-    float pos_x = 0.0f;       // NDC center X (-1..1)
-    float pos_y = -0.15f;     // NDC center Y (-1..1)
-    float scale = 0.56f;      // screen scale
-    float distance = 1.0f;    // nearer / farther factor (0.55..2.0)
-    float yaw_deg = 0.0f;     // A / D Turn (-45..45)
-    float pitch_deg = 0.0f;   // W / S Tilt (-35..35)
+    float pos_x = 0.48f;       // NDC center X (-1..1) - lower-right dashboard default
+    float pos_y = -0.48f;      // NDC center Y (-1..1) - avoids blocking center view
+    float scale = 0.34f;       // compact default screen scale
+    float distance = 1.0f;     // nearer / farther factor (0.55..2.0)
+    float yaw_deg = 0.0f;      // A / D Turn (-45..45)
+    float pitch_deg = 0.0f;    // W / S Tilt (-35..35)
     int32_t desired_rt_index = -1; // -1=auto, -2=off, >=0 manual
 };
 
@@ -1284,9 +1288,35 @@ void PollHotkeysAndPlacement() {
     const bool alt = key_down(VK_LMENU) || key_down(VK_MENU);
     const bool ctrl = key_down(VK_CONTROL);
 
-    // F8: extra screen On / off
     const bool f8 = key_down(VK_F8);
-    if (f8 && !g_prev_f8) {
+    const bool f9 = key_down(VK_F9);
+    const bool alt_q = alt && key_down('Q');
+    const bool alt_n = alt && key_down('N');
+    const bool ctrl_1 = ctrl && key_down('1');
+    const bool enter = key_down(VK_RETURN);
+    const bool esc = key_down(VK_ESCAPE);
+
+    HWND fg = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg != NULL) {
+        GetWindowThreadProcessId(fg, &fg_pid);
+    }
+    const bool game_foreground =
+        (fg != NULL) && ((g_game_hwnd != NULL && fg == g_game_hwnd) || fg_pid == GetCurrentProcessId());
+
+    if (!game_foreground) {
+        g_prev_f8 = f8;
+        g_prev_f9 = f9;
+        g_prev_alt_q = alt_q;
+        g_prev_alt_n = alt_n;
+        g_prev_ctrl_1 = ctrl_1;
+        g_prev_enter = enter;
+        g_prev_esc = esc;
+        return;
+    }
+
+    // F8: extra screen On / off
+    if (ShouldTriggerGameHotkey(game_foreground, f8, g_prev_f8)) {
         const bool next = !g_extra_visible.load();
         g_extra_visible.store(next);
         if (!next) {
@@ -1297,8 +1327,7 @@ void PollHotkeysAndPlacement() {
     g_prev_f8 = f8;
 
     // F9: placement mode toggle
-    const bool f9 = key_down(VK_F9);
-    if (f9 && !g_prev_f9) {
+    if (ShouldTriggerGameHotkey(game_foreground, f9, g_prev_f9)) {
         if (!g_placement_mode.load()) {
             g_extra_visible.store(true);
             g_touch_mode.store(false);
@@ -1318,23 +1347,20 @@ void PollHotkeysAndPlacement() {
     g_prev_f9 = f9;
 
     // Left Alt + Q: Bring it back to default position
-    const bool alt_q = alt && key_down('Q');
-    if (alt_q && !g_prev_alt_q) {
+    if (ShouldTriggerGameHotkey(game_foreground, alt_q, g_prev_alt_q)) {
         g_extra_visible.store(true);
         ResetExtraScreenProfile();
     }
     g_prev_alt_q = alt_q;
 
     // Left Alt + N: Cycle detected native GPS render targets
-    const bool alt_n = alt && key_down('N');
-    if (alt_n && !g_prev_alt_n) {
+    if (ShouldTriggerGameHotkey(game_foreground, alt_n, g_prev_alt_n)) {
         CycleNavTarget();
     }
     g_prev_alt_n = alt_n;
 
     // Ctrl + 1: Touch interaction mode On / off (Alt+D never used)
-    const bool ctrl_1 = ctrl && key_down('1');
-    if (ctrl_1 && !g_prev_ctrl_1) {
+    if (ShouldTriggerGameHotkey(game_foreground, ctrl_1, g_prev_ctrl_1)) {
         if (g_extra_visible.load()) {
             g_placement_mode.store(false);
             g_touch_mode.store(!g_touch_mode.load());
@@ -1344,16 +1370,14 @@ void PollHotkeysAndPlacement() {
 
     // Continuous keys while in placement mode
     if (g_placement_mode.load()) {
-        const bool enter = key_down(VK_RETURN);
-        if (enter && !g_prev_enter) {
+        if (ShouldTriggerGameHotkey(game_foreground, enter, g_prev_enter)) {
             std::lock_guard<std::mutex> lock(g_profile_mutex);
             SaveProfileLocked();
             g_placement_mode.store(false);
         }
         g_prev_enter = enter;
 
-        const bool esc = key_down(VK_ESCAPE);
-        if (esc && !g_prev_esc) {
+        if (ShouldTriggerGameHotkey(game_foreground, esc, g_prev_esc)) {
             std::lock_guard<std::mutex> lock(g_profile_mutex);
             g_profile = g_profile_backup;
             g_placement_mode.store(false);
@@ -1372,8 +1396,8 @@ void PollHotkeysAndPlacement() {
         if (key_down(VK_UP)) g_profile.pos_y = std::clamp(g_profile.pos_y + 0.01f, -1.2f, 1.2f);
         if (key_down(VK_DOWN)) g_profile.pos_y = std::clamp(g_profile.pos_y - 0.01f, -1.2f, 1.2f);
     } else {
-        g_prev_enter = key_down(VK_RETURN);
-        g_prev_esc = key_down(VK_ESCAPE);
+        g_prev_enter = enter;
+        g_prev_esc = esc;
     }
 }
 

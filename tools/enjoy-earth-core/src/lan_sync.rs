@@ -237,6 +237,7 @@ pub fn sync_to_lan_ingest<F>(cfg: &LanSyncConfig, progress_cb: F) -> Result<LanS
 where
     F: Fn(SyncProgress) + Send + Sync,
 {
+    let progress_cb = Arc::new(Mutex::new(progress_cb));
     let manifest_path = cfg.staging_dir.join("build-manifest.json");
     let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|e| {
         CoreError::Sync(format!(
@@ -282,16 +283,19 @@ where
     let total_files = manifest.files.len();
     let total_bytes: u64 = manifest.files.iter().map(|f| f.size).sum();
 
-    progress_cb(SyncProgress {
-        phase: "create_session".to_string(),
-        uploaded_files: 0,
-        total_files,
-        reused_files: 0,
-        uploaded_bytes: 0,
-        total_bytes,
-        speed_mbps: 0.0,
-        eta_seconds: 0.0,
-    });
+    {
+        let cb = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+        cb(SyncProgress {
+            phase: "create_session".to_string(),
+            uploaded_files: 0,
+            total_files,
+            reused_files: 0,
+            uploaded_bytes: 0,
+            total_bytes,
+            speed_mbps: 0.0,
+            eta_seconds: 0.0,
+        });
+    }
 
     // 1. POST /ingest/sessions
     let create_payload = serde_json::json!({
@@ -386,7 +390,8 @@ where
                         let bytes_per_sec = (done_bytes as f64 / elapsed).max(1.0);
                         let eta_seconds = rem_bytes as f64 / bytes_per_sec;
 
-                        cb_ref(SyncProgress {
+                        let cb = cb_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        cb(SyncProgress {
                             phase: "uploading".to_string(),
                             uploaded_files: done_files,
                             total_files,
@@ -416,30 +421,36 @@ where
     let speed_mbps = (final_uploaded_bytes as f64 * 8.0) / (elapsed * 1_000_000.0);
 
     // 3. POST /ingest/sessions/<id>/commit (with bounded retries on transient 5xx/transport errors)
-    progress_cb(SyncProgress {
-        phase: "commit".to_string(),
-        uploaded_files: final_uploaded_files,
-        total_files,
-        reused_files,
-        uploaded_bytes: final_uploaded_bytes,
-        total_bytes: to_upload_bytes,
-        speed_mbps,
-        eta_seconds: 0.0,
-    });
+    {
+        let cb = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+        cb(SyncProgress {
+            phase: "commit".to_string(),
+            uploaded_files: final_uploaded_files,
+            total_files,
+            reused_files,
+            uploaded_bytes: final_uploaded_bytes,
+            total_bytes: to_upload_bytes,
+            speed_mbps,
+            eta_seconds: 0.0,
+        });
+    }
 
     let commit_url = format!("{base_url}/ingest/sessions/{}/commit", session_resp.session_id);
     let commit_resp = commit_session_with_retry(&agent, &commit_url, &auth_header)?;
 
-    progress_cb(SyncProgress {
-        phase: "done".to_string(),
-        uploaded_files: final_uploaded_files,
-        total_files,
-        reused_files,
-        uploaded_bytes: final_uploaded_bytes,
-        total_bytes: to_upload_bytes,
-        speed_mbps,
-        eta_seconds: 0.0,
-    });
+    {
+        let cb = progress_cb.lock().unwrap_or_else(|e| e.into_inner());
+        cb(SyncProgress {
+            phase: "done".to_string(),
+            uploaded_files: final_uploaded_files,
+            total_files,
+            reused_files,
+            uploaded_bytes: final_uploaded_bytes,
+            total_bytes: to_upload_bytes,
+            speed_mbps,
+            eta_seconds: 0.0,
+        });
+    }
 
     Ok(LanSyncReport {
         session_id: session_resp.session_id,

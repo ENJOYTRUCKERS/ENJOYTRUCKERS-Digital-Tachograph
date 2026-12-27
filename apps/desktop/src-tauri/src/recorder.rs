@@ -925,11 +925,17 @@ impl SessionRecorder {
     fn clear_wal(&self, app: &tauri::AppHandle) {
         let wal_path = get_wal_dir(app).join("active_session.jsonl");
         if wal_path.exists() {
-            let _ = fs::remove_file(wal_path);
+            if let Err(e) = fs::remove_file(&wal_path) {
+                eprintln!("Failed to delete WAL file {}: {}", wal_path.display(), e);
+            }
         }
     }
 
     pub fn recover_wal_on_startup(&mut self, app: &tauri::AppHandle) {
+    let wal_path = get_wal_dir(app).join("active_session.jsonl");
+    if !wal_path.exists() {
+        return;
+    }
         let wal_path = get_wal_dir(app).join("active_session.jsonl");
         self.recover_wal_from_path(&wal_path);
     }

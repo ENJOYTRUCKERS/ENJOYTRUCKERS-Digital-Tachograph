@@ -181,8 +181,8 @@ pub fn apply_window_display_config(
 
 pub fn capture_current_bounds(app: &AppHandle) -> Option<WindowBounds> {
     let window = app.get_webview_window("main")?;
-    let pos = window.outer_position().ok()?;
-    let size = window.inner_size().ok()?;
+    let pos = window.outer_position().ok().unwrap_or(PhysicalPosition::new(0, 0));;
+    let size = window.inner_size().ok().unwrap_or(PhysicalSize::new(800, 480));;
     Some(WindowBounds {
         x: pos.x,
         y: pos.y,

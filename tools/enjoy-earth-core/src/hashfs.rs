@@ -96,11 +96,11 @@ pub fn parse_tobj_dds_path(tobj: &[u8]) -> Option<String> {
 
 fn decompress_gdeflate_bounded(raw: &[u8], limit: u64) -> Result<Vec<u8>, ArchiveError> {
     if raw.len() < 12 || raw[0] != 0x04 || raw[1] != 0xFB {
-        return Err(ArchiveError::Malformed("missing DirectStorage GDeflate 0x04 0xFB header".into()));
+        return Err(ArchiveError::Malformed(format!("invalid GDeflate header: expected 0x04 0xFB, got {:02X?} (len={})", &raw.get(..2), raw.len())));
     }
     let num_tiles = u16::from_le_bytes([raw[2], raw[3]]) as usize;
     if num_tiles == 0 {
-        return Err(ArchiveError::Malformed("GDeflate num_tiles is 0".into()));
+        return Err(ArchiveError::Malformed("GDeflate: num_tiles is 0".into()));
     }
     let bitfield = read_u32_le(raw, 4)?;
     let last_tile_uncompressed = {
@@ -111,14 +111,16 @@ fn decompress_gdeflate_bounded(raw: &[u8], limit: u64) -> Result<Vec<u8>, Archiv
         .checked_mul(65536)
         .and_then(|x| x.checked_add(last_tile_uncompressed as u64))
         .ok_or_else(|| ArchiveError::Malformed("GDeflate expected total size overflow".into()))?;
+
+
     if expected_total > limit {
         return Err(ArchiveError::Malformed("GDeflate uncompressed size exceeds limit".into()));
     }
     let data_start = 8usize
         .checked_add(num_tiles.saturating_mul(4))
-        .ok_or_else(|| ArchiveError::Malformed("GDeflate tile table overflow".into()))?;
+        .ok_or_else(|| ArchiveError::Malformed(format!("GDeflate tile table overflow: num_tiles={}", num_tiles)))?;
     if data_start > raw.len() {
-        return Err(ArchiveError::Malformed("truncated GDeflate tile table".into()));
+        return Err(ArchiveError::Malformed(format!("truncated GDeflate tile table: data_start={}, raw_len={}", data_start, raw.len())));
     }
     let mut tile_offsets = Vec::with_capacity(num_tiles);
     for i in 0..num_tiles {
