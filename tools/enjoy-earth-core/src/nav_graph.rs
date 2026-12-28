@@ -319,7 +319,7 @@ pub fn build_nav_graph(sectors: &[ParsedSector], driving_side: u8) -> NavGraph {
                     ferry_nodes.push(first_id);
                 }
             }
-            let max_ports = ids.len().min(6);
+            let max_ports = ids.len().min(32);
             for a in 0..max_ports {
                 for b in (a + 1)..max_ports {
                     if ids[a] == ids[b] {
@@ -437,6 +437,233 @@ pub fn build_nav_graph(sectors: &[ParsedSector], driving_side: u8) -> NavGraph {
         nodes: index.nodes,
         edges,
     }
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+    size: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+            size: vec![1; n],
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) -> bool {
+        let mut ra = self.find(a);
+        let mut rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        if self.size[ra] < self.size[rb] {
+            std::mem::swap(&mut ra, &mut rb);
+        }
+        self.parent[rb] = ra;
+        self.size[ra] += self.size[rb];
+        true
+    }
+}
+
+/// Repairs minor spatial gaps across sector/prefab boundaries (never merging vertical overpasses)
+/// and returns a boolean mask indicating nodes that belong to the giant strongly-connected core.
+pub fn repair_and_analyze_graph(graph: &mut NavGraph) -> Vec<bool> {
+    let n = graph.nodes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    // 1. Weakly connected components before stitching
+    let mut uf = UnionFind::new(n);
+    for e in &graph.edges {
+        let u = e.from_node as usize;
+        let v = e.to_node as usize;
+        if u < n && v < n {
+            uf.union(u, v);
+        }
+    }
+
+    // 2. Spatial grid stitch (20m cells; horizontal <= 15m, vertical |dy| <= 3m)
+    const CELL_M: f32 = 20.0;
+    const MAX_DIST_SQ: f32 = 15.0 * 15.0;
+    const MAX_DY: f32 = 3.0;
+
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n / 2 + 1);
+    for (i, node) in graph.nodes.iter().enumerate() {
+        let cx = (node.x / CELL_M).floor() as i32;
+        let cz = (node.z / CELL_M).floor() as i32;
+        grid.entry((cx, cz)).or_default().push(i);
+    }
+
+    // Collect candidate cross-component stitches sorted by distance so we connect the tightest gaps first
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for u in 0..n {
+        let nu = &graph.nodes[u];
+        let ru = uf.find(u);
+        let cx = (nu.x / CELL_M).floor() as i32;
+        let cz = (nu.z / CELL_M).floor() as i32;
+
+        let mut best_d2 = MAX_DIST_SQ + 0.001;
+        let mut best_v: Option<usize> = None;
+
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(bucket) = grid.get(&(cx + dx, cz + dz)) {
+                    for &v in bucket {
+                        if v == u || uf.find(v) == ru {
+                            continue;
+                        }
+                        let nv = &graph.nodes[v];
+                        let dy = (nv.y_alt - nu.y_alt).abs();
+                        if dy > MAX_DY {
+                            continue;
+                        }
+                        let ddx = nv.x - nu.x;
+                        let ddz = nv.z - nu.z;
+                        let d2 = ddx * ddx + ddz * ddz;
+                        if d2 <= MAX_DIST_SQ && d2 < best_d2 {
+                            best_d2 = d2;
+                            best_v = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(v) = best_v {
+            let (a, b) = if u < v { (u, v) } else { (v, u) };
+            candidates.push((best_d2, a, b));
+        }
+    }
+
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut stitched_edges: Vec<NavEdge> = Vec::new();
+    for (_, a, b) in candidates {
+        if uf.union(a, b) {
+            let pa = [graph.nodes[a].x, graph.nodes[a].y_alt, graph.nodes[a].z];
+            let pb = [graph.nodes[b].x, graph.nodes[b].y_alt, graph.nodes[b].z];
+            let (len_m, max_grade, net_elev, samples, b_ab, b_ba) =
+                compute_edge_profile(&[pa, pb]);
+            let (_, rgrade, rnet, rsamples, _, _) = compute_edge_profile(&[pb, pa]);
+            stitched_edges.push(NavEdge {
+                from_node: a as u32,
+                to_node: b as u32,
+                length_m: len_m.max(1.0),
+                max_grade_permille: max_grade,
+                net_elev_dm: net_elev,
+                road_class: 4,
+                lanes: 1,
+                speed_limit_kph: 40,
+                flags: 0,
+                bearing_start_deg: b_ab,
+                bearing_end_deg: b_ab,
+                elev_samples_dm: samples,
+                name: String::new(),
+            });
+            stitched_edges.push(NavEdge {
+                from_node: b as u32,
+                to_node: a as u32,
+                length_m: len_m.max(1.0),
+                max_grade_permille: rgrade,
+                net_elev_dm: rnet,
+                road_class: 4,
+                lanes: 1,
+                speed_limit_kph: 40,
+                flags: 0,
+                bearing_start_deg: b_ba,
+                bearing_end_deg: b_ba,
+                elev_samples_dm: rsamples,
+                name: String::new(),
+            });
+        }
+    }
+    graph.edges.extend(stitched_edges);
+
+    // 3. Identify largest weakly-connected component and compute its giant strongly-connected core
+    let mut comp_counts: HashMap<usize, usize> = HashMap::new();
+    for i in 0..n {
+        *comp_counts.entry(uf.find(i)).or_insert(0) += 1;
+    }
+    let Some((&main_root, &main_size)) = comp_counts.iter().max_by_key(|(_, &sz)| sz) else {
+        return vec![false; n];
+    };
+
+    let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for e in &graph.edges {
+        let u = e.from_node as usize;
+        let v = e.to_node as usize;
+        if u < n && v < n && uf.find(u) == main_root && uf.find(v) == main_root {
+            fwd[u].push(v);
+            rev[v].push(u);
+        }
+    }
+
+    // Pick top-degree hubs in the main component so we find the giant SCC without recursion
+    let mut hubs: Vec<(usize, usize)> = (0..n)
+        .filter(|&i| uf.find(i) == main_root && !fwd[i].is_empty() && !rev[i].is_empty())
+        .map(|i| (fwd[i].len() + rev[i].len(), i))
+        .collect();
+    hubs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    let mut best_routable = vec![false; n];
+    let mut best_count = 0usize;
+
+    use std::collections::VecDeque;
+    for &(_, hub) in hubs.iter().take(5) {
+        let mut f_vis = vec![false; n];
+        let mut q = VecDeque::new();
+        f_vis[hub] = true;
+        q.push_back(hub);
+        while let Some(u) = q.pop_front() {
+            for &v in &fwd[u] {
+                if !f_vis[v] {
+                    f_vis[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+
+        let mut r_vis = vec![false; n];
+        r_vis[hub] = true;
+        q.push_back(hub);
+        while let Some(u) = q.pop_front() {
+            for &v in &rev[u] {
+                if !r_vis[v] {
+                    r_vis[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+
+        let mut cnt = 0usize;
+        for i in 0..n {
+            if f_vis[i] && r_vis[i] {
+                cnt += 1;
+            }
+        }
+        if cnt > best_count {
+            best_count = cnt;
+            for i in 0..n {
+                best_routable[i] = f_vis[i] && r_vis[i];
+            }
+        }
+        if best_count * 2 >= main_size {
+            break;
+        }
+    }
+
+    best_routable
 }
 
 struct StringPool {
@@ -783,4 +1010,113 @@ pub fn decode_pois(bytes: &[u8]) -> Result<Vec<ParsedPoi>, CoreError> {
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sector::{ParsedPrefab, ParsedSector};
+
+    fn make_node(x: f32, y_alt: f32, z: f32) -> NavNode {
+        NavNode {
+            x,
+            y_alt,
+            z,
+            flags: 0,
+        }
+    }
+
+    fn add_bidir(edges: &mut Vec<NavEdge>, nodes: &[NavNode], a: usize, b: usize) {
+        let pa = [nodes[a].x, nodes[a].y_alt, nodes[a].z];
+        let pb = [nodes[b].x, nodes[b].y_alt, nodes[b].z];
+        let (len_m, g, ne, s, bab, bba) = compute_edge_profile(&[pa, pb]);
+        edges.push(NavEdge {
+            from_node: a as u32,
+            to_node: b as u32,
+            length_m: len_m.max(1.0),
+            max_grade_permille: g,
+            net_elev_dm: ne,
+            road_class: 1,
+            lanes: 2,
+            speed_limit_kph: 80,
+            flags: 0,
+            bearing_start_deg: bab,
+            bearing_end_deg: bab,
+            elev_samples_dm: s.clone(),
+            name: "r".into(),
+        });
+        edges.push(NavEdge {
+            from_node: b as u32,
+            to_node: a as u32,
+            length_m: len_m.max(1.0),
+            max_grade_permille: -g,
+            net_elev_dm: -ne,
+            road_class: 1,
+            lanes: 2,
+            speed_limit_kph: 80,
+            flags: 0,
+            bearing_start_deg: bba,
+            bearing_end_deg: bba,
+            elev_samples_dm: s.into_iter().rev().collect(),
+            name: "r".into(),
+        });
+    }
+
+    #[test]
+    fn prefab_connects_more_than_six_ports() {
+        let mut nodes = Vec::new();
+        let mut uids = Vec::new();
+        for i in 0..8 {
+            nodes.push([i as f32 * 25.0, 0.0, (i % 2) as f32 * 10.0]);
+            uids.push(100 + i as u64);
+        }
+        let sec = ParsedSector {
+            sx: 0,
+            sz: 0,
+            prefabs: vec![ParsedPrefab {
+                uid: 999,
+                token: "big_jct".into(),
+                kind: 0,
+                flags: 0,
+                node_uids: uids,
+                nodes,
+                curves: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let g = build_nav_graph(&[sec], 0);
+        // 8 ports -> 8 * 7 = 56 directed edges
+        assert_eq!(g.edges.len(), 56);
+    }
+
+    #[test]
+    fn repair_stitches_nearby_same_level_and_preserves_overpasses() {
+        let nodes = vec![
+            // Component A
+            make_node(0.0, 10.0, 0.0),
+            make_node(100.0, 10.0, 0.0),
+            // Component B (10m east of node 1, 1m higher -> SHOULD stitch)
+            make_node(110.0, 11.0, 0.0),
+            make_node(210.0, 11.0, 0.0),
+            // Component C (overpass: 5m away horizontally, 8m higher -> MUST NOT stitch)
+            make_node(105.0, 18.0, 0.0),
+            make_node(205.0, 18.0, 0.0),
+        ];
+        let mut edges = Vec::new();
+        add_bidir(&mut edges, &nodes, 0, 1);
+        add_bidir(&mut edges, &nodes, 2, 3);
+        add_bidir(&mut edges, &nodes, 4, 5);
+
+        let mut g = NavGraph {
+            version: 1,
+            driving_side: 0,
+            flags: 0,
+            nodes,
+            edges,
+        };
+        let routable = repair_and_analyze_graph(&mut g);
+        assert!(routable[0] && routable[1] && routable[2] && routable[3]);
+        assert!(!routable[4] && !routable[5]);
+        assert_eq!(g.edges.len(), 8); // 3 original bidir (6) + 1 stitched bidir (2)
+    }
 }

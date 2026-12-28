@@ -1711,4 +1711,109 @@ mod tests {
             "expected exceeds limit error for limit=99, got: {err}"
         );
     }
+
+    #[test]
+    fn poisoned_mutex_returns_malformed_error_without_panic_or_deadlock() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // HashFS v1 (read_entry_raw)
+        let v1_path = dir.path().join("v1.scs");
+        let v1_bytes = write_synthetic_hashfs_v1(&[("def/test.sii", b"hello-v1", false)]).unwrap();
+        fs::write(&v1_path, v1_bytes).unwrap();
+        let v1_file = File::open(&v1_path).unwrap();
+        let v1_len = v1_file.metadata().unwrap().len();
+        let v1_arc = HashFsV1Archive::open(v1_file, v1_len).unwrap();
+        std::thread::scope(|s| {
+            let res = s
+                .spawn(|| {
+                    let _guard = v1_arc.file.lock().unwrap();
+                    panic!("intentional v1 poison");
+                })
+                .join();
+            assert!(res.is_err());
+        });
+        for _ in 0..2 {
+            match v1_arc.read_file("def/test.sii") {
+                Err(ArchiveError::Malformed(msg)) => {
+                    assert!(
+                        msg.contains("archive mutex poisoned"),
+                        "unexpected v1 error message: {msg}"
+                    );
+                }
+                other => panic!("expected Malformed error for poisoned v1 mutex, got: {other:?}"),
+            }
+        }
+
+        // HashFS v2 (read_entry_payload and read_texture)
+        let v2_path = dir.path().join("v2.scs");
+        let v2_bytes = write_synthetic_hashfs_v2(
+            &[("def/test.sii", b"hello-v2", CompressionKind::None)],
+            CompressionKind::None,
+        )
+        .unwrap();
+        fs::write(&v2_path, v2_bytes).unwrap();
+        let v2_file = File::open(&v2_path).unwrap();
+        let v2_len = v2_file.metadata().unwrap().len();
+        let v2_arc = HashFsV2Archive::open(v2_file, v2_len).unwrap();
+        std::thread::scope(|s| {
+            let res = s
+                .spawn(|| {
+                    let _guard = v2_arc.file.lock().unwrap();
+                    panic!("intentional v2 poison");
+                })
+                .join();
+            assert!(res.is_err());
+        });
+        for _ in 0..2 {
+            match v2_arc.read_file("def/test.sii") {
+                Err(ArchiveError::Malformed(msg)) => {
+                    assert!(
+                        msg.contains("archive mutex poisoned"),
+                        "unexpected v2 error message: {msg}"
+                    );
+                }
+                other => panic!("expected Malformed error for poisoned v2 mutex, got: {other:?}"),
+            }
+        }
+        match v2_arc.read_texture("def/test.sii") {
+            Err(ArchiveError::Malformed(msg)) => {
+                assert!(
+                    msg.contains("archive mutex poisoned"),
+                    "unexpected v2 texture error message: {msg}"
+                );
+            }
+            other => {
+                panic!("expected Malformed error for poisoned v2 texture mutex, got: {other:?}")
+            }
+        }
+
+        // ZIP mod archive (ZipModArchive::read_file)
+        let zip_path = dir.path().join("mod.scs");
+        let zip_bytes = write_synthetic_zip(&[("def/test.sii", b"hello-zip")]).unwrap();
+        fs::write(&zip_path, zip_bytes).unwrap();
+        let zip_file = File::open(&zip_path).unwrap();
+        let zip_arc = ZipModArchive::open(zip_file).unwrap();
+        std::thread::scope(|s| {
+            let res = s
+                .spawn(|| {
+                    let _guard = zip_arc.archive.lock().unwrap();
+                    panic!("intentional zip poison");
+                })
+                .join();
+            assert!(res.is_err());
+        });
+        for _ in 0..2 {
+            match zip_arc.read_file("def/test.sii") {
+                Err(ArchiveError::Malformed(msg)) => {
+                    assert!(
+                        msg.contains("zip mutex poisoned"),
+                        "unexpected zip error message: {msg}"
+                    );
+                }
+                other => {
+                    panic!("expected Malformed error for poisoned zip mutex, got: {other:?}")
+                }
+            }
+        }
+    }
 }
