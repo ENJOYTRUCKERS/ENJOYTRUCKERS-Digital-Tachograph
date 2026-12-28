@@ -1056,12 +1056,17 @@ void DesktopSenderLoop() {
                         statusCode < 300) {
                         deliveredOk = true;
                         std::string respBody;
+                        constexpr size_t kMaxRespSize = 1024;
                         char buf[256];
                         DWORD bytesRead = 0;
-                        while (respBody.size() < 1024 &&
+                        while (respBody.size() < kMaxRespSize &&
                                InternetReadFile(hReq, buf, sizeof(buf) - 1, &bytesRead) &&
                                bytesRead > 0) {
-                            respBody.append(buf, bytesRead);
+                            DWORD spaceLeft = kMaxRespSize - respBody.size();
+                            DWORD toRead = (bytesRead < spaceLeft) ? bytesRead : spaceLeft;
+                            buf[toRead] = '\0';
+                            respBody.append(buf, toRead);
+                            if (bytesRead > spaceLeft) break;
                         }
                         if (respBody.find("CMD:") != std::string::npos) {
                             ParseInputCommandsFromResponse(respBody);
