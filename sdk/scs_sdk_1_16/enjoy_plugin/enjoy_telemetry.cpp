@@ -300,10 +300,16 @@ bool ini_mtime_valid = false;
 #endif
 
 uint64_t NowMs() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+            .count();
+
+        if (now_ms < 0) {
+            // Handle overflow by returning the maximum uint64_t value
+            return std::numeric_limits<uint64_t>::max();
+        }
+
+        return static_cast<uint64_t>(now_ms);
 }
 
 void CopySafeStr(char* dst, size_t dstSize, const char* src) {
