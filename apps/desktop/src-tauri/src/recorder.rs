@@ -591,7 +591,7 @@ impl SessionRecorder {
         );
     }
 
-    pub fn record_ferry_cost(&mut self, app: &tauri::AppHandle, tel: &TelemetryData, amount: f64) {
+    pub fn record_ferry_cost(&mut self, app: &tauri::AppHandle, _tel: &TelemetryData, amount: f64) {
         let safe_amt = if amount.is_finite() && amount > 0.0 {
             amount
         } else {

@@ -1321,6 +1321,13 @@ pub fn set_in_cab_runtime_state(
     Ok(next)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn bump_nav_cycle_seq(options: &Mutex<crate::in_game_bridge::InGameRenderOptions>) {
+    if let Ok(mut opts) = options.lock() {
+        opts.nav_cycle_seq = opts.nav_cycle_seq.wrapping_add(1);
+    }
+}
+
 pub fn spawn_alt_d_hotkey_listener(
     app: AppHandle,
     state_arc: Arc<Mutex<OverlayState>>,
@@ -1640,9 +1647,7 @@ pub fn spawn_alt_d_hotkey_listener(
                     .unwrap_or(false);
                 if should_trigger_overlay_hotkey(context_active, cycle_now, prev_cycle_nav) {
                     let bridge = app.state::<crate::in_game_bridge::InGameBridgeManager>();
-                    if let Ok(mut opts) = bridge.options.lock() {
-                        opts.nav_cycle_seq = opts.nav_cycle_seq.wrapping_add(1);
-                    }
+                    bump_nav_cycle_seq(&bridge.options);
                 }
                 prev_cycle_nav = cycle_now;
 
@@ -1878,5 +1883,18 @@ mod tests {
         assert!(should_trigger_overlay_hotkey(true, true, false));
         assert!(!should_trigger_overlay_hotkey(true, true, true));
         assert!(!should_trigger_overlay_hotkey(true, false, true));
+    }
+
+    #[test]
+    fn bump_nav_cycle_seq_increments_and_wraps() {
+        let options = Mutex::new(crate::in_game_bridge::InGameRenderOptions::default());
+        assert_eq!(options.lock().unwrap().nav_cycle_seq, 0);
+
+        bump_nav_cycle_seq(&options);
+        assert_eq!(options.lock().unwrap().nav_cycle_seq, 1);
+
+        options.lock().unwrap().nav_cycle_seq = u32::MAX;
+        bump_nav_cycle_seq(&options);
+        assert_eq!(options.lock().unwrap().nav_cycle_seq, 0);
     }
 }
