@@ -1,13 +1,5 @@
-import React, { useState } from "react";
-import {
-  AlertTriangle,
-  Image as ImageIcon,
-  Maximize2,
-  Menu,
-  Minimize2,
-  X,
-} from "lucide-react";
-import { DtsSearchIcon } from "../components/shell/DtsIcons";
+import React, { useEffect, useState } from "react";
+import { AlertTriangle, Image as ImageIcon, X } from "lucide-react";
 import type {
   DesktopFeatureFlags,
   DispatchEventItem,
@@ -36,7 +28,7 @@ export const NavView: React.FC<NavViewProps> = ({
   isVisible = true,
   telemetry,
   featureFlags,
-  isFullScreenMap,
+  isFullScreenMap: _isFullScreenMap,
   hazardWarningText,
   activeOrder,
   upcomingEvent,
@@ -63,6 +55,44 @@ export const NavView: React.FC<NavViewProps> = ({
     upcomingEvent?.destination ||
     "";
 
+  // Unified command bridge from embedded DTS-G1D3 nav menu (eliminates duplicate floating toolbar)
+  useEffect(() => {
+    const onMsg = (ev: MessageEvent) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object" || msg.type !== "ENJOY_NAV_UI_COMMAND") {
+        return;
+      }
+      switch (msg.command) {
+        case "toggle_split_dispatch":
+          setSplitDispatchMode((v) => !v);
+          break;
+        case "open_parking":
+          if (featureFlags.feat_parking_image_push && parkingImageUrl) {
+            setShowParkingModal(true);
+          }
+          break;
+        case "toggle_fullscreen":
+          onRequestToggleFullScreen();
+          break;
+        case "open_dispatch":
+          onNavigate("dispatch");
+          break;
+        case "open_settings":
+          onNavigate("settings");
+          break;
+        default:
+          break;
+      }
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, [
+    featureFlags.feat_parking_image_push,
+    onNavigate,
+    onRequestToggleFullScreen,
+    parkingImageUrl,
+  ]);
+
   return (
     <div
       className={
@@ -72,7 +102,7 @@ export const NavView: React.FC<NavViewProps> = ({
       }
     >
       {hazardWarningText && (
-        <div className="absolute top-2 left-2 z-20 px-2.5 py-1 bg-red-600/95 text-white text-xs font-bold flex items-center gap-1.5 shadow animate-pulse">
+        <div className="absolute top-2 left-16 z-20 px-2.5 py-1 bg-red-600/95 text-white text-xs font-bold flex items-center gap-1.5 shadow animate-pulse">
           <AlertTriangle className="w-3.5 h-3.5" />
           {hazardWarningText}
         </div>
@@ -100,71 +130,21 @@ export const NavView: React.FC<NavViewProps> = ({
                 payload: {
                   orderTitle: activeOrder?.title || upcomingEvent?.title || null,
                   stops,
+                  hasParkingImage: Boolean(
+                    featureFlags.feat_parking_image_push && parkingImageUrl
+                  ),
                 },
               },
               "*"
             );
           }}
-          className={splitDispatchMode ? "w-[55%] h-full border-0 min-h-0" : "w-full flex-1 border-0 min-h-0"}
+          className={
+            splitDispatchMode
+              ? "w-[55%] h-full border-0 min-h-0"
+              : "w-full flex-1 border-0 min-h-0"
+          }
           title="ENJOYTRUCKERS Live Navigation"
         />
-
-        {/* Compact Top-Right Action Strip (avoids duplicating DtsNavShell bottom footer) */}
-        <div className="absolute top-1.5 right-28 z-20 flex items-center gap-1 select-none">
-          <button
-            type="button"
-            onClick={() => setSplitDispatchMode((v) => !v)}
-            className={`px-2 py-0.5 text-white text-[10px] font-bold rounded-[2px] border shadow ${
-              splitDispatchMode
-                ? "bg-[#0c6b73] border-[#49c5cf]"
-                : "bg-[#181e36]/90 border-[#4b618c] hover:bg-[#252d4f]"
-            }`}
-          >
-            指示書分割
-          </button>
-          {featureFlags.feat_parking_image_push && parkingImageUrl && (
-            <button
-              type="button"
-              onClick={() => setShowParkingModal(true)}
-              className="px-2 py-0.5 bg-[#4e4c73]/95 hover:bg-[#5c5a86] border border-[#8481b3] text-white text-[10px] font-bold flex items-center gap-1 rounded-[2px] shadow"
-            >
-              <ImageIcon className="w-3 h-3" />
-              駐車図
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onRequestToggleFullScreen}
-            className="p-1 bg-[#181e36]/90 hover:bg-[#252d4f] border border-[#4b618c] text-zinc-100 rounded-[2px] shadow"
-            title={
-              isFullScreenMap
-                ? "通常表示へ戻す (Numpad - 長押し)"
-                : "全画面表示 (Numpad + 長押し)"
-            }
-          >
-            {isFullScreenMap ? (
-              <Minimize2 className="w-3.5 h-3.5" />
-            ) : (
-              <Maximize2 className="w-3.5 h-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate("dispatch")}
-            className="p-1 bg-[#181e36]/90 hover:bg-[#252d4f] border border-[#4b618c] text-zinc-100 rounded-[2px] shadow"
-            title="目的地・運行指示書"
-          >
-            <DtsSearchIcon className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate("settings")}
-            className="p-1 bg-[#181e36]/90 hover:bg-[#252d4f] border border-[#4b618c] text-zinc-100 rounded-[2px] shadow"
-            title="ナビ・設定"
-          >
-            <Menu className="w-3.5 h-3.5" />
-          </button>
-        </div>
 
         {/* DTS-G1D3 運行指示書＋駐車場/観光地画像スプリット表示 (g1d3_img08.jpg) */}
         {splitDispatchMode && (

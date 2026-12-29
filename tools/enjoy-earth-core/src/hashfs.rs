@@ -1281,7 +1281,7 @@ impl VirtualFs {
             let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !fname.ends_with(".scs") {
+            if !fname.ends_with(".scs") && !fname.ends_with(".mp") {
                 continue;
             }
             let prio = match fname {

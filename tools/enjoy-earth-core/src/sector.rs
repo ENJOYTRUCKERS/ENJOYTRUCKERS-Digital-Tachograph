@@ -118,6 +118,7 @@ pub struct ParsedSector {
     pub areas: Vec<ParsedArea>,
     pub terrain_samples: Vec<[f32; 3]>,
     pub pois: Vec<ParsedPoi>,
+    pub ferry_ports: Vec<(String, [f32; 3])>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -843,6 +844,74 @@ fn infer_road_fallback(look: &str) -> (u8, u8, u8, f32, u8, u8) {
     (3, 1, if oneway { 0 } else { 1 }, 8.5, 60, flags)
 }
 
+fn format_road_shield_label(tok: &str) -> String {
+    let raw = tok.strip_prefix("road_").unwrap_or(tok);
+    // Match US/CA Interstate/US/State highway tokens: is5, is405, us101, az77, ca99
+    if let Some(rest) = raw.strip_prefix("is") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return format!("I-{rest}");
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("us") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return format!("US-{rest}");
+        }
+    }
+    // Check underscore-separated European shields: b_e40 -> E40, de_a1 -> A1, uk_a20 -> A20, ca_r1 -> CA-1
+    if let Some((prefix, suffix)) = raw.split_once('_') {
+        if prefix.len() <= 3 && !suffix.is_empty() {
+            if let Some(rnum) = suffix.strip_prefix('r') {
+                if !rnum.is_empty() && rnum.chars().all(|c| c.is_ascii_digit()) {
+                    return format!("{}-{rnum}", prefix.to_uppercase());
+                }
+            }
+            return suffix.to_uppercase();
+        }
+    }
+    // Generic US state route like az77 -> AZ-77
+    let split_pos = raw.find(|c: char| c.is_ascii_digit());
+    if let Some(pos) = split_pos {
+        if pos == 2 && raw[pos..].chars().all(|c| c.is_ascii_digit()) {
+            return format!("{}-{}", raw[..pos].to_uppercase(), &raw[pos..]);
+        }
+    }
+    raw.replace('_', " ").to_uppercase()
+}
+
+fn extract_localized_key_from_cutscene(chunk: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(chunk);
+    let start = s.find("@@")?;
+    let rest = &s[start + 2..];
+    let end = rest.find("@@")?;
+    let key = rest[..end].trim();
+    if !key.is_empty() && key.len() <= 64 {
+        Some(key.to_lowercase())
+    } else {
+        None
+    }
+}
+
+fn humanize_token(tok: &str) -> String {
+    tok.split('_')
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut cs = part.chars();
+            match cs.next() {
+                None => String::new(),
+                Some(c) => c.to_uppercase().collect::<String>() + cs.as_str(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_clean_token(tok: &str) -> bool {
+    (2..=12).contains(&tok.len())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Parses `.base` and optional `.aux` binary SCS sector files into copyright-clean 3D sector geometry.
 pub fn parse_sector_files(
     sx: i32,
@@ -1105,16 +1174,28 @@ pub fn parse_sector_files_with_ppd(
                 let node_uids: Vec<u64> = p_nodes.iter().map(|n| n.uid).collect();
                 let node_coords: Vec<[f32; 3]> = p_nodes.iter().map(|n| [n.x, n.y, n.z]).collect();
 
-                // Fallback POI if no spawn_points came from .ppd (or ferry/port prefab)
-                if !used_real_ppd || kind == 6 {
-                    let poi_spec = match kind {
-                        3 if !used_real_ppd => Some((3u8, "map/gas_ico", "Fuel Station", "ガソリンスタンド")),
-                        4 if !used_real_ppd => Some((2u8, "map/parking_ico", "Rest Area", "休憩所")),
-                        6 => Some((7u8, "map/port_overlay", "Ferry Port", "フェリー港")),
-                        7 if !used_real_ppd => Some((6u8, "map/garage_large_ico", "Garage", "ガレージ")),
-                        8 if !used_real_ppd => Some((5u8, "map/dealer_ico", "Truck Dealer", "ディーラー")),
-                        9 if !used_real_ppd => Some((4u8, "map/service_ico", "Service Shop", "修理工場")),
-                        _ => None,
+                // Fallback POI if no spawn_points came from .ppd (or toll/border_crossing prefab)
+                // NOTE: Real ferries/trains come exclusively from it=19 Ferry items & it=18 MapOverlay items
+                // (never from freight depot/rail prefabs whose names contain "port" or "train").
+                let pf_lc = format!("{tok} {desc}").to_lowercase();
+                let is_real_border_prefab = pf_lc.contains("/border_crossing/")
+                    || pf_lc.contains("/border_gate/")
+                    || pf_lc.contains("/customs/")
+                    || pf_lc.contains("border_crossing");
+                if !used_real_ppd || kind == 2 || is_real_border_prefab {
+                    let poi_spec = if kind == 2 {
+                        Some((12u8, "road/road_toll_ico", "Toll Gate", "料金所"))
+                    } else if is_real_border_prefab {
+                        Some((13u8, "road/road_border_ico", "Border Crossing", "国境検問所"))
+                    } else {
+                        match kind {
+                            3 if !used_real_ppd => Some((3u8, "map/gas_ico", "Fuel Station", "ガソリンスタンド")),
+                            4 if !used_real_ppd => Some((2u8, "map/parking_ico", "Rest Area", "休憩所")),
+                            7 if !used_real_ppd => Some((6u8, "map/garage_large_ico", "Garage", "ガレージ")),
+                            8 if !used_real_ppd => Some((5u8, "map/dealer_ico", "Truck Dealer", "ディーラー")),
+                            9 if !used_real_ppd => Some((4u8, "map/service_ico", "Service Shop", "修理工場")),
+                            _ => None,
+                        }
                     };
                     if let Some((pk, icon_key, en, ja)) = poi_spec {
                         let count_f = node_coords.len() as f32;
@@ -1146,31 +1227,44 @@ pub fn parse_sector_files_with_ppd(
                     curves,
                 });
             }
-            11 => {
-                // Ferry port item
-                if let Some((u, _)) = nlist.first() {
-                    if let Some(n) = base.nodes.get(u) {
-                        let tok = if chunk.len() >= 65 {
-                            read_u64_le(chunk, 57).map(decode_token).unwrap_or_default()
+            19 if chunk.len() >= 65 => {
+                // Real SCS Ferry / Train Shuttle item (verified in ETS2/ATS .base archives)
+                let Some(tok_raw) = read_u64_le(chunk, 57) else {
+                    continue;
+                };
+                let tok = decode_token(tok_raw);
+                let Some(fdef) = defs.ferries.get(&tok) else {
+                    continue;
+                };
+                let node = if chunk.len() >= 81 {
+                    read_u64_le(chunk, 73)
+                        .and_then(|u| base.nodes.get(&u))
+                        .or_else(|| nlist.first().and_then(|(u, _)| base.nodes.get(u)))
+                } else {
+                    nlist.first().and_then(|(u, _)| base.nodes.get(u))
+                };
+                if let Some(n) = node {
+                    let pos = [n.x, n.y, n.z];
+                    out.ferry_ports.push((tok.clone(), pos));
+                    let icon_key = if fdef.is_train {
+                        "road/road_train_ico"
+                    } else {
+                        "road/road_port_overlay"
+                    };
+                    out.pois.push(ParsedPoi {
+                        pos,
+                        kind: 7,
+                        flags: u8::from(fdef.is_train),
+                        name_en: fdef.name_en.clone(),
+                        name_ja: if fdef.name_ja.is_empty() {
+                            fdef.name_en.clone()
                         } else {
-                            String::new()
-                        };
-                        let name = if tok.is_empty() {
-                            "Ferry Port".to_string()
-                        } else {
-                            tok
-                        };
-                        out.pois.push(ParsedPoi {
-                            pos: [n.x, n.y, n.z],
-                            kind: 7,
-                            flags: 0,
-                            name_en: name.clone(),
-                            name_ja: defs.locale_ja.get(&name).cloned().unwrap_or(name),
-                            country: String::new(),
-                            icon_key: Some("map/port_overlay".to_string()),
-                            company_token: None,
-                        });
-                    }
+                            fdef.name_ja.clone()
+                        },
+                        country: String::new(),
+                        icon_key: Some(icon_key.to_string()),
+                        company_token: None,
+                    });
                 }
             }
             12 => {
@@ -1223,33 +1317,179 @@ pub fn parse_sector_files_with_ppd(
                     }
                 }
             }
-            19 if chunk.len() >= 81 => {
-                // MapOverlay item (e.g. highway road shields)
-                if let Some(tok_raw) = read_u64_le(chunk, 57) {
-                    let tok = decode_token(tok_raw);
-                    if !tok.is_empty()
-                        && (defs.overlay_road_shields.contains(&tok) || tok.starts_with("road_"))
+            18 if chunk.len() >= 65 => {
+                // Real SCS MapOverlay item (road number shields, special overlays, photo trophies)
+                let fl_lo = read_u32_le(chunk, 52).unwrap_or(0) & 0xFF;
+                let Some(tok_raw) = read_u64_le(chunk, 57) else {
+                    continue;
+                };
+                let tok = decode_token(tok_raw);
+                if tok.is_empty() || !is_clean_token(&tok) {
+                    continue;
+                }
+                let Some(n) = nlist.first().and_then(|(u, _)| base.nodes.get(u)) else {
+                    continue;
+                };
+                let pos = [n.x, n.y, n.z];
+                let special = match tok.as_str() {
+                    "port_overlay" | "road_port_overlay" => {
+                        Some((7u8, "road/road_port_overlay", "Ferry Port", "フェリー港"))
+                    }
+                    "train_ico" | "road_train_ico" => {
+                        Some((7u8, "road/road_train_ico", "Train Shuttle", "列車シャトル"))
+                    }
+                    "toll_ico" | "road_toll_ico" => {
+                        Some((12u8, "road/road_toll_ico", "Toll Gate", "料金所"))
+                    }
+                    "border_ico" | "road_border_ico" => {
+                        Some((13u8, "road/road_border_ico", "Border Crossing", "国境検問所"))
+                    }
+                    "agri_check" | "road_agri_check" => {
+                        Some((13u8, "road/road_agri_check", "Inspection Station", "検疫所"))
+                    }
+                    "weigh_ico" | "road_weigh_ico" => {
+                        Some((10u8, "road/road_weigh_ico", "Weigh Station", "計量所"))
+                    }
+                    _ => None,
+                };
+                if let Some((pk, icon_key, en, ja)) = special {
+                    out.pois.push(ParsedPoi {
+                        pos,
+                        kind: pk,
+                        flags: 0,
+                        name_en: en.to_string(),
+                        name_ja: ja.to_string(),
+                        country: String::new(),
+                        icon_key: Some(icon_key.to_string()),
+                        company_token: None,
+                    });
+                } else if fl_lo == 0 {
+                    let with_prefix = if tok.starts_with("road_") {
+                        tok.clone()
+                    } else {
+                        format!("road_{tok}")
+                    };
+                    if defs.overlay_road_shields.contains(&tok)
+                        || defs.overlay_road_shields.contains(&with_prefix)
                     {
-                        if let Some((u, _)) = nlist.first() {
-                            if let Some(n) = base.nodes.get(u) {
-                                let shield_name = tok.strip_prefix("road_").unwrap_or(&tok).to_uppercase();
-                                let icon_tok = if tok.starts_with("road_") {
-                                    tok.clone()
-                                } else {
-                                    format!("road_{tok}")
-                                };
+                        let shield_label = format_road_shield_label(&tok);
+                        out.pois.push(ParsedPoi {
+                            pos,
+                            kind: 9, // road number shield
+                            flags: 0,
+                            name_en: shield_label.clone(),
+                            name_ja: shield_label,
+                            country: String::new(),
+                            icon_key: Some(format!("road/{with_prefix}")),
+                            company_token: None,
+                        });
+                    }
+                } else if fl_lo == 0x04 {
+                    let en = defs
+                        .locale_ja
+                        .get(&tok)
+                        .cloned()
+                        .unwrap_or_else(|| humanize_token(&tok));
+                    let ja = defs
+                        .locale_ja
+                        .get(&tok)
+                        .cloned()
+                        .unwrap_or_else(|| en.clone());
+                    out.pois.push(ParsedPoi {
+                        pos,
+                        kind: 15, // photo trophy / sight
+                        flags: 0,
+                        name_en: en,
+                        name_ja: ja,
+                        country: String::new(),
+                        icon_key: Some("map/photo_sight_not_captured".to_string()),
+                        company_token: None,
+                    });
+                }
+            }
+            34 if chunk.len() >= 73 => {
+                // Real SCS Trigger item (parking, weigh station, toll gate, border/inspection)
+                let pts: Vec<[f32; 3]> = nlist
+                    .iter()
+                    .filter_map(|(u, _)| base.nodes.get(u))
+                    .map(|n| [n.x, n.y, n.z])
+                    .collect();
+                if pts.is_empty() {
+                    continue;
+                }
+                let cnt = pts.len() as f32;
+                let avg = [
+                    pts.iter().map(|p| p[0]).sum::<f32>() / cnt,
+                    pts.iter().map(|p| p[1]).sum::<f32>() / cnt,
+                    pts.iter().map(|p| p[2]).sum::<f32>() / cnt,
+                ];
+                let mut seen_kinds: HashSet<u8> = HashSet::new();
+                let limit = chunk.len().saturating_sub(8);
+                let mut off = 57usize;
+                while off <= limit {
+                    if let Some(tok_raw) = read_u64_le(chunk, off) {
+                        let tok = decode_token(tok_raw);
+                        let spec = if tok == "hud_parking" {
+                            Some((2u8, "map/parking_ico", "Rest Area", "休憩所"))
+                        } else if tok == "weigh" || tok == "weight_check" {
+                            Some((10u8, "map/weigh_station_ico", "Weigh Station", "計量所"))
+                        } else if tok == "toll_start"
+                            || tok == "toll_end"
+                            || tok == "toll_onetime"
+                            || tok.starts_with("toll_")
+                        {
+                            Some((12u8, "road/road_toll_ico", "Toll Gate", "料金所"))
+                        } else if tok == "agri_check" {
+                            Some((13u8, "road/road_agri_check", "Inspection Station", "検疫所"))
+                        } else if tok == "border" || tok == "customs" {
+                            Some((13u8, "road/road_border_ico", "Border Crossing", "国境検問所"))
+                        } else {
+                            None
+                        };
+                        if let Some((pk, icon_key, en, ja)) = spec {
+                            if seen_kinds.insert(pk) {
                                 out.pois.push(ParsedPoi {
-                                    pos: [n.x, n.y, n.z],
-                                    kind: 9, // road shield
+                                    pos: avg,
+                                    kind: pk,
                                     flags: 0,
-                                    name_en: shield_name.clone(),
-                                    name_ja: shield_name,
+                                    name_en: en.to_string(),
+                                    name_ja: ja.to_string(),
                                     country: String::new(),
-                                    icon_key: Some(format!("road/{icon_tok}")),
+                                    icon_key: Some(icon_key.to_string()),
                                     company_token: None,
                                 });
                             }
                         }
+                    }
+                    off += 4;
+                }
+            }
+            46 if chunk.len() >= 65 => {
+                // Real SCS Cutscene item: keep ONLY viewpoints (`viewpoint_cutscene.sii`)
+                const VP_SIG: &[u8] = b"viewpoint_cutscene";
+                if chunk.windows(VP_SIG.len()).any(|w| w == VP_SIG) {
+                    if let Some(n) = nlist.first().and_then(|(u, _)| base.nodes.get(u)) {
+                        let loc_key = extract_localized_key_from_cutscene(chunk);
+                        let (name_en, name_ja) = if let Some(ref k) = loc_key {
+                            let ja = defs
+                                .locale_ja
+                                .get(k)
+                                .cloned()
+                                .unwrap_or_else(|| humanize_token(k));
+                            (humanize_token(k), ja)
+                        } else {
+                            ("Viewpoint".to_string(), "展望台".to_string())
+                        };
+                        out.pois.push(ParsedPoi {
+                            pos: [n.x, n.y, n.z],
+                            kind: 14, // viewpoint
+                            flags: 0,
+                            name_en,
+                            name_ja,
+                            country: String::new(),
+                            icon_key: Some("map/viewpoint".to_string()),
+                            company_token: None,
+                        });
                     }
                 }
             }

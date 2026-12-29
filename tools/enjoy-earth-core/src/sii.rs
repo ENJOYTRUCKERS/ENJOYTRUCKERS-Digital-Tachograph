@@ -35,6 +35,25 @@ pub struct CityDef {
 pub struct CompanyDef {
     pub token: String,
     pub name: String,
+    pub trailer_look: Option<String>,
+    pub sort_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FerryDef {
+    pub token: String,
+    pub name_en: String,
+    pub name_ja: String,
+    pub is_train: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FerryConnectionDef {
+    pub from: String,
+    pub to: String,
+    pub distance_km: u32,
+    pub time_min: u32,
+    pub positions: Vec<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +75,8 @@ pub struct SiiDefs {
     pub building_schemes: HashMap<String, String>,
     pub cities: HashMap<String, CityDef>,
     pub companies: HashMap<String, CompanyDef>,
+    pub ferries: HashMap<String, FerryDef>,
+    pub ferry_connections: Vec<FerryConnectionDef>,
     pub overlay_road_shields: HashSet<String>,
     pub map_data: Option<MapDataDef>,
     pub locale_ja: HashMap<String, String>,
@@ -266,6 +287,34 @@ impl SiiDefs {
             defs.parse_companies(&text);
         }
 
+        // 3c. def/ferry/*.sui + def/ferry.sii + def/ferry/connection/*.sii
+        if let Ok(entries) = vfs.list_dir("def/ferry") {
+            for e in entries {
+                if !e.is_dir && (e.name.ends_with(".sui") || e.name.ends_with(".sii")) {
+                    let path = format!("def/ferry/{}", e.name);
+                    if let Ok(bytes) = vfs.read_file(&path) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        defs.parse_ferries(&text);
+                    }
+                }
+            }
+        }
+        if let Ok(bytes) = vfs.read_file("def/ferry.sii") {
+            let text = String::from_utf8_lossy(&bytes);
+            defs.parse_ferries(&text);
+        }
+        if let Ok(entries) = vfs.list_dir("def/ferry/connection") {
+            for e in entries {
+                if !e.is_dir && (e.name.ends_with(".sii") || e.name.ends_with(".sui")) {
+                    let path = format!("def/ferry/connection/{}", e.name);
+                    if let Ok(bytes) = vfs.read_file(&path) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        defs.parse_ferry_connections(&text);
+                    }
+                }
+            }
+        }
+
         // 4. def/country/*.sui + def/country.sii
         if let Ok(entries) = vfs.list_dir("def/country") {
             for e in entries {
@@ -299,6 +348,28 @@ impl SiiDefs {
                 city.name_ja = ja.clone();
             } else {
                 city.name_ja = city.name_en.clone();
+            }
+        }
+
+        // Resolve Japanese ferry names using locale_ja
+        for ferry in defs.ferries.values_mut() {
+            let lookup = ferry.name_ja.trim_matches('@').to_lowercase();
+            let tok_lc = ferry.token.to_lowercase();
+            let en_lc = ferry.name_en.to_lowercase();
+            if !lookup.is_empty() {
+                if let Some(ja) = locale_snapshot.get(&lookup) {
+                    ferry.name_ja = ja.clone();
+                } else if ferry.name_ja.contains('@') {
+                    ferry.name_ja = locale_snapshot
+                        .get(&tok_lc)
+                        .or_else(|| locale_snapshot.get(&en_lc))
+                        .cloned()
+                        .unwrap_or_else(|| ferry.name_en.clone());
+                }
+            } else if let Some(ja) = locale_snapshot.get(&tok_lc).or_else(|| locale_snapshot.get(&en_lc)) {
+                ferry.name_ja = ja.clone();
+            } else {
+                ferry.name_ja = ferry.name_en.clone();
             }
         }
 
@@ -633,6 +704,8 @@ impl SiiDefs {
     pub fn parse_companies(&mut self, text: &str) {
         let mut cur_tok: Option<String> = None;
         let mut comp_name = String::new();
+        let mut trailer_look: Option<String> = None;
+        let mut sort_name: Option<String> = None;
         for raw_line in text.lines() {
             let t = strip_comment(raw_line);
             if t.is_empty() {
@@ -641,6 +714,8 @@ impl SiiDefs {
             if t.starts_with("company_permanent") && t.contains("company.permanent.") {
                 cur_tok = parse_unit_token(t, "company.permanent.");
                 comp_name.clear();
+                trailer_look = None;
+                sort_name = None;
                 continue;
             }
             if cur_tok.is_some() {
@@ -652,6 +727,8 @@ impl SiiDefs {
                                 CompanyDef {
                                     token: tok,
                                     name: comp_name.clone(),
+                                    trailer_look: trailer_look.take(),
+                                    sort_name: sort_name.take(),
                                 },
                             );
                         }
@@ -659,6 +736,141 @@ impl SiiDefs {
                 } else if t.starts_with("name:") {
                     if let Some(v) = extract_quoted(t) {
                         comp_name = v;
+                    }
+                } else if t.starts_with("trailer_look:") {
+                    if let Some(v) = extract_after_colon(t) {
+                        let clean = v.trim_matches('"').trim().to_lowercase();
+                        if !clean.is_empty() {
+                            trailer_look = Some(clean);
+                        }
+                    }
+                } else if t.starts_with("sort_name:") {
+                    if let Some(v) = extract_quoted(t) {
+                        let clean = v.trim().to_lowercase();
+                        if !clean.is_empty() {
+                            sort_name = Some(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_ferries(&mut self, text: &str) {
+        let mut cur_tok: Option<String> = None;
+        let mut name_en = String::new();
+        let mut name_loc = String::new();
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("ferry_data") && t.contains("ferry.") {
+                cur_tok = parse_unit_token(t, "ferry.");
+                name_en.clear();
+                name_loc.clear();
+                continue;
+            }
+            if cur_tok.is_some() {
+                if t.starts_with('}') {
+                    if let Some(tok) = cur_tok.take() {
+                        let en = if !name_en.is_empty() {
+                            name_en.clone()
+                        } else {
+                            tok.clone()
+                        };
+                        let en_lc = en.to_lowercase();
+                        let is_train = tok.contains("train")
+                            || tok == "calais_t"
+                            || tok == "folkestone"
+                            || tok == "channel"
+                            || en_lc.contains("train")
+                            || en_lc.contains("shuttle")
+                            || en_lc.contains("eurotunnel");
+                        self.ferries.insert(
+                            tok.clone(),
+                            FerryDef {
+                                token: tok,
+                                name_en: en,
+                                name_ja: name_loc.clone(),
+                                is_train,
+                            },
+                        );
+                    }
+                } else if t.starts_with("ferry_name_localized:") {
+                    if let Some(v) = extract_quoted(t) {
+                        name_loc = v;
+                    }
+                } else if t.starts_with("ferry_name:") {
+                    if let Some(v) = extract_quoted(t) {
+                        name_en = v;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_ferry_connections(&mut self, text: &str) {
+        let mut cur_pair: Option<(String, String)> = None;
+        let mut distance_km = 0u32;
+        let mut time_min = 0u32;
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("ferry_connection") && t.contains("conn.") {
+                if let Some(idx) = t.find("conn.") {
+                    let rest = &t[idx + 5..];
+                    let spec = rest
+                        .split(|c: char| c.is_whitespace() || c == '{' || c == ':')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let mut parts = spec.splitn(2, '.');
+                    if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                        let fa = a.trim().to_lowercase();
+                        let fb = b.trim().to_lowercase();
+                        if !fa.is_empty() && !fb.is_empty() {
+                            cur_pair = Some((fa, fb));
+                            distance_km = 0;
+                            time_min = 0;
+                            positions.clear();
+                        }
+                    }
+                }
+                continue;
+            }
+            if cur_pair.is_some() {
+                if t.starts_with('}') {
+                    if let Some((from, to)) = cur_pair.take() {
+                        self.ferry_connections.push(FerryConnectionDef {
+                            from,
+                            to,
+                            distance_km,
+                            time_min,
+                            positions: std::mem::take(&mut positions),
+                        });
+                    }
+                } else if t.starts_with("distance:") {
+                    if let Some(v) = parse_f32_prop(t) {
+                        distance_km = v.max(0.0).round() as u32;
+                    }
+                } else if t.starts_with("time:") {
+                    if let Some(v) = parse_f32_prop(t) {
+                        time_min = v.max(0.0).round() as u32;
+                    }
+                } else if t.starts_with("connection_positions[") {
+                    if let (Some(open), Some(close)) = (t.find('('), t.find(')')) {
+                        let inner = &t[open + 1..close];
+                        let coords: Vec<f32> = inner
+                            .split(',')
+                            .filter_map(|p| p.trim().parse::<f32>().ok())
+                            .collect();
+                        if coords.len() == 3 {
+                            positions.push([coords[0], coords[1], coords[2]]);
+                        }
                     }
                 }
             }

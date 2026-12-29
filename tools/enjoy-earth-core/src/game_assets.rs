@@ -323,9 +323,79 @@ pub fn extract_pre_assets(
     Ok(land_mask)
 }
 
-/// Extracts real game UI icons, company logos, road shields, and writes `assets/map-pois.json`.
+fn resolve_company_icon_key(
+    vfs: &VirtualFs,
+    defs: &SiiDefs,
+    tok: &str,
+) -> Option<(String, RgbaImage)> {
+    let mut candidates: Vec<String> = Vec::with_capacity(6);
+    candidates.push(tok.to_string());
+    if let Some(cdef) = defs.companies.get(tok) {
+        if let Some(tl) = &cdef.trailer_look {
+            if !tl.is_empty() {
+                candidates.push(tl.clone());
+            }
+        }
+        if let Some(sn) = &cdef.sort_name {
+            let compact: String = sn
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let underscored = sn.replace([' ', '-'], "_");
+            if !compact.is_empty() {
+                candidates.push(compact);
+            }
+            if !underscored.is_empty() {
+                candidates.push(underscored);
+            }
+        }
+        let nm = cdef.name.to_lowercase();
+        let nm_compact: String = nm
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let nm_under = nm
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect::<String>()
+            .split('_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("_");
+        let nm_first = nm_under.split('_').next().unwrap_or("").to_string();
+        if !nm_compact.is_empty() {
+            candidates.push(nm_compact);
+        }
+        if !nm_under.is_empty() {
+            candidates.push(nm_under);
+        }
+        if nm_first.len() >= 3 {
+            candidates.push(nm_first);
+        }
+    }
+    if let Some((prefix, _)) = tok.split_once('_') {
+        if prefix.len() >= 3 {
+            candidates.push(prefix.to_string());
+        }
+    }
+    let mut seen = HashSet::new();
+    for cand in candidates {
+        if !seen.insert(cand.clone()) {
+            continue;
+        }
+        let p = format!("material/ui/company/small/{cand}.tobj");
+        if let Some(img) = read_decoded_image(vfs, &p) {
+            return Some((cand, img));
+        }
+    }
+    None
+}
+
+/// Extracts ALL real game UI map icons, company logos (with trailer_look / sort_name resolution),
+/// road shields + special road overlays, and writes `assets/map-pois.json` with verified icon keys.
 pub fn extract_post_assets(
     vfs: &VirtualFs,
+    defs: &SiiDefs,
     pois: &[ParsedPoi],
     out_dir: &Path,
 ) -> Result<(), CoreError> {
@@ -338,22 +408,61 @@ pub fn extract_post_assets(
 
     let mut manifest_icons: BTreeMap<String, IconEntryMeta> = BTreeMap::new();
 
-    // 1. Map facility icons from material/ui/map/*_ico.tobj + overlays
+    // 1. ALL map icons from material/ui/map/*.tobj (excluding UI chrome / bg tiles)
+    const EXCLUDE_MAP_STEMS: &[&str] = &[
+        "map",
+        "map0",
+        "map1",
+        "map2",
+        "map3",
+        "map_info",
+        "map_legend",
+        "map_overlay_zoom",
+        "road",
+        "gps_hint",
+        "gps_hint_disabled",
+        "city_destination_hint",
+        "city_source_hint",
+        "pan_both",
+        "pan_hint",
+        "zoom_in_n",
+        "zoom_in_s",
+        "zoom_out_n",
+        "zoom_out_s",
+    ];
+    let excluded: HashSet<&str> = EXCLUDE_MAP_STEMS.iter().copied().collect();
     let mut map_icon_stems: HashSet<String> = [
         "gas_ico",
+        "gas_small_ico",
         "service_ico",
         "dealer_ico",
         "garage_large_ico",
+        "garage_small_ico",
+        "garage_tiny_ico",
+        "garage_owned_ico",
         "garage_free_ico",
         "parking_ico",
-        "port_overlay",
+        "parking_small_ico",
         "recruitment_ico",
         "bus_ico",
-        "toll_ico",
-        "weigh_ico",
-        "viewpoint_ico",
-        "photo_ico",
-        "city_names_ico",
+        "bus_stop_ico",
+        "weigh_station_ico",
+        "portal_ico",
+        "road_border_ico",
+        "road_numbers_ico",
+        "viewpoint",
+        "viewpoint_unseen",
+        "photo_sight_captured",
+        "photo_sight_not_captured",
+        "player",
+        "player_truck",
+        "player_bus",
+        "player_car",
+        "truck_ico",
+        "trailer_ico",
+        "car_ico",
+        "unknown_ico",
+        "roll_arrow",
     ]
     .into_iter()
     .map(String::from)
@@ -363,7 +472,7 @@ pub fn extract_post_assets(
         for e in entries {
             if !e.is_dir && e.name.ends_with(".tobj") {
                 if let Some(stem) = e.name.strip_suffix(".tobj") {
-                    if stem.ends_with("_ico") || stem.contains("port") {
+                    if !excluded.contains(stem) {
                         map_icon_stems.insert(stem.to_string());
                     }
                 }
@@ -388,35 +497,49 @@ pub fn extract_post_assets(
         }
     }
 
-    // 2. Company small logos referenced in POIs
+    // 2. Company small logos referenced in POIs (resolved via token / trailer_look / sort_name)
     let comp_tokens: HashSet<String> = pois
         .iter()
         .filter_map(|p| p.company_token.clone())
         .collect();
+    let mut resolved_company_keys: BTreeMap<String, String> = BTreeMap::new();
     for tok in comp_tokens {
-        let tobj_path = format!("material/ui/company/small/{tok}.tobj");
-        if let Some(img) = read_decoded_image(vfs, &tobj_path) {
-            let webp = encode_rgba_to_webp(&img)?;
-            let rel = format!("assets/icons/company/{tok}.webp");
-            fs::write(out_dir.join(&rel), webp)?;
-            manifest_icons.insert(
-                format!("company/{tok}"),
-                IconEntryMeta {
-                    path: rel,
-                    width: img.width(),
-                    height: img.height(),
-                },
-            );
+        if let Some((actual_stem, img)) = resolve_company_icon_key(vfs, defs, &tok) {
+            let key = format!("company/{actual_stem}");
+            if !manifest_icons.contains_key(&key) {
+                let webp = encode_rgba_to_webp(&img)?;
+                let rel = format!("assets/icons/company/{actual_stem}.webp");
+                fs::write(out_dir.join(&rel), webp)?;
+                manifest_icons.insert(
+                    key.clone(),
+                    IconEntryMeta {
+                        path: rel,
+                        width: img.width(),
+                        height: img.height(),
+                    },
+                );
+            }
+            resolved_company_keys.insert(tok, key);
         }
     }
 
-    // 3. Road shields referenced in POIs
-    let road_keys: HashSet<String> = pois
+    // 3. Road shields referenced in POIs + mandatory special road overlay icons
+    let mut road_keys: HashSet<String> = pois
         .iter()
         .filter_map(|p| p.icon_key.as_ref())
         .filter(|k| k.starts_with("road/"))
         .map(|k| k.trim_start_matches("road/").to_string())
         .collect();
+    for special in [
+        "road_port_overlay",
+        "road_train_ico",
+        "road_toll_ico",
+        "road_border_ico",
+        "road_weigh_ico",
+        "road_agri_check",
+    ] {
+        road_keys.insert(special.to_string());
+    }
     for rk in road_keys {
         let tobj_path = format!("material/ui/map/road/{rk}.tobj");
         if let Some(img) = read_decoded_image(vfs, &tobj_path) {
@@ -435,7 +558,7 @@ pub fn extract_post_assets(
     }
 
     let manifest = IconsManifest {
-        icons: manifest_icons,
+        icons: manifest_icons.clone(),
     };
     fs::write(
         out_dir.join("assets/icons/manifest.json"),
@@ -443,20 +566,48 @@ pub fn extract_post_assets(
             .map_err(|e| CoreError::Protocol(format!("serialize icons manifest: {e}")))?,
     )?;
 
-    // 4. Write full rich POIs JSON
+    // 4. Write full rich POIs JSON with verified icon keys (zero broken sprite refs)
     let rich_pois: Vec<RichPoiJsonEntry> = pois
         .iter()
-        .map(|p| RichPoiJsonEntry {
-            x: p.pos[0],
-            y_alt: p.pos[1],
-            z: p.pos[2],
-            kind: p.kind,
-            flags: p.flags,
-            name_en: p.name_en.clone(),
-            name_ja: p.name_ja.clone(),
-            country: p.country.clone(),
-            icon_key: p.icon_key.clone(),
-            company_token: p.company_token.clone(),
+        .map(|p| {
+            let resolved_icon = if let Some(ct) = &p.company_token {
+                resolved_company_keys
+                    .get(ct)
+                    .cloned()
+                    .or_else(|| p.icon_key.clone().filter(|k| manifest_icons.contains_key(k)))
+            } else if let Some(k) = &p.icon_key {
+                if manifest_icons.contains_key(k) {
+                    Some(k.clone())
+                } else if k == "road/road_weigh_ico" && manifest_icons.contains_key("map/weigh_station_ico") {
+                    Some("map/weigh_station_ico".to_string())
+                } else if k == "map/weigh_station_ico" && manifest_icons.contains_key("road/road_weigh_ico") {
+                    Some("road/road_weigh_ico".to_string())
+                } else if k == "road/road_border_ico" && manifest_icons.contains_key("map/road_border_ico") {
+                    Some("map/road_border_ico".to_string())
+                } else if k == "map/road_border_ico" && manifest_icons.contains_key("road/road_border_ico") {
+                    Some("road/road_border_ico".to_string())
+                } else if k == "road/road_port_overlay" && manifest_icons.contains_key("map/port_overlay") {
+                    Some("map/port_overlay".to_string())
+                } else if k == "map/photo_sight_not_captured" && manifest_icons.contains_key("map/photo_sight_captured") {
+                    Some("map/photo_sight_captured".to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            RichPoiJsonEntry {
+                x: p.pos[0],
+                y_alt: p.pos[1],
+                z: p.pos[2],
+                kind: p.kind,
+                flags: p.flags,
+                name_en: p.name_en.clone(),
+                name_ja: p.name_ja.clone(),
+                country: p.country.clone(),
+                icon_key: resolved_icon,
+                company_token: p.company_token.clone(),
+            }
         })
         .collect();
     fs::write(

@@ -291,7 +291,7 @@ char desktop_ip[64] = "127.0.0.1";
 int desktop_port = 3001;
 char portal_host[128] = "portal.truckers.jp";
 int portal_port = 443;
-char game_id[32] = "unknown";
+char game_id[32] = "";
 bool in_game_dx11_enabled = true;
 #ifdef _WIN32
 char ini_file_path[MAX_PATH] = {};
@@ -391,6 +391,7 @@ bool IsOffroadSubstance(const std::string& name) {
 }
 
 void RecomputeWheelOffroadLocked() {
+    std::lock_guard<std::mutex> lock(state_mutex);
     bool offroad = false;
     for (size_t i = 0; i < kTrackedWheels; ++i) {
         if (!current_state.wheel_on_ground[i]) continue;

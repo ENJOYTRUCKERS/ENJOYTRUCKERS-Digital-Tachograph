@@ -35,6 +35,8 @@ pub struct EarthMacroConfig {
     pub elevation_src: Option<PathBuf>,
     pub clouds_src: Option<PathBuf>,
     pub boundaries_geojson: Option<PathBuf>,
+    #[serde(default)]
+    pub strict_real_data: bool,
 }
 
 impl Default for EarthMacroConfig {
@@ -49,6 +51,7 @@ impl Default for EarthMacroConfig {
             elevation_src: None,
             clouds_src: None,
             boundaries_geojson: None,
+            strict_real_data: false,
         }
     }
 }
@@ -983,6 +986,11 @@ fn extract_geojson_geometry(
     let Some(gtype) = geom.get("type").and_then(Value::as_str) else {
         return;
     };
+    let enjoy_kind = props
+        .and_then(|p| p.get("_enjoy_kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let poly_kind: u8 = if enjoy_kind == "lake" { 5 } else { 4 };
     match gtype {
         "Polygon" => {
             if let Some(rings) = geom.get("coordinates").and_then(Value::as_array) {
@@ -990,7 +998,7 @@ fn extract_geojson_geometry(
                     let pts = decimate_ring_2d(&parse_coord_seq(outer), 4096);
                     if pts.len() >= 3 {
                         polys.push(E2dPoly {
-                            kind: 4, // land_coast
+                            kind: poly_kind,
                             points: pts,
                         });
                     }
@@ -1005,7 +1013,7 @@ fn extract_geojson_geometry(
                             let pts = decimate_ring_2d(&parse_coord_seq(outer), 4096);
                             if pts.len() >= 3 {
                                 polys.push(E2dPoly {
-                                    kind: 4,
+                                    kind: poly_kind,
                                     points: pts,
                                 });
                             }
@@ -1103,7 +1111,7 @@ fn extract_geojson_geometry(
     }
 }
 
-fn load_boundaries(geojson_path: Option<&Path>) -> Result<BoundaryData, CoreError> {
+fn load_boundaries(geojson_path: Option<&Path>, strict_real_data: bool) -> Result<BoundaryData, CoreError> {
     let mut polys: Vec<E2dPoly> = Vec::new();
     let mut borders: Vec<E2dRoad> = Vec::new();
     let mut labels: Vec<E2dLabel> = Vec::new();
@@ -1161,12 +1169,22 @@ fn load_boundaries(geojson_path: Option<&Path>) -> Result<BoundaryData, CoreErro
     }
 
     if polys.is_empty() {
+        if strict_real_data {
+            return Err(CoreError::InvalidInput(
+                "strict_real_data enabled: missing real Natural Earth land polygons in boundaries GeoJSON".into(),
+            ));
+        }
         polys = builtin_land_polygons()
             .into_iter()
             .map(|points| E2dPoly { kind: 4, points })
             .collect();
     }
     if borders.is_empty() {
+        if strict_real_data {
+            return Err(CoreError::InvalidInput(
+                "strict_real_data enabled: missing real Natural Earth border lines in boundaries GeoJSON".into(),
+            ));
+        }
         borders = builtin_border_polylines()
             .into_iter()
             .map(|points| E2dRoad {
@@ -1897,7 +1915,7 @@ where
         total: 1,
         message: "Building global coastlines, borders, and world labels (boundaries.e2d)".to_string(),
     });
-    let boundary_data = load_boundaries(cfg.boundaries_geojson.as_deref())?;
+    let boundary_data = load_boundaries(cfg.boundaries_geojson.as_deref(), cfg.strict_real_data)?;
     let e2d_tile = E2dTile {
         version: 1,
         zoom: 0,

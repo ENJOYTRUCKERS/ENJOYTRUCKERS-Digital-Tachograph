@@ -18,7 +18,15 @@ use crate::city_extractor::read_build_id;
 use crate::plugin_manager::{collect_steamapps_dirs, find_installed_game_dirs};
 use crate::telemetry::{now_unix_secs, PORTAL_BASE_URL};
 
-const EXTRACTABLE_DATASETS: [&str; 3] = ["ets2", "ats", "sakurajimap"];
+const EXTRACTABLE_DATASETS: [&str; 7] = [
+    "ets2",
+    "ats",
+    "ets2_tmp",
+    "ats_tmp",
+    "ets2_promods",
+    "ats_promods",
+    "sakurajimap",
+];
 const TRUSTED_PORTAL_HOSTS: [&str; 2] = ["portal.truckers.jp", "test.truckers.jp"];
 const LAN_SYNC_CONCURRENCY: usize = 8;
 pub const GRANT_REFRESH_LEEWAY_SECS: u64 = 300;
@@ -433,7 +441,7 @@ pub fn validate_dataset_allowed(
     let normalized = dataset.trim().to_ascii_lowercase();
     if !EXTRACTABLE_DATASETS.contains(&normalized.as_str()) {
         return Err(format!(
-            "未対応のデータセット '{}' です（ets2 / ats / sakurajimap のみ指定可能です）。",
+            "未対応のデータセット '{}' です（ets2 / ats / ets2_tmp / ats_tmp / ets2_promods / ats_promods / sakurajimap のみ指定可能です）。",
             dataset.trim()
         ));
     }

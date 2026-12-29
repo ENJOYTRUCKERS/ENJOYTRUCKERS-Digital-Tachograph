@@ -14,8 +14,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ejc_writer::decode_e2d;
-use crate::{game_to_lng_lat, CoreError};
+use crate::ejc_writer::{decode_e2d, decode_ejc};
+use crate::{base_game_of, game_to_lng_lat, lng_lat_to_game, CoreError};
+use image::{ImageBuffer, Rgb};
 
 const MVT_EXTENT: i32 = 4096;
 const MVT_BUFFER: i32 = 64;
@@ -46,6 +47,14 @@ pub struct PmtilesBuildSummary {
     pub polys_loaded: usize,
     pub pois_loaded: usize,
     pub boundaries_loaded: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawFerryConnection {
+    #[serde(default)]
+    is_train: bool,
+    points: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -667,7 +676,7 @@ fn load_dataset_vectors(
     }
     e2d_files.sort();
 
-    let ds = cfg.dataset.as_str();
+    let ds = base_game_of(&cfg.dataset);
     let parsed_tiles: Vec<(Vec<GeoRoad>, Vec<GeoPoly>)> = e2d_files
         .par_iter()
         .filter_map(|path| {
@@ -735,6 +744,39 @@ fn load_dataset_vectors(
             roads.push(r);
         }
         polys.extend(ps);
+    }
+
+    // Load real ferry / train shuttle routes directly in WGS84 (avoids E2D tile clamping)
+    let ferry_path = cfg.dataset_dir.join("assets").join("ferry-connections.json");
+    if ferry_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&ferry_path) {
+            if let Ok(conns) = serde_json::from_str::<Vec<RawFerryConnection>>(&raw) {
+                for fc in conns {
+                    if fc.points.len() < 2 {
+                        continue;
+                    }
+                    let pts: Vec<[f32; 2]> = fc
+                        .points
+                        .iter()
+                        .map(|p| {
+                            let (lng, lat) = game_to_lng_lat(p[0], p[1], ds);
+                            [lng as f32, lat as f32]
+                        })
+                        .filter(|p| p[0].is_finite() && p[1].is_finite())
+                        .collect();
+                    if pts.len() >= 2 {
+                        let bbox = bbox_of(&pts);
+                        roads.push(GeoRoad {
+                            road_class: 7, // ferry / train shuttle
+                            flags: u8::from(fc.is_train),
+                            width_dm: 20,
+                            pts,
+                            bbox,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // Load POIs (prefer assets/map-pois.json for iconKey, fallback to nav/places.json)
@@ -973,9 +1015,9 @@ fn encode_tile_mvt(
     let mut r_layer = MvtLayerBuilder::new("roads");
     for rd in roads {
         let keep = if z <= 4 {
-            rd.road_class <= 1 || rd.road_class == 6
+            rd.road_class <= 1 || rd.road_class == 6 || rd.road_class == 7
         } else if z <= 7 {
-            rd.road_class <= 2 || rd.road_class == 6
+            rd.road_class <= 2 || rd.road_class == 6 || rd.road_class == 7
         } else {
             true
         };
@@ -997,16 +1039,26 @@ fn encode_tile_mvt(
     }
 
     let mut p_layer = MvtLayerBuilder::new("pois");
+    let mut seen_low_zoom_shields: std::collections::HashSet<(String, i32, i32)> =
+        std::collections::HashSet::new();
     for poi in pois {
         let keep = if z <= 4 {
             poi.kind == 0
-        } else if z <= 7 {
-            poi.kind == 0 || poi.kind == 7
+        } else if z <= 6 {
+            matches!(poi.kind, 0 | 7 | 9 | 13)
+        } else if z == 7 {
+            matches!(poi.kind, 0 | 7 | 9 | 13 | 14 | 15)
         } else {
             true
         };
         if !keep {
             continue;
+        }
+        if z <= 6 && poi.kind == 9 && !poi.icon.is_empty() {
+            let cell = ((poi.scs_x / 20_000.0).floor() as i32, (poi.scs_z / 20_000.0).floor() as i32);
+            if !seen_low_zoom_shields.insert((poi.icon.clone(), cell.0, cell.1)) {
+                continue;
+            }
         }
         let (fx, fy) = to_tile(poi.lng as f64, poi.lat as f64);
         let mut props = vec![
@@ -1061,9 +1113,9 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
         let mut road_bins: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
         for (idx, r) in roads.iter().enumerate() {
             let keep = if z <= 4 {
-                r.road_class <= 1 || r.road_class == 6
+                r.road_class <= 1 || r.road_class == 6 || r.road_class == 7
             } else if z <= 7 {
-                r.road_class <= 2 || r.road_class == 6
+                r.road_class <= 2 || r.road_class == 6 || r.road_class == 7
             } else {
                 true
             };
@@ -1107,8 +1159,10 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
         for (idx, poi) in pois.iter().enumerate() {
             let keep = if z <= 4 {
                 poi.kind == 0
-            } else if z <= 7 {
-                poi.kind == 0 || poi.kind == 7
+            } else if z <= 6 {
+                matches!(poi.kind, 0 | 7 | 9 | 13)
+            } else if z == 7 {
+                matches!(poi.kind, 0 | 7 | 9 | 13 | 14 | 15)
             } else {
                 true
             };
@@ -1316,6 +1370,525 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
         pois_loaded: pois.len(),
         boundaries_loaded: boundaries.len(),
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct DemPmtilesBuildConfig {
+    pub dataset: String,
+    pub dataset_dir: PathBuf,
+    pub out_path: PathBuf,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DemPmtilesBuildSummary {
+    pub dataset: String,
+    pub out_path: PathBuf,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+    pub sectors_loaded: usize,
+    pub tiles_written: usize,
+    pub unique_tiles: usize,
+    pub bytes: u64,
+}
+
+struct DemSectorGrid {
+    sx: i32,
+    sz: i32,
+    grid_size: usize,
+    heights: Vec<f32>,
+}
+
+fn write_pmtiles_archive(
+    out_path: &Path,
+    built_tiles: &mut Vec<(u64, Vec<u8>)>,
+    bounds: [f64; 4],
+    min_z: u8,
+    max_z: u8,
+    tile_compression: u8, // 1 = none, 2 = gzip
+    tile_type: u8,        // 1 = MVT, 2 = PNG
+    metadata_json: serde_json::Value,
+) -> Result<(usize, u64), CoreError> {
+    built_tiles.sort_by_key(|(id, _)| *id);
+
+    let mut tile_data = Vec::<u8>::new();
+    let mut hash_to_span: HashMap<[u8; 32], (u64, u32)> = HashMap::new();
+    let mut entries: Vec<DirEntry> = Vec::with_capacity(built_tiles.len());
+
+    for (tile_id, payload) in built_tiles.iter() {
+        let mut h = Sha256::new();
+        h.update(payload);
+        let digest: [u8; 32] = h.finalize().into();
+
+        let (offset, length) = if let Some(&span) = hash_to_span.get(&digest) {
+            span
+        } else {
+            let off = tile_data.len() as u64;
+            let len = payload.len() as u32;
+            tile_data.extend_from_slice(payload);
+            hash_to_span.insert(digest, (off, len));
+            (off, len)
+        };
+
+        if let Some(last) = entries.last_mut() {
+            if last.offset == offset
+                && last.length == length
+                && last.tile_id + last.run_length as u64 == *tile_id
+            {
+                last.run_length += 1;
+                continue;
+            }
+        }
+        entries.push(DirEntry {
+            tile_id: *tile_id,
+            offset,
+            length,
+            run_length: 1,
+        });
+    }
+
+    let (root_gz, leaf_bytes) = build_directories(&entries)?;
+    let metadata_gz = gzip_bytes(metadata_json.to_string().as_bytes(), Compression::default())?;
+
+    let root_off = PMTILES_HEADER_SIZE as u64;
+    let root_len = root_gz.len() as u64;
+    let meta_off = root_off + root_len;
+    let meta_len = metadata_gz.len() as u64;
+    let leaf_off = meta_off + meta_len;
+    let leaf_len = leaf_bytes.len() as u64;
+    let data_off = leaf_off + leaf_len;
+    let data_len = tile_data.len() as u64;
+
+    let mut header = [0u8; PMTILES_HEADER_SIZE];
+    header[0..7].copy_from_slice(b"PMTiles");
+    header[7] = 3;
+    header[8..16].copy_from_slice(&root_off.to_le_bytes());
+    header[16..24].copy_from_slice(&root_len.to_le_bytes());
+    header[24..32].copy_from_slice(&meta_off.to_le_bytes());
+    header[32..40].copy_from_slice(&meta_len.to_le_bytes());
+    header[40..48].copy_from_slice(&leaf_off.to_le_bytes());
+    header[48..56].copy_from_slice(&leaf_len.to_le_bytes());
+    header[56..64].copy_from_slice(&data_off.to_le_bytes());
+    header[64..72].copy_from_slice(&data_len.to_le_bytes());
+    header[72..80].copy_from_slice(&(built_tiles.len() as u64).to_le_bytes());
+    header[80..88].copy_from_slice(&(entries.len() as u64).to_le_bytes());
+    header[88..96].copy_from_slice(&(hash_to_span.len() as u64).to_le_bytes());
+    header[96] = 1;
+    header[97] = 2;
+    header[98] = tile_compression;
+    header[99] = tile_type;
+    header[100] = min_z;
+    header[101] = max_z;
+    header[102..106].copy_from_slice(&((bounds[0] * 1e7).round() as i32).to_le_bytes());
+    header[106..110].copy_from_slice(&((bounds[1] * 1e7).round() as i32).to_le_bytes());
+    header[110..114].copy_from_slice(&((bounds[2] * 1e7).round() as i32).to_le_bytes());
+    header[114..118].copy_from_slice(&((bounds[3] * 1e7).round() as i32).to_le_bytes());
+    header[118] = ((min_z + max_z) / 2).clamp(min_z, max_z);
+    header[119..123]
+        .copy_from_slice(&((((bounds[0] + bounds[2]) * 0.5) * 1e7).round() as i32).to_le_bytes());
+    header[123..127]
+        .copy_from_slice(&((((bounds[1] + bounds[3]) * 0.5) * 1e7).round() as i32).to_le_bytes());
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = out_path.with_extension("pmtiles.tmp");
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(&header)?;
+        f.write_all(&root_gz)?;
+        f.write_all(&metadata_gz)?;
+        if !leaf_bytes.is_empty() {
+            f.write_all(&leaf_bytes)?;
+        }
+        f.write_all(&tile_data)?;
+        f.flush()?;
+    }
+    fs::rename(&tmp_path, out_path)?;
+    let total_bytes = header.len() as u64 + root_len + meta_len + leaf_len + data_len;
+    Ok((hash_to_span.len(), total_bytes))
+}
+
+#[inline]
+fn encode_terrarium_rgb(elev_m: f32) -> [u8; 3] {
+    let clamped = elev_m.clamp(-32768.0, 32767.0) + 32768.0;
+    let r = (clamped / 256.0).floor().clamp(0.0, 255.0) as u8;
+    let g = (clamped.floor() % 256.0).clamp(0.0, 255.0) as u8;
+    let b = ((clamped - clamped.floor()) * 256.0).floor().clamp(0.0, 255.0) as u8;
+    [r, g, b]
+}
+
+/// Generates Terrarium RGB `raster-dem` PMTiles v3 from real `chunks/lod0/sec_*.ejc` 129x129 height grids.
+pub fn build_dem_pmtiles(cfg: &DemPmtilesBuildConfig) -> Result<DemPmtilesBuildSummary, CoreError> {
+    let lod0_dir = cfg.dataset_dir.join("chunks").join("lod0");
+    if !lod0_dir.is_dir() {
+        return Err(CoreError::InvalidInput(format!(
+            "missing chunks/lod0 directory in {}",
+            cfg.dataset_dir.display()
+        )));
+    }
+    let mut ejc_paths = Vec::new();
+    for entry in fs::read_dir(&lod0_dir)? {
+        let p = entry?.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("ejc") {
+            ejc_paths.push(p);
+        }
+    }
+    ejc_paths.sort();
+
+    let sectors: Vec<DemSectorGrid> = ejc_paths
+        .par_iter()
+        .filter_map(|p| {
+            let bytes = fs::read(p).ok()?;
+            let chunk = decode_ejc(&bytes).ok()?;
+            let gs = chunk.terrain.grid_size as usize;
+            if gs < 2 || chunk.terrain.heights.len() < gs * gs {
+                return None;
+            }
+            Some(DemSectorGrid {
+                sx: chunk.sector_x,
+                sz: chunk.sector_z,
+                grid_size: gs,
+                heights: chunk.terrain.heights,
+            })
+        })
+        .collect();
+
+    if sectors.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "no valid LOD0 .ejc elevation grids found".into(),
+        ));
+    }
+
+    let base_ds = base_game_of(&cfg.dataset);
+    let mut sector_map: HashMap<(i32, i32), usize> = HashMap::with_capacity(sectors.len());
+    let mut min_lng = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lng = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for (i, sec) in sectors.iter().enumerate() {
+        sector_map.insert((sec.sx, sec.sz), i);
+        let x0 = sec.sx as f64 * 4000.0;
+        let x1 = (sec.sx + 1) as f64 * 4000.0;
+        let z0 = sec.sz as f64 * 4000.0;
+        let z1 = (sec.sz + 1) as f64 * 4000.0;
+        for (gx, gz) in [(x0, z0), (x1, z0), (x1, z1), (x0, z1)] {
+            let (lng, lat) = game_to_lng_lat(gx, gz, base_ds);
+            if lng.is_finite() && lat.is_finite() {
+                min_lng = min_lng.min(lng);
+                max_lng = max_lng.max(lng);
+                min_lat = min_lat.min(lat);
+                max_lat = max_lat.max(lat);
+            }
+        }
+    }
+    let bounds = [
+        min_lng.clamp(-180.0, 180.0),
+        min_lat.clamp(-85.0, 85.0),
+        max_lng.clamp(-180.0, 180.0),
+        max_lat.clamp(-85.0, 85.0),
+    ];
+
+    let sample_elev = |gx: f64, gz: f64| -> Option<f32> {
+        let sx = (gx / 4000.0).floor() as i32;
+        let sz = (gz / 4000.0).floor() as i32;
+        let &idx = sector_map.get(&(sx, sz))?;
+        let sec = &sectors[idx];
+        let u = ((gx - sx as f64 * 4000.0) / 4000.0).clamp(0.0, 1.0);
+        let v = ((gz - sz as f64 * 4000.0) / 4000.0).clamp(0.0, 1.0);
+        let max_i = (sec.grid_size - 1) as f64;
+        let fx = u * max_i;
+        let fz = v * max_i;
+        let ix = fx.floor() as usize;
+        let iz = fz.floor() as usize;
+        let ix1 = (ix + 1).min(sec.grid_size - 1);
+        let iz1 = (iz + 1).min(sec.grid_size - 1);
+        let tx = (fx - ix as f64) as f32;
+        let tz = (fz - iz as f64) as f32;
+        let gs = sec.grid_size;
+        let h00 = sec.heights[iz * gs + ix];
+        let h10 = sec.heights[iz * gs + ix1];
+        let h01 = sec.heights[iz1 * gs + ix];
+        let h11 = sec.heights[iz1 * gs + ix1];
+        let h0 = h00 + (h10 - h00) * tx;
+        let h1 = h01 + (h11 - h01) * tx;
+        let h = h0 + (h1 - h0) * tz;
+        if h.is_finite() { Some(h) } else { None }
+    };
+
+    let min_z = cfg.min_zoom.min(cfg.max_zoom);
+    let max_z = cfg.max_zoom.max(min_z);
+    let tile_px = 256u32;
+    let mut built_tiles: Vec<(u64, Vec<u8>)> = Vec::new();
+
+    for z in min_z..=max_z {
+        let nf = (1u32 << z) as f64;
+        let mut active_tiles: std::collections::BTreeSet<(u32, u32)> =
+            std::collections::BTreeSet::new();
+        for sec in &sectors {
+            let x0 = sec.sx as f64 * 4000.0;
+            let x1 = (sec.sx + 1) as f64 * 4000.0;
+            let z0 = sec.sz as f64 * 4000.0;
+            let z1 = (sec.sz + 1) as f64 * 4000.0;
+            let mut s_min_lng = f64::INFINITY;
+            let mut s_min_lat = f64::INFINITY;
+            let mut s_max_lng = f64::NEG_INFINITY;
+            let mut s_max_lat = f64::NEG_INFINITY;
+            for (gx, gz) in [(x0, z0), (x1, z0), (x1, z1), (x0, z1)] {
+                let (lng, lat) = game_to_lng_lat(gx, gz, base_ds);
+                s_min_lng = s_min_lng.min(lng);
+                s_max_lng = s_max_lng.max(lng);
+                s_min_lat = s_min_lat.min(lat);
+                s_max_lat = s_max_lat.max(lat);
+            }
+            let tx0 = lng_to_world_x(s_min_lng, nf).floor().clamp(0.0, nf - 1.0) as u32;
+            let tx1 = lng_to_world_x(s_max_lng, nf).floor().clamp(0.0, nf - 1.0) as u32;
+            let ty0 = lat_to_world_y(s_max_lat, nf).floor().clamp(0.0, nf - 1.0) as u32;
+            let ty1 = lat_to_world_y(s_min_lat, nf).floor().clamp(0.0, nf - 1.0) as u32;
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    active_tiles.insert((tx, ty));
+                }
+            }
+        }
+        let coords: Vec<(u32, u32)> = active_tiles.into_iter().collect();
+        let zoom_tiles: Vec<(u64, Vec<u8>)> = coords
+            .par_iter()
+            .filter_map(|&(tx, ty)| {
+                let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(tile_px, tile_px);
+                let mut has_any = false;
+                for py in 0..tile_px {
+                    let wy = ty as f64 + (py as f64 + 0.5) / tile_px as f64;
+                    let lat = world_y_to_lat(wy, nf);
+                    for px in 0..tile_px {
+                        let wx = tx as f64 + (px as f64 + 0.5) / tile_px as f64;
+                        let lng = world_x_to_lng(wx, nf);
+                        let (gx, gz) = lng_lat_to_game(lng, lat, base_ds);
+                        if let Some(h) = sample_elev(gx, gz) {
+                            has_any = true;
+                            img.put_pixel(px, py, Rgb(encode_terrarium_rgb(h)));
+                        } else {
+                            // 0m sea level (128, 0, 0) in Terrarium RGB
+                            img.put_pixel(px, py, Rgb([128, 0, 0]));
+                        }
+                    }
+                }
+                if !has_any {
+                    return None;
+                }
+                let mut png_bytes = Vec::with_capacity(32 * 1024);
+                let mut cursor = std::io::Cursor::new(&mut png_bytes);
+                img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+                Some((zxy_to_tile_id(z, tx, ty), png_bytes))
+            })
+            .collect();
+        built_tiles.extend(zoom_tiles);
+    }
+
+    let meta = serde_json::json!({
+        "name": format!("ENJOY DEM {}", cfg.dataset.to_uppercase()),
+        "format": "png",
+        "type": "raster-dem",
+        "encoding": "terrarium",
+        "version": "1",
+    });
+    let (unique_tiles, bytes) =
+        write_pmtiles_archive(&cfg.out_path, &mut built_tiles, bounds, min_z, max_z, 1, 2, meta)?;
+
+    Ok(DemPmtilesBuildSummary {
+        dataset: cfg.dataset.clone(),
+        out_path: cfg.out_path.clone(),
+        min_zoom: min_z,
+        max_zoom: max_z,
+        sectors_loaded: sectors.len(),
+        tiles_written: built_tiles.len(),
+        unique_tiles,
+        bytes,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct BoundariesPmtilesBuildConfig {
+    pub geojson_path: PathBuf,
+    pub out_path: PathBuf,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
+}
+
+/// Builds a standalone global `boundaries.pmtiles` directly from Natural Earth 1:10m GeoJSON
+/// with `_enjoy_kind` (`"land" | "lake" | "country"`).
+pub fn build_boundaries_pmtiles(
+    cfg: &BoundariesPmtilesBuildConfig,
+) -> Result<(usize, u64), CoreError> {
+    let raw = fs::read(&cfg.geojson_path)?;
+    let val: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|e| CoreError::InvalidInput(format!("invalid geojson: {e}")))?;
+    let mut items: Vec<GeoBoundary> = Vec::new();
+    let push_poly = |ring: &serde_json::Value, kind: &'static str, out: &mut Vec<GeoBoundary>| {
+        let Some(arr) = ring.as_array() else { return };
+        let pts: Vec<[f32; 2]> = arr
+            .iter()
+            .filter_map(|p| {
+                let c = p.as_array()?;
+                let lng = c.first()?.as_f64()? as f32;
+                let lat = c.get(1)?.as_f64()? as f32;
+                if lng.is_finite() && lat.is_finite() { Some([lng, lat]) } else { None }
+            })
+            .collect();
+        if pts.len() >= 3 {
+            let bbox = bbox_of(&pts);
+            out.push(GeoBoundary { is_poly: true, kind, pts, bbox });
+        }
+    };
+    let push_line = |seq: &serde_json::Value, kind: &'static str, out: &mut Vec<GeoBoundary>| {
+        let Some(arr) = seq.as_array() else { return };
+        let pts: Vec<[f32; 2]> = arr
+            .iter()
+            .filter_map(|p| {
+                let c = p.as_array()?;
+                let lng = c.first()?.as_f64()? as f32;
+                let lat = c.get(1)?.as_f64()? as f32;
+                if lng.is_finite() && lat.is_finite() { Some([lng, lat]) } else { None }
+            })
+            .collect();
+        if pts.len() >= 2 {
+            let bbox = bbox_of(&pts);
+            out.push(GeoBoundary { is_poly: false, kind, pts, bbox });
+        }
+    };
+    if let Some(feats) = val.get("features").and_then(|v| v.as_array()) {
+        for f in feats {
+            let kind_str = f
+                .get("properties")
+                .and_then(|p| p.get("_enjoy_kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("land");
+            let kind: &'static str = match kind_str {
+                "lake" => "lake",
+                "country" => "country",
+                _ => "land",
+            };
+            let Some(geom) = f.get("geometry") else { continue };
+            let gt = geom.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(coords) = geom.get("coordinates").and_then(|v| v.as_array()) else { continue };
+            match gt {
+                "Polygon" => {
+                    if let Some(outer) = coords.first() {
+                        push_poly(outer, kind, &mut items);
+                    }
+                }
+                "MultiPolygon" => {
+                    for poly in coords {
+                        if let Some(outer) = poly.as_array().and_then(|a| a.first()) {
+                            push_poly(outer, kind, &mut items);
+                        }
+                    }
+                }
+                "LineString" => push_line(&geom["coordinates"], kind, &mut items),
+                "MultiLineString" => {
+                    for line in coords {
+                        push_line(line, kind, &mut items);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if items.is_empty() {
+        return Err(CoreError::InvalidInput("no boundary geometries loaded".into()));
+    }
+
+    let min_z = cfg.min_zoom.min(cfg.max_zoom);
+    let max_z = cfg.max_zoom.max(min_z);
+    let mut built_tiles: Vec<(u64, Vec<u8>)> = Vec::new();
+    let ext = MVT_EXTENT as f64;
+    let buf = MVT_BUFFER as f64;
+
+    for z in min_z..=max_z {
+        let n = 1u32 << z;
+        let nf = n as f64;
+        let simp_eps = if z <= 2 { 3.0 } else if z <= 4 { 1.5 } else { 0.8 };
+        let coords: Vec<(u32, u32)> = (0..n).flat_map(|y| (0..n).map(move |x| (x, y))).collect();
+        let zoom_tiles: Vec<(u64, Vec<u8>)> = coords
+            .par_iter()
+            .filter_map(|&(tx, ty)| {
+                let margin = (MVT_BUFFER as f64 / ext) + 0.01;
+                let tbbox = [
+                    world_x_to_lng((tx as f64 - margin).max(0.0), nf) as f32,
+                    world_y_to_lat((ty as f64 + 1.0 + margin).min(nf), nf) as f32,
+                    world_x_to_lng((tx as f64 + 1.0 + margin).min(nf), nf) as f32,
+                    world_y_to_lat((ty as f64 - margin).max(0.0), nf) as f32,
+                ];
+                let mut land_layer = MvtLayerBuilder::new("land");
+                let mut lake_layer = MvtLayerBuilder::new("lakes");
+                let mut border_layer = MvtLayerBuilder::new("countries");
+                let to_tile = |lng: f64, lat: f64| -> (f64, f64) {
+                    (
+                        (lng_to_world_x(lng, nf) - tx as f64) * ext,
+                        (lat_to_world_y(lat, nf) - ty as f64) * ext,
+                    )
+                };
+                for b in &items {
+                    if !bbox_intersects(b.bbox, tbbox) {
+                        continue;
+                    }
+                    let raw: Vec<(f64, f64)> = b.pts.iter().map(|p| to_tile(p[0] as f64, p[1] as f64)).collect();
+                    let simp = rdp_tile_pts(&raw, simp_eps);
+                    if b.is_poly {
+                        let clipped = clip_polygon_to_rect(&simp, -buf, -buf, ext + buf, ext + buf);
+                        if clipped.len() >= 3 {
+                            if b.kind == "lake" {
+                                lake_layer.add_polygon(&clipped, vec![]);
+                            } else {
+                                land_layer.add_polygon(&clipped, vec![]);
+                            }
+                        }
+                    } else {
+                        for chain in clip_polyline_to_rect(&simp, -buf, -buf, ext + buf, ext + buf) {
+                            border_layer.add_linestring(&chain, vec![]);
+                        }
+                    }
+                }
+                if land_layer.features.is_empty()
+                    && lake_layer.features.is_empty()
+                    && border_layer.features.is_empty()
+                {
+                    return None;
+                }
+                let mut pb = PbBuf::default();
+                land_layer.encode(&mut pb);
+                lake_layer.encode(&mut pb);
+                border_layer.encode(&mut pb);
+                let gz = gzip_bytes(&pb.data, Compression::fast()).ok()?;
+                Some((zxy_to_tile_id(z, tx, ty), gz))
+            })
+            .collect();
+        built_tiles.extend(zoom_tiles);
+    }
+
+    let meta = serde_json::json!({
+        "name": "Natural Earth 1:10m World Boundaries",
+        "format": "pbf",
+        "type": "baselayer",
+        "version": "1",
+        "vector_layers": [
+            { "id": "land", "fields": {} },
+            { "id": "lakes", "fields": {} },
+            { "id": "countries", "fields": {} }
+        ]
+    });
+    write_pmtiles_archive(
+        &cfg.out_path,
+        &mut built_tiles,
+        [-180.0, -85.0, 180.0, 85.0],
+        min_z,
+        max_z,
+        2,
+        1,
+        meta,
+    )
 }
 
 #[cfg(test)]

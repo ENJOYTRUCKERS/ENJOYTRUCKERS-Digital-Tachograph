@@ -57,6 +57,7 @@ import {
   type OverlayState,
   type RoadType,
   type SafetyAlertEvent,
+  type SdkNearbyPlayer,
   type SessionUploadSummary,
   type SmartWorkProposal,
   type SystemDiagnosticsReport,
@@ -524,6 +525,7 @@ function App() {
   const prevGuidingRef = useRef<boolean>(false);
   const featureFlagsRef = useRef<DesktopFeatureFlags>(DEFAULT_FEATURE_FLAGS);
   const telemetryRef = useRef<TelemetryData>(telemetry);
+  const nearbyTmpPlayersRef = useRef<SdkNearbyPlayer[]>([]);
   const telemetryTokenRef = useRef<string>(telemetryToken);
   const alarmTargetMsRef = useRef<number | null>(null);
   const alerted430WarnRef = useRef(false);
@@ -1932,6 +1934,15 @@ function App() {
       connect();
     }
 
+    let unlistenTmpSdk: (() => void) | null = null;
+    listen<SdkNearbyPlayer[]>("tmp_sdk_players", (event) => {
+      if (Array.isArray(event.payload)) {
+        nearbyTmpPlayersRef.current = event.payload;
+      }
+    }).then((f) => {
+      unlistenTmpSdk = f;
+    });
+
     listen<TelemetryData>("telemetry_update", (event) => {
       const ev = event.payload;
       telemetryRef.current = ev;
@@ -2159,7 +2170,20 @@ function App() {
               heading: ev.heading,
               speed: ev.speed,
               game: ev.game,
+              game_time: ev.game_time,
+              multiplayer_time_offset: ev.multiplayer_time_offset,
               speed_limit: ev.speed_limit,
+              mapEnvironment: ev.map_environment,
+              isTruckersMp: Boolean(ev.is_truckersmp),
+              isConvoy: Boolean(ev.is_convoy),
+              convoySessionId: ev.convoy_session_id ?? null,
+              connectedServerId: ev.connected_server_id ?? null,
+              connectedServerName: ev.connected_server_name ?? null,
+              connectedServerIp: ev.connected_server_ip ?? null,
+              weatherSync: ev.weather_sync ?? "unknown",
+              mountedMods: ev.mounted_mods ?? [],
+              envDetectionSource: ev.env_detection_source ?? "none",
+              nearby_tmp_players: nearbyTmpPlayersRef.current,
               is_430_warning: Boolean(wsState?.is_430_warning),
               continuousDrivingRemainingSec: remain430,
               fuel_range_km: (ev as { fuel_range?: number }).fuel_range,
@@ -2184,6 +2208,7 @@ function App() {
 
     return () => {
       if (unlistenTelemetry) unlistenTelemetry();
+      if (unlistenTmpSdk) unlistenTmpSdk();
       if (reconnectTimeout) clearTimeout(reconnectTimeout);
       if (wsClient) {
         wsClient.onclose = null;

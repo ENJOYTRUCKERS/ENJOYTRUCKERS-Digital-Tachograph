@@ -534,6 +534,18 @@ pub struct TelemetryData {
 
     pub events: Vec<GameplayEventData>,
     pub timestamp: u64,
+
+    // Auto-detected map/server/convoy/weather environment
+    pub map_environment: String,
+    pub is_truckersmp: bool,
+    pub is_convoy: bool,
+    pub convoy_session_id: Option<String>,
+    pub connected_server_id: Option<u32>,
+    pub connected_server_name: Option<String>,
+    pub connected_server_ip: Option<String>,
+    pub weather_sync: String,
+    pub mounted_mods: Vec<String>,
+    pub env_detection_source: String,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
