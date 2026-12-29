@@ -391,6 +391,7 @@ bool IsOffroadSubstance(const std::string& name) {
 }
 
 void RecomputeWheelOffroadLocked() {
+    std::lock_guard<std::mutex> lock(state_mutex);
     bool offroad = false;
     for (size_t i = 0; i < kTrackedWheels; ++i) {
         if (!current_state.wheel_on_ground[i]) continue;
