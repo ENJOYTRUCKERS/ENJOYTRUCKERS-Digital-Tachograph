@@ -300,10 +300,16 @@ bool ini_mtime_valid = false;
 #endif
 
 uint64_t NowMs() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
+    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+            .count();
+
+        if (now_ms < 0) {
+            // Handle overflow by returning the maximum uint64_t value
+            return std::numeric_limits<uint64_t>::max();
+        }
+
+        return static_cast<uint64_t>(now_ms);
 }
 
 void CopySafeStr(char* dst, size_t dstSize, const char* src) {
@@ -1050,12 +1056,17 @@ void DesktopSenderLoop() {
                         statusCode < 300) {
                         deliveredOk = true;
                         std::string respBody;
+                        constexpr size_t kMaxRespSize = 1024;
                         char buf[256];
                         DWORD bytesRead = 0;
-                        while (respBody.size() < 1024 &&
+                        while (respBody.size() < kMaxRespSize &&
                                InternetReadFile(hReq, buf, sizeof(buf) - 1, &bytesRead) &&
                                bytesRead > 0) {
-                            respBody.append(buf, bytesRead);
+                            DWORD spaceLeft = kMaxRespSize - respBody.size();
+                            DWORD toRead = (bytesRead < spaceLeft) ? bytesRead : spaceLeft;
+                            buf[toRead] = '\0';
+                            respBody.append(buf, toRead);
+                            if (bytesRead > spaceLeft) break;
                         }
                         if (respBody.find("CMD:") != std::string::npos) {
                             ParseInputCommandsFromResponse(respBody);
@@ -1193,21 +1204,35 @@ SCSAPI_VOID telemetry_frame_start(const scs_event_t event, const void* const eve
     const auto* info = static_cast<const scs_telemetry_frame_start_t*>(event_info);
     if (!info) return;
 
-    std::lock_guard<std::mutex> lock(state_mutex);
-    current_state.render_time = static_cast<double>(info->render_time) / 1000000.0;
-    current_state.simulation_time = static_cast<double>(info->simulation_time) / 1000000.0;
-    current_state.paused_simulation_time = static_cast<double>(info->paused_simulation_time) / 1000000.0;
-    if (info->flags & SCS_TELEMETRY_FRAME_START_FLAG_timer_restart) {
-        current_state.prev_accel_sim_time = -1.0;
+    char truck_id_copy[64];
+    float cabin_off_x, cabin_off_y, cabin_off_z;
+    bool low_beam_val, elec_val, eng_val;
+
+    {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        current_state.render_time = static_cast<double>(info->render_time) / 1000000.0;
+        current_state.simulation_time = static_cast<double>(info->simulation_time) / 1000000.0;
+        current_state.paused_simulation_time = static_cast<double>(info->paused_simulation_time) / 1000000.0;
+        if (info->flags & SCS_TELEMETRY_FRAME_START_FLAG_timer_restart) {
+            current_state.prev_accel_sim_time = -1.0;
+        }
+        CopySafeStr(truck_id_copy, sizeof(truck_id_copy), current_state.truck_id);
+        cabin_off_x = current_state.cabin_offset_x;
+        cabin_off_y = current_state.cabin_offset_y;
+        cabin_off_z = current_state.cabin_offset_z;
+        low_beam_val = current_state.low_beam;
+        elec_val = current_state.electric_enabled;
+        eng_val = current_state.engine_enabled;
     }
+
     enjoy_dx11::UpdateTelemetry(
-        current_state.truck_id,
-        current_state.cabin_offset_x,
-        current_state.cabin_offset_y,
-        current_state.cabin_offset_z,
-        current_state.low_beam,
-        current_state.electric_enabled,
-        current_state.engine_enabled);
+        truck_id_copy,
+        cabin_off_x,
+        cabin_off_y,
+        cabin_off_z,
+        low_beam_val,
+        elec_val,
+        eng_val);
 }
 
 SCSAPI_VOID telemetry_paused_or_started(const scs_event_t event, const void* const event_info, const scs_context_t context) {
