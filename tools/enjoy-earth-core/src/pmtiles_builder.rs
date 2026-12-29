@@ -51,6 +51,14 @@ pub struct PmtilesBuildSummary {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RawFerryConnection {
+    #[serde(default)]
+    is_train: bool,
+    points: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawMapPoi {
     x: f64,
     #[serde(default)]
@@ -738,6 +746,39 @@ fn load_dataset_vectors(
         polys.extend(ps);
     }
 
+    // Load real ferry / train shuttle routes directly in WGS84 (avoids E2D tile clamping)
+    let ferry_path = cfg.dataset_dir.join("assets").join("ferry-connections.json");
+    if ferry_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&ferry_path) {
+            if let Ok(conns) = serde_json::from_str::<Vec<RawFerryConnection>>(&raw) {
+                for fc in conns {
+                    if fc.points.len() < 2 {
+                        continue;
+                    }
+                    let pts: Vec<[f32; 2]> = fc
+                        .points
+                        .iter()
+                        .map(|p| {
+                            let (lng, lat) = game_to_lng_lat(p[0], p[1], ds);
+                            [lng as f32, lat as f32]
+                        })
+                        .filter(|p| p[0].is_finite() && p[1].is_finite())
+                        .collect();
+                    if pts.len() >= 2 {
+                        let bbox = bbox_of(&pts);
+                        roads.push(GeoRoad {
+                            road_class: 7, // ferry / train shuttle
+                            flags: u8::from(fc.is_train),
+                            width_dm: 20,
+                            pts,
+                            bbox,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     // Load POIs (prefer assets/map-pois.json for iconKey, fallback to nav/places.json)
     let mut pois = Vec::new();
     let pois_path = {
@@ -974,9 +1015,9 @@ fn encode_tile_mvt(
     let mut r_layer = MvtLayerBuilder::new("roads");
     for rd in roads {
         let keep = if z <= 4 {
-            rd.road_class <= 1 || rd.road_class == 6
+            rd.road_class <= 1 || rd.road_class == 6 || rd.road_class == 7
         } else if z <= 7 {
-            rd.road_class <= 2 || rd.road_class == 6
+            rd.road_class <= 2 || rd.road_class == 6 || rd.road_class == 7
         } else {
             true
         };
@@ -998,16 +1039,26 @@ fn encode_tile_mvt(
     }
 
     let mut p_layer = MvtLayerBuilder::new("pois");
+    let mut seen_low_zoom_shields: std::collections::HashSet<(String, i32, i32)> =
+        std::collections::HashSet::new();
     for poi in pois {
         let keep = if z <= 4 {
             poi.kind == 0
-        } else if z <= 7 {
-            poi.kind == 0 || poi.kind == 7
+        } else if z <= 6 {
+            matches!(poi.kind, 0 | 7 | 9 | 13)
+        } else if z == 7 {
+            matches!(poi.kind, 0 | 7 | 9 | 13 | 14 | 15)
         } else {
             true
         };
         if !keep {
             continue;
+        }
+        if z <= 6 && poi.kind == 9 && !poi.icon.is_empty() {
+            let cell = ((poi.scs_x / 20_000.0).floor() as i32, (poi.scs_z / 20_000.0).floor() as i32);
+            if !seen_low_zoom_shields.insert((poi.icon.clone(), cell.0, cell.1)) {
+                continue;
+            }
         }
         let (fx, fy) = to_tile(poi.lng as f64, poi.lat as f64);
         let mut props = vec![
@@ -1062,9 +1113,9 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
         let mut road_bins: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
         for (idx, r) in roads.iter().enumerate() {
             let keep = if z <= 4 {
-                r.road_class <= 1 || r.road_class == 6
+                r.road_class <= 1 || r.road_class == 6 || r.road_class == 7
             } else if z <= 7 {
-                r.road_class <= 2 || r.road_class == 6
+                r.road_class <= 2 || r.road_class == 6 || r.road_class == 7
             } else {
                 true
             };
@@ -1108,8 +1159,10 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
         for (idx, poi) in pois.iter().enumerate() {
             let keep = if z <= 4 {
                 poi.kind == 0
-            } else if z <= 7 {
-                poi.kind == 0 || poi.kind == 7
+            } else if z <= 6 {
+                matches!(poi.kind, 0 | 7 | 9 | 13)
+            } else if z == 7 {
+                matches!(poi.kind, 0 | 7 | 9 | 13 | 14 | 15)
             } else {
                 true
             };

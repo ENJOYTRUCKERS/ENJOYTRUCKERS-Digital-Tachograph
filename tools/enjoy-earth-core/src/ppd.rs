@@ -691,13 +691,19 @@ fn transform_ppd_with_rot(
     let mut spawn_pois = Vec::new();
     let mut seen_spawn_kinds: HashSet<u8> = HashSet::new();
     for sp in &ppd.spawn_points {
+        // Verified SCS SpawnPointType enum from real ETS2/ATS .ppd archives:
+        // 3=gas, 4=service, 6=weigh_station, 7=dealer, 10|22=rest/parking,
+        // 14|15=garage, 16=recruitment, 18=bus_station.
+        // (1 & 2 are depot/company points, 24 overlaps dealer & garage.)
         let info = match sp.spawn_type {
             3 => Some((3u8, "map/gas_ico", "Fuel Station", "ガソリンスタンド")),
             4 => Some((4u8, "map/service_ico", "Service Shop", "修理工場")),
-            10 => Some((2u8, "map/parking_ico", "Rest Area", "休憩所")),
-            14 | 15 | 24 => Some((6u8, "map/garage_large_ico", "Garage", "ガレージ")),
-            1 => Some((5u8, "map/dealer_ico", "Truck Dealer", "ディーラー")),
-            2 => Some((8u8, "map/recruitment_ico", "Recruitment Agency", "人材紹介所")),
+            6 => Some((10u8, "map/weigh_station_ico", "Weigh Station", "計量所")),
+            7 => Some((5u8, "map/dealer_ico", "Truck Dealer", "ディーラー")),
+            10 | 22 => Some((2u8, "map/parking_ico", "Rest Area", "休憩所")),
+            14 | 15 => Some((6u8, "map/garage_large_ico", "Garage", "ガレージ")),
+            16 => Some((8u8, "map/recruitment_ico", "Recruitment Agency", "人材紹介所")),
+            18 => Some((11u8, "map/bus_stop_ico", "Bus Station", "バスステーション")),
             _ => None,
         };
         if let Some((pk, icon_key, en, ja)) = info {

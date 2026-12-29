@@ -868,10 +868,29 @@ fn gather_neighbor_samples(
     out
 }
 
+fn is_generic_ferry_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "" | "ferry port" | "train shuttle" | "ferry"
+    )
+}
+
+fn dedup_radius_m(kind: u8) -> f32 {
+    match kind {
+        1 => 25.0,
+        2 | 3 | 4 | 11 => 80.0,
+        5 | 6 | 8 | 10 | 14 | 15 => 100.0,
+        12 => 120.0,
+        7 | 13 => 150.0,
+        9 => 140.0,
+        _ => 40.0,
+    }
+}
+
 fn deduplicate_pois(sectors: &[ParsedSector]) -> Vec<ParsedPoi> {
     let mut seen_cities: HashSet<String> = HashSet::new();
-    let mut seen_facilities: HashSet<(u8, String, i32, i32)> = HashSet::new();
-    let mut out = Vec::new();
+    let mut spatial_buckets: HashMap<(u8, String, i32, i32), Vec<usize>> = HashMap::new();
+    let mut out: Vec<ParsedPoi> = Vec::new();
 
     for sec in sectors {
         for poi in &sec.pois {
@@ -881,18 +900,54 @@ fn deduplicate_pois(sectors: &[ParsedSector]) -> Vec<ParsedPoi> {
                     continue;
                 }
                 out.push(poi.clone());
-            } else {
-                let qx = (poi.pos[0] / 25.0).round() as i32;
-                let qz = (poi.pos[2] / 25.0).round() as i32;
-                let sub = poi
-                    .company_token
-                    .clone()
-                    .or_else(|| poi.icon_key.clone())
-                    .unwrap_or_default();
-                if seen_facilities.insert((poi.kind, sub, qx, qz)) {
-                    out.push(poi.clone());
+                continue;
+            }
+
+            let radius = dedup_radius_m(poi.kind);
+            let r2 = radius * radius;
+            let sub = match poi.kind {
+                1 => poi.company_token.clone().unwrap_or_default(),
+                9 => poi.icon_key.clone().unwrap_or_default(),
+                _ => String::new(),
+            };
+            let cx = (poi.pos[0] / radius).floor() as i32;
+            let cz = (poi.pos[2] / radius).floor() as i32;
+
+            let mut matched_idx: Option<usize> = None;
+            'search: for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let bkey = (poi.kind, sub.clone(), cx + dx, cz + dz);
+                    if let Some(indices) = spatial_buckets.get(&bkey) {
+                        for &idx in indices {
+                            let existing = &out[idx];
+                            let ddx = existing.pos[0] - poi.pos[0];
+                            let ddz = existing.pos[2] - poi.pos[2];
+                            if ddx * ddx + ddz * ddz <= r2 {
+                                matched_idx = Some(idx);
+                                break 'search;
+                            }
+                        }
+                    }
                 }
             }
+
+            if let Some(idx) = matched_idx {
+                // Prefer named ferry/train entries from def/ferry over generic prefab fallback labels
+                if poi.kind == 7
+                    && is_generic_ferry_name(&out[idx].name_en)
+                    && !is_generic_ferry_name(&poi.name_en)
+                {
+                    out[idx] = poi.clone();
+                }
+                continue;
+            }
+
+            let idx = out.len();
+            out.push(poi.clone());
+            spatial_buckets
+                .entry((poi.kind, sub, cx, cz))
+                .or_default()
+                .push(idx);
         }
     }
 
@@ -903,6 +958,93 @@ fn deduplicate_pois(sectors: &[ParsedSector]) -> Vec<ParsedPoi> {
             .then_with(|| a.pos[0].total_cmp(&b.pos[0]))
             .then_with(|| a.pos[2].total_cmp(&b.pos[2]))
     });
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FerryConnectionJsonEntry {
+    from: String,
+    to: String,
+    is_train: bool,
+    distance_km: u32,
+    time_min: u32,
+    points: Vec<[f32; 2]>,
+}
+
+fn build_ferry_connections_json(
+    sectors: &[ParsedSector],
+    defs: &SiiDefs,
+) -> Vec<FerryConnectionJsonEntry> {
+    let mut ports: HashMap<String, [f32; 3]> = HashMap::new();
+    for sec in sectors {
+        for (tok, pos) in &sec.ferry_ports {
+            ports.entry(tok.clone()).or_insert(*pos);
+        }
+    }
+    if ports.is_empty() || defs.ferry_connections.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for conn in &defs.ferry_connections {
+        let (Some(&p_from), Some(&p_to)) = (ports.get(&conn.from), ports.get(&conn.to)) else {
+            continue;
+        };
+        let pair_key = if conn.from <= conn.to {
+            (conn.from.clone(), conn.to.clone())
+        } else {
+            (conn.to.clone(), conn.from.clone())
+        };
+        if !seen_pairs.insert(pair_key) {
+            continue;
+        }
+        let direct_dist = (p_to[0] - p_from[0]).hypot(p_to[2] - p_from[2]);
+        let max_dev = direct_dist * 1.35 + 20_000.0;
+        let mut mid: Vec<[f32; 2]> = Vec::new();
+        for wp in &conn.positions {
+            let wx = if wp[0].abs() > 200_000.0 || wp[2].abs() > 200_000.0 {
+                wp[0] / 256.0
+            } else {
+                wp[0]
+            };
+            let wz = if wp[0].abs() > 200_000.0 || wp[2].abs() > 200_000.0 {
+                wp[2] / 256.0
+            } else {
+                wp[2]
+            };
+            if wx.is_finite()
+                && wz.is_finite()
+                && (wx - p_from[0]).hypot(wz - p_from[2]) <= max_dev
+                && (wx - p_to[0]).hypot(wz - p_to[2]) <= max_dev
+            {
+                mid.push([wx, wz]);
+            }
+        }
+        if mid.len() >= 2 {
+            let d_first_from = (mid[0][0] - p_from[0]).hypot(mid[0][1] - p_from[2]);
+            let d_first_to = (mid[0][0] - p_to[0]).hypot(mid[0][1] - p_to[2]);
+            if d_first_to < d_first_from {
+                mid.reverse();
+            }
+        }
+        let mut points = Vec::with_capacity(mid.len() + 2);
+        points.push([p_from[0], p_from[2]]);
+        points.extend(mid);
+        points.push([p_to[0], p_to[2]]);
+
+        let is_train = defs.ferries.get(&conn.from).is_some_and(|f| f.is_train)
+            || defs.ferries.get(&conn.to).is_some_and(|f| f.is_train);
+        out.push(FerryConnectionJsonEntry {
+            from: conn.from.clone(),
+            to: conn.to.clone(),
+            is_train,
+            distance_km: conn.distance_km,
+            time_min: conn.time_min,
+            points,
+        });
+    }
     out
 }
 
@@ -1363,7 +1505,16 @@ where
     let all_pois = deduplicate_pois(&parsed_sectors);
     let poi_bytes = encode_pois(&all_pois)?;
     fs::write(cfg.out_dir.join("nav/pois.bin"), poi_bytes)?;
-    extract_post_assets(&vfs, &all_pois, &cfg.out_dir)?;
+    extract_post_assets(&vfs, &defs, &all_pois, &cfg.out_dir)?;
+
+    let ferry_conns = build_ferry_connections_json(&parsed_sectors, &defs);
+    if !ferry_conns.is_empty() {
+        fs::write(
+            cfg.out_dir.join("assets/ferry-connections.json"),
+            serde_json::to_vec_pretty(&ferry_conns)
+                .map_err(|e| CoreError::Protocol(format!("serialize ferry-connections.json: {e}")))?,
+        )?;
+    }
 
     let globe_lines = build_globe_roads(&parsed_sectors, &dataset);
     if !globe_lines.is_empty() {
