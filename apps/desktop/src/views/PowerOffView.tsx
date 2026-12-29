@@ -38,8 +38,8 @@ export const PowerOffView: React.FC<PowerOffViewProps> = ({
       aria-label="デジタコ電源待機中"
     >
       <div
-        className={`mb-6 px-4 py-2.5 rounded-xl bg-[#121217]/90 border border-white/10 backdrop-blur-md flex flex-wrap items-center justify-center gap-3 text-xs text-zinc-300 transition-opacity duration-200 motion-reduce:transition-none ${
-          showControls ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
+        className={`mb-6 px-4 py-2.5 rounded-xl bg-[#121217]/90 border border-white/10 backdrop-blur-md flex flex-wrap items-center justify-center gap-3 text-xs text-zinc-300 transition-opacity duration-200 motion-reduce:transition-none pointer-events-auto ${
+          showControls ? "opacity-100" : "opacity-75 hover:opacity-100"
         }`}
       >
         <span>

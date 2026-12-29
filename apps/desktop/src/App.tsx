@@ -409,6 +409,7 @@ function App() {
 
   const [loginId, setLoginId] = useState("");
   const [loginName, setLoginName] = useState("乗務員不明");
+  const [linkedDriverName, setLinkedDriverName] = useState("");
   const [expectedEmployeeId, setExpectedEmployeeId] = useState("");
   const [isTraineeOnly, setIsTraineeOnly] = useState(false);
   const [canUseTestMode, setCanUseTestMode] = useState(false);
@@ -527,6 +528,9 @@ function App() {
   const telemetryRef = useRef<TelemetryData>(telemetry);
   const nearbyTmpPlayersRef = useRef<SdkNearbyPlayer[]>([]);
   const telemetryTokenRef = useRef<string>(telemetryToken);
+  const fetchProfileWithTokenRef = useRef<
+    (token: string, autoPopulateLogin?: boolean) => Promise<void>
+  >(async () => {});
   const alarmTargetMsRef = useRef<number | null>(null);
   const alerted430WarnRef = useRef(false);
   const alerted430ViolRef = useRef(false);
@@ -1006,6 +1010,7 @@ function App() {
             setTraineeId(tId);
             setExpectedEmployeeId(empId);
             profileNameRef.current = fetchedName;
+            setLinkedDriverName(fetchedName);
             setUserSteamId(String(data.user.steamId || ""));
             setCanSyncCities(allowCities);
 
@@ -1061,6 +1066,10 @@ function App() {
       fetchHazardHotspots,
     ]
   );
+
+  useEffect(() => {
+    fetchProfileWithTokenRef.current = fetchProfileWithToken;
+  }, [fetchProfileWithToken]);
 
   useEffect(() => {
     if (!telemetryToken) {
@@ -1219,7 +1228,7 @@ function App() {
         setIgnitionShutdownDelaySec(cfg.ignition_shutdown_delay_sec ?? 5);
         setPowerMachineState(createInitialPowerState(mode));
         if (cfg.telemetry_token) {
-          fetchProfileWithToken(cfg.telemetry_token, false);
+          fetchProfileWithTokenRef.current(cfg.telemetry_token, false);
         }
       })
       .catch(() => {});
@@ -1352,9 +1361,10 @@ function App() {
           break;
         }
         case "capture_dashcam": {
-          if (telemetryToken) {
+          const tok = telemetryTokenRef.current;
+          if (tok) {
             invoke("capture_dashcam_screenshot", {
-              token: telemetryToken,
+              token: tok,
               reason: "LANコンパニオン遠隔撮影",
               eventId: null,
             }).catch(() => {});
@@ -1406,7 +1416,7 @@ function App() {
 
     const unlistenAuth = listen<string>("auth_success", (event) => {
       if (event.payload) {
-        fetchProfileWithToken(event.payload, true);
+        fetchProfileWithTokenRef.current(event.payload, true);
       }
     });
 
@@ -1479,7 +1489,8 @@ function App() {
         const gev = event.payload;
         if (gev.kind === "impact") {
           playDtsChime("critical", voiceEnabledRef.current);
-          if (featureFlagsRef.current.feat_auto_dashcam && telemetryToken) {
+          const tok = telemetryTokenRef.current;
+          if (featureFlagsRef.current.feat_auto_dashcam && tok) {
             invoke<{ id: string; localPath?: string | null }>("trigger_dashcam_clip", {
               reason: "衝撃検知オートドラレコ",
               channel: 1,
@@ -1488,13 +1499,13 @@ function App() {
               .then((clip) => {
                 if (clip?.localPath) {
                   return invoke("upload_dashcam_clip_to_portal", {
-                    token: telemetryToken,
+                    token: tok,
                     clipId: clip.id,
                     fetchRequestId: null,
                   });
                 }
                 return invoke("capture_dashcam_screenshot", {
-                  token: telemetryToken,
+                  token: tok,
                   reason: "衝撃検知オートドラレコ",
                   eventId: null,
                 });
@@ -1608,7 +1619,7 @@ function App() {
       unlistenSoftReset.then((f) => f());
       unlistenReset.then((f) => f());
     };
-  }, [isDesktopTauri, fetchProfileWithToken, telemetryToken]);
+  }, [isDesktopTauri]);
 
   // Single-mount auto-updater status subscription & throttled user-activity reporting
   useEffect(() => {
@@ -2410,7 +2421,15 @@ function App() {
       setLoginId(checkId);
       setLoginName(resolvedName);
       playDtsChime("confirm", voiceEnabledRef.current);
-      setCurrentView(isTraineeOnlyRef.current ? "academy_exam" : "pre_departure");
+      setCurrentView(
+        resolvePostSplashView({
+          isTraineeOnly: isTraineeOnlyRef.current,
+          isAcademyTestMode: isAcademyTestModeRef.current,
+          workStatus: workStateRef.current.status,
+          workType: workStateRef.current.work_type,
+          isAuthenticatedDriver: true,
+        })
+      );
     } else {
       playDtsChime("warning", voiceEnabledRef.current);
       setLoginId("");
@@ -2430,7 +2449,15 @@ function App() {
     setLoginId(expectedEmployeeId);
     setLoginName(resolvedName);
     playDtsChime("ic_card", voiceEnabledRef.current);
-    setCurrentView(isTraineeOnlyRef.current ? "academy_exam" : "pre_departure");
+    setCurrentView(
+      resolvePostSplashView({
+        isTraineeOnly: isTraineeOnlyRef.current,
+        isAcademyTestMode: isAcademyTestModeRef.current,
+        workStatus: workStateRef.current.status,
+        workType: workStateRef.current.work_type,
+        isAuthenticatedDriver: true,
+      })
+    );
   };
 
   const handleDepart = async (_twoManMode = false) => {
@@ -3386,6 +3413,17 @@ function App() {
     ? powerMachineState.shutdownRemainingSec
     : null;
 
+  const shouldRenderInCabCard = Boolean(
+    isDesktopTauri &&
+      inCabConfig.enabled &&
+      !hideNativeOverlayForDx11 &&
+      (inCabRuntime.gameDetected ||
+        inCabRuntime.placementMode ||
+        inCabRuntime.interactionMode) &&
+      viewportSize.width >= 1024 &&
+      viewportSize.height >= 640
+  );
+
   const showChrome =
     currentView !== "splash" &&
     !isFullScreenMap &&
@@ -3489,7 +3527,7 @@ function App() {
         </div>
       )}
 
-      {effectivePowerState === "off" && !(isDesktopTauri && inCabConfig.enabled) && (
+      {effectivePowerState === "off" && !shouldRenderInCabCard && (
         <PowerOffView
           ignitionMode={ignitionPowerMode === "electric" ? "electric" : "engine"}
           isGameConnected={isGameConnected}
@@ -3541,7 +3579,7 @@ function App() {
     <DtsShell
       overlayState={overlayState}
       isSos={workState.is_sos}
-      inCabEnabled={isDesktopTauri && inCabConfig.enabled}
+      inCabEnabled={shouldRenderInCabCard}
       inCabVisible={inCabRuntime.visible}
       inCabPlacementMode={inCabRuntime.placementMode}
       inCabInteractionMode={Boolean(inCabRuntime.interactionMode)}
@@ -3549,7 +3587,7 @@ function App() {
       inCabInteractHotkey={inCabConfig.interact_hotkey || "Alt+T"}
       inCabPlacementHotkey={inCabConfig.placement_mode_hotkey || "Alt+P"}
       inCabHideForDx11={hideNativeOverlayForDx11}
-      inCabPoweredOff={isDesktopTauri && inCabConfig.enabled && effectivePowerState === "off"}
+      inCabPoweredOff={shouldRenderInCabCard && effectivePowerState === "off"}
       inCabProfile={resolvedInCabProfile}
       telemetry={telemetry}
       shutdownCountdownSec={effectiveShutdownCountdown}
@@ -3632,12 +3670,13 @@ function App() {
         <LoginView
           loginId={loginId}
           loginName={loginName}
+          linkedDriverName={linkedDriverName}
           expectedEmployeeId={expectedEmployeeId}
           appVersion={appVersion}
           icLicenseEnabled={featureFlags.feat_ic_license}
           onDigit={(d) => {
             playDtsChime("beep", voiceEnabledRef.current);
-            if (loginId.length < 8) setLoginId((v) => v + d);
+            setLoginId((v) => (v.length < 8 ? v + d : v));
           }}
           onBackspace={() => {
             playDtsChime("beep", voiceEnabledRef.current);
@@ -3650,6 +3689,7 @@ function App() {
           onConfirmLogin={handleConfirmLogin}
           onIcCardFastAuth={handleIcCardFastAuth}
           onOpenBrowserAuth={openLoginBrowser}
+          onOpenSettings={() => navigateTo("settings")}
         />
       )}
 

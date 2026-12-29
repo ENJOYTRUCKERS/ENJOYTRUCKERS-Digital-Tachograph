@@ -136,6 +136,9 @@ function hydrateNormalizedProfile(
   viewportW: number,
   viewportH: number
 ): InCabProfile {
+  const safeW = Math.max(640, Number.isFinite(viewportW) ? viewportW : 1920);
+  const safeH = Math.max(360, Number.isFinite(viewportH) ? viewportH : 1080);
+
   if (
     typeof profile.rel_x === "number" &&
     typeof profile.rel_y === "number" &&
@@ -145,8 +148,6 @@ function hydrateNormalizedProfile(
     Number.isFinite(profile.rel_w) &&
     profile.rel_w > 0
   ) {
-    const safeW = Math.max(640, Number.isFinite(viewportW) ? viewportW : 1920);
-    const safeH = Math.max(360, Number.isFinite(viewportH) ? viewportH : 1080);
     const width = Math.round(clamp(profile.rel_w * safeW, 240, Math.min(1200, safeW * 0.9)));
     const height = Math.round(width * ASPECT_RATIO);
     const x = Math.round(clamp(profile.rel_x * safeW, 0, Math.max(0, safeW - width)));
@@ -160,7 +161,24 @@ function hydrateNormalizedProfile(
       rel_h: Number((height / safeH).toFixed(4)),
     };
   }
-  return profile;
+
+  // Clamp legacy pixel-only profiles into the active viewport so they can never render off-screen.
+  const rawW = Number.isFinite(profile.width) && profile.width > 0 ? profile.width : 420;
+  const width = Math.round(clamp(rawW, 240, Math.min(1200, safeW * 0.95)));
+  const rawH =
+    Number.isFinite(profile.height) && profile.height > 0
+      ? profile.height
+      : Math.round(width * ASPECT_RATIO);
+  const height = Math.round(clamp(rawH, 144, Math.min(720, safeH * 0.95)));
+  const x = Math.round(clamp(profile.x, 0, Math.max(0, safeW - width)));
+  const y = Math.round(clamp(profile.y, 0, Math.max(0, safeH - height)));
+  return {
+    ...profile,
+    x,
+    y,
+    width,
+    height,
+  };
 }
 
 export function profileToNormalized(

@@ -9,6 +9,10 @@ import {
 } from "../../../types/tachograph";
 import { PeripheralManagerPanel } from "../../PeripheralManagerPanel";
 import { DrivingView } from "../../../views/DrivingView";
+import { LoginView } from "../../../views/LoginView";
+import { PreDepartureView } from "../../../views/PreDepartureView";
+import { SplashView } from "../../../views/SplashView";
+import { WorkMenuView } from "../../../views/WorkMenuView";
 import { DtsShell } from "../DtsShell";
 import { InCabPlacementOverlay } from "../InCabPlacementOverlay";
 
@@ -192,5 +196,101 @@ describe("DTS-G1D3 screen-only fidelity", () => {
     );
     expect(html).not.toContain("実機ベゼル");
     expect(OS_EMOJI_REGEX.test(html)).toBe(false);
+  });
+
+  it("scales in-cab content from an 800x480 logical canvas", () => {
+    const inCabHtml = renderToStaticMarkup(
+      React.createElement(
+        DtsShell,
+        {
+          overlayState: {
+            enabled: true,
+            clickThrough: false,
+            alwaysOnTop: true,
+            opacity: 0.94,
+          },
+          isSos: false,
+          inCabEnabled: true,
+          inCabVisible: true,
+          inCabProfile: LEGACY_BEZEL_PROFILE,
+          telemetry: SAMPLE_TELEMETRY,
+        },
+        React.createElement("div", null, "SCALED_CONTENT")
+      )
+    );
+    expect(inCabHtml).toContain('data-testid="dts-incab-logical-canvas"');
+    expect(inCabHtml).toContain("width:800px;height:480px");
+    expect(inCabHtml).toContain("scale(0.5250, 0.5250)");
+  });
+
+  it("renders SplashView, LoginView, PreDepartureView, and WorkMenuView faithfully without OS emojis", () => {
+    const splashHtml = renderToStaticMarkup(
+      React.createElement(SplashView, {
+        appVersion: "0.1.48",
+        onStart: () => {},
+      })
+    );
+    expect(splashHtml).toContain("実際の交通規制に従って走行してください。");
+    expect(splashHtml).toContain("タップして乗務員ログインへ");
+    expect(OS_EMOJI_REGEX.test(splashHtml)).toBe(false);
+
+    const loginHtml = renderToStaticMarkup(
+      React.createElement(LoginView, {
+        loginId: "426",
+        loginName: "乗務員不明",
+        linkedDriverName: "佐藤次郎",
+        expectedEmployeeId: "426",
+        appVersion: "0.1.48",
+        icLicenseEnabled: true,
+        onDigit: () => {},
+        onBackspace: () => {},
+        onClear: () => {},
+        onConfirmLogin: () => {},
+        onIcCardFastAuth: () => {},
+        onOpenBrowserAuth: () => {},
+      })
+    );
+    expect(loginHtml).toContain("乗務員番号");
+    expect(loginHtml).toContain("乗務員名");
+    expect(loginHtml).toContain("佐藤次郎");
+    expect(loginHtml).toContain("積算修正");
+    expect(loginHtml).toContain("確定");
+    expect(OS_EMOJI_REGEX.test(loginHtml)).toBe(false);
+
+    const preDepHtml = renderToStaticMarkup(
+      React.createElement(PreDepartureView, {
+        loginId: "426",
+        loginName: "佐藤次郎",
+        citySyncResult: null,
+        activeDispatchCount: 1,
+        onDepart: () => {},
+        onBackToLogin: () => {},
+        onNavigate: () => {},
+      })
+    );
+    expect(preDepHtml).toContain("乗務員番号");
+    expect(preDepHtml).toContain("乗務員名");
+    expect(preDepHtml).toContain("アルコール");
+    expect(preDepHtml).toContain("出庫");
+    expect(OS_EMOJI_REGEX.test(preDepHtml)).toBe(false);
+
+    const workMenuHtml = renderToStaticMarkup(
+      React.createElement(WorkMenuView, {
+        canSyncCities: false,
+        onSelectWorkType: () => {},
+        onNavigate: () => {},
+        onOpenDrivingPattern: () => {},
+        onToggleOverlay: () => {},
+        onToggleVoice: () => {},
+        onSyncDlc: () => {},
+        onSyncCities: () => {},
+        onFlushQueue: () => {},
+        onScsInputCommand: () => {},
+        onTriggerSos: () => {},
+      })
+    );
+    expect(workMenuHtml).toContain("荷積");
+    expect(workMenuHtml).toContain("帰庫");
+    expect(OS_EMOJI_REGEX.test(workMenuHtml)).toBe(false);
   });
 });

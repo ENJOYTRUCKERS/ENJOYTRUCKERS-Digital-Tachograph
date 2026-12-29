@@ -1624,14 +1624,11 @@ pub fn run() {
             let init_token = init_cfg.telemetry_token.clone();
 
             // Load persisted overlay / in-cab / window display settings
+            // Keep the startup window in normal 800x480 interactive mode until a game is detected.
             {
                 let ov_mgr = app.state::<overlay::OverlayManager>();
                 if let Ok(mut g) = ov_mgr.state.lock() {
                     g.opacity = init_cfg.overlay_opacity.clamp(0.25, 1.0);
-                    if init_cfg.in_cab.enabled {
-                        g.enabled = true;
-                        g.always_on_top = true;
-                    }
                 }
                 if let Ok(mut g) = ov_mgr.in_cab_config.lock() {
                     *g = init_cfg.in_cab.clone();

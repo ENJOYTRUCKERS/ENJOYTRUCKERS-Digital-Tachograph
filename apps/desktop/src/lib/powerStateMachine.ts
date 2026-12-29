@@ -81,15 +81,15 @@ export function resolvePostSplashView(
   if (input.isTraineeOnly || input.isAcademyTestMode) {
     return "academy_exam";
   }
+  if (!input.isAuthenticatedDriver) {
+    return "login";
+  }
   if (input.workStatus !== "Idle") {
     return input.workType === "driving" || input.workType === "bus_deadhead"
       ? "driving"
       : "active_work";
   }
-  if (input.isAuthenticatedDriver) {
-    return "pre_departure";
-  }
-  return "login";
+  return "pre_departure";
 }
 
 /**

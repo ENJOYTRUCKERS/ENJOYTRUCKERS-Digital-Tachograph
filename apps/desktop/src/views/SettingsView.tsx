@@ -413,7 +413,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
 
       {/* Dataset Selector & Steam Scan */}
       <div className="grid grid-cols-2 gap-2">
-        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1.5">
+        <div className="bg-[#141519] border border-[#2a2c32] p-2 space-y-1.5">
           <div className="text-[11px] font-bold text-[#64c4ed]">
             抽出対象データセット
           </div>
@@ -463,7 +463,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
             </button>
           </div>
           {sourceDirOverride && (
-            <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-300 bg-[#0e101c] border border-[#2a2e45] px-1.5 py-0.5">
+            <div className="flex items-center justify-between gap-1 text-[10px] text-zinc-300 bg-[#0a0a0c] border border-[#2a2c32] px-1.5 py-0.5">
               <span className="truncate">指定: {sourceDirOverride}</span>
               <button
                 type="button"
@@ -477,7 +477,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
           )}
         </div>
 
-        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1.5">
+        <div className="bg-[#141519] border border-[#2a2c32] p-2 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-[#64c4ed]">
               Steam 環境検出
@@ -534,7 +534,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
 
       {/* Mod .scs list (highlighted for SAKURAJIMAP or when custom mods are attached) */}
       {(dataset === "sakurajimap" || modPaths.length > 0) && (
-        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1">
+        <div className="bg-[#141519] border border-[#2a2c32] p-2 space-y-1">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-bold text-purple-300">
               追加 Mod アーカイブ ({modPaths.length}件)
@@ -550,7 +550,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
               {modPaths.map((modPath) => (
                 <div
                   key={modPath}
-                  className="flex items-center justify-between gap-2 bg-[#0e101c] border border-[#2a2e45] px-2 py-0.5 text-[10px] text-zinc-200"
+                  className="flex items-center justify-between gap-2 bg-[#0a0a0c] border border-[#2a2c32] px-2 py-0.5 text-[10px] text-zinc-200"
                 >
                   <span className="truncate font-mono">{modPath}</span>
                   <button
@@ -572,7 +572,7 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
       )}
 
       {/* LAN Ingest Endpoint Input */}
-      <div className="bg-[#151828] border border-[#2a2e45] p-2 flex items-center gap-2">
+      <div className="bg-[#141519] border border-[#2a2c32] p-2 flex items-center gap-2">
         <label
           htmlFor="earth-lan-endpoint"
           className="text-[11px] font-bold text-[#64c4ed] shrink-0"
@@ -586,20 +586,20 @@ const FounderEarthSyncPanel: React.FC<FounderEarthSyncPanelProps> = ({
           disabled={isRunning}
           onChange={(e) => setLanUrl(e.target.value)}
           placeholder="未指定時はポータル発行の LAN URL を自動使用"
-          className="flex-1 bg-[#0e101c] border border-[#2a2e45] focus:border-[#3ca4d4] focus:outline-none px-2 py-1 text-[11px] font-mono text-white rounded-[2px]"
+          className="flex-1 bg-[#0a0a0c] border border-[#2a2c32] focus:border-[#3ca4d4] focus:outline-none px-2 py-1 text-[11px] font-mono text-white rounded-[2px]"
         />
       </div>
 
       {/* Live Progress Bar */}
       {(isRunning || extractProgress || syncProgress) && (
-        <div className="bg-[#151828] border border-[#2a2e45] p-2 space-y-1.5">
+        <div className="bg-[#141519] border border-[#2a2c32] p-2 space-y-1.5">
           <div className="flex items-center justify-between text-[11px]">
             <span className="font-bold text-white">{activePhaseLabel}</span>
             <span className="font-mono tabular-nums text-[#64c4ed] font-bold">
               {activeProgressPercent}%
             </span>
           </div>
-          <div className="h-2 bg-[#0e101c] border border-[#2a2e45] overflow-hidden rounded-[2px]">
+          <div className="h-2 bg-[#0a0a0c] border border-[#2a2c32] overflow-hidden rounded-[2px]">
             <div
               className="h-full bg-gradient-to-r from-[#ff1155] to-[#3ca4d4] transition-all duration-150"
               style={{ width: `${activeProgressPercent}%` }}
@@ -874,16 +874,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between overflow-hidden min-h-0">
-      <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center text-white font-bold text-lg shrink-0">
+    <div className="flex-1 bg-black flex flex-col justify-between overflow-hidden min-h-0">
+      <div className="h-11 bg-[#0c6b73] px-4 flex items-center text-white font-bold text-lg shrink-0">
         <Settings className="w-5 h-5 mr-2" />
         設定確認
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5 text-xs">
         <div className="grid grid-cols-2 gap-2.5">
-          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-            <div className="font-bold text-[#64c4ed] border-b border-[#2a2e45] pb-1">
+          <div className="bg-[#141519] border border-[#2a2c32] p-2.5 space-y-2">
+            <div className="font-bold text-[#64c4ed] border-b border-[#2a2c32] pb-1">
               基本動作・走行表示
             </div>
             <div className="flex items-center justify-between">
@@ -975,8 +975,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-            <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+          <div className="bg-[#141519] border border-[#2a2c32] p-2.5 space-y-2">
+            <div className="flex items-center justify-between border-b border-[#2a2c32] pb-1">
               <span className="font-bold text-[#64c4ed]">
                 透過オーバーレイ ({inCabConfig?.interact_hotkey || "Ctrl+1"})
               </span>
@@ -1057,8 +1057,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {(onRebindTelemetryPort || onUpdateInCabConfig || onUpdateWindowDisplay || onChangeIgnitionSettings) && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             {onRebindTelemetryPort && (
-              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-                <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+              <div className="bg-[#141519] border border-[#2a2c32] p-2.5 space-y-2">
+                <div className="flex items-center justify-between border-b border-[#2a2c32] pb-1">
                   <span className="font-bold text-[#64c4ed]">
                     ローカル受信ポート設定
                   </span>
@@ -1085,7 +1085,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     value={portInput}
                     onChange={(e) => setPortInput(e.target.value)}
                     aria-label="優先テレメトリ受信ポート"
-                    className="w-24 bg-[#0e101c] border border-[#2a2e45] px-2 py-1 font-mono text-white rounded-[2px]"
+                    className="w-24 bg-[#0a0a0c] border border-[#2a2c32] px-2 py-1 font-mono text-white rounded-[2px]"
                   />
                   <button
                     type="button"
@@ -1102,8 +1102,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
 
             {onChangeIgnitionSettings && (
-              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-                <div className="flex items-center justify-between font-bold text-[#64c4ed] border-b border-[#2a2e45] pb-1">
+              <div className="bg-[#141519] border border-[#2a2c32] p-2.5 space-y-2">
+                <div className="flex items-center justify-between font-bold text-[#64c4ed] border-b border-[#2a2c32] pb-1">
                   <span className="inline-flex items-center gap-1.5">
                     <Power className="w-3.5 h-3.5" />
                     <span>エンジン始動（電源投入）連動</span>
@@ -1228,8 +1228,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         {onUpdateInCabConfig && inCabConfig && (
-          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#2a2e45] pb-1">
+          <div className="bg-[#141519] border border-[#2a2c32] p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#2a2c32] pb-1">
               <span className="font-bold text-[#64c4ed]">
                 ゲーム内ナビ自動埋め込み ＆ 3D 追加スクリーン
               </span>
@@ -1362,7 +1362,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             {onTogglePluginDx11 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0e101c] border border-[#2a2e45] px-2.5 py-2 rounded-[2px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-[#0a0a0c] border border-[#2a2c32] px-2.5 py-2 rounded-[2px]">
                 <div className="space-y-0.5 min-w-0">
                   <div className="flex items-center gap-1.5 text-[11px] font-bold text-zinc-100">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#64c4ed] shrink-0" />
@@ -1487,7 +1487,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={onResetWindowNormal}
-                  className="px-2 py-1 bg-[#4e4c73] hover:bg-[#5c5a86] text-white font-bold rounded-[2px]"
+                  className="px-2 py-1 bg-[#3d3f44] hover:bg-[#4c4e54] text-white font-bold rounded-[2px]"
                 >
                   通常ウィンドウへ戻す
                 </button>
@@ -1510,7 +1510,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </button>
             </div>
 
-            <div className="bg-[#0e101c] border border-[#2a2e45] p-2 rounded-[2px] space-y-1.5">
+            <div className="bg-[#0a0a0c] border border-[#2a2c32] p-2 rounded-[2px] space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
                 <span className="font-bold text-zinc-200">ゲーム内ショートカット（ETS2/ATS前面時のみ反応）</span>
                 <button
@@ -1555,8 +1555,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         {onUpdateWindowDisplay && windowDisplayConfig && (
-          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 space-y-2">
-            <div className="flex items-center justify-between border-b border-[#2a2e45] pb-1">
+          <div className="bg-[#141519] border border-[#2a2c32] p-2.5 space-y-2">
+            <div className="flex items-center justify-between border-b border-[#2a2c32] pb-1">
               <span className="font-bold text-[#64c4ed] inline-flex items-center gap-1.5">
                 <Monitor className="w-3.5 h-3.5" />
                 <span>専用ディスプレイ・ウィンドウ固定（実機ナビ向け）</span>
@@ -1576,7 +1576,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     type="button"
                     onClick={onResetWindowNormal}
-                    className="px-2 py-0.5 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
+                    className="px-2 py-0.5 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-[10px] font-bold rounded-[2px] inline-flex items-center gap-1"
                   >
                     <RotateCcw className="w-3 h-3" />
                     <span>通常復帰</span>
@@ -1596,7 +1596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       targetMonitorName: e.target.value || null,
                     })
                   }
-                  className="bg-[#0e101c] border border-[#2a2e45] px-2 py-1 text-white rounded-[2px]"
+                  className="bg-[#0a0a0c] border border-[#2a2c32] px-2 py-1 text-white rounded-[2px]"
                 >
                   <option value="">プライマリモニター</option>
                   {monitors.map((m) => (
@@ -1677,14 +1677,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
 
             {onSaveWindowPreset && (
-              <div className="space-y-1.5 pt-1 border-t border-[#2a2e45]">
+              <div className="space-y-1.5 pt-1 border-t border-[#2a2c32]">
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
                     value={presetName}
                     onChange={(e) => setPresetName(e.target.value)}
                     placeholder="プリセット名（例: 実機ナビ全画面）"
-                    className="flex-1 bg-[#0e101c] border border-[#2a2e45] px-2 py-1 text-[11px] text-white rounded-[2px]"
+                    className="flex-1 bg-[#0a0a0c] border border-[#2a2c32] px-2 py-1 text-[11px] text-white rounded-[2px]"
                   />
                   <button
                     type="button"
@@ -1704,7 +1704,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     {windowDisplayConfig.layoutPresets.map((p) => (
                       <div
                         key={p.id}
-                        className="inline-flex items-center gap-1 bg-[#0e101c] border border-[#2a2e45] px-2 py-0.5 rounded-[2px] text-[10px]"
+                        className="inline-flex items-center gap-1 bg-[#0a0a0c] border border-[#2a2c32] px-2 py-0.5 rounded-[2px] text-[10px]"
                       >
                         <button
                           type="button"
@@ -1735,7 +1735,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         {featureFlags.feat_lan_companion && companionInfo?.running && companionInfo.url && (
-          <div className="bg-[#151828] border border-[#2a2e45] p-2.5 flex items-center gap-3">
+          <div className="bg-[#141519] border border-[#2a2c32] p-2.5 flex items-center gap-3">
             <QrCodeSvg value={companionInfo.url} size={96} />
             <div className="flex-1 min-w-0 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
@@ -1748,7 +1748,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
-                <code className="px-2 py-0.5 bg-[#0e101c] border border-[#2a2e45] text-[11px] text-white truncate">
+                <code className="px-2 py-0.5 bg-[#0a0a0c] border border-[#2a2c32] text-[11px] text-white truncate">
                   {companionInfo.url}
                 </code>
                 <button
@@ -1791,7 +1791,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <DashcamSettingsPanel />
 
-        <div className="bg-[#151828] border border-[#2a2e45] p-2.5">
+        <div className="bg-[#141519] border border-[#2a2c32] p-2.5">
           <div className="font-bold text-[#64c4ed] mb-2">
             機能有効設定 (Feature Flags)
           </div>
@@ -1847,11 +1847,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
       </div>
 
-      <div className="bg-[#222436] px-3 py-2 border-t border-[#32344a] flex items-center justify-between shrink-0">
+      <div className="bg-[#1a1b1f] px-3 py-2 border-t border-[#2c2e33] flex items-center justify-between shrink-0">
         <button
           type="button"
           onClick={onBack}
-          className="h-10 px-6 bg-[#525074] hover:bg-[#62608a] text-white text-sm font-bold rounded-[2px]"
+          className="h-10 px-6 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-sm font-bold rounded-[2px]"
         >
           戻る
         </button>

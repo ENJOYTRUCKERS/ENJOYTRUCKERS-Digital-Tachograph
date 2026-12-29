@@ -22,9 +22,12 @@ export const SplashView: React.FC<SplashViewProps> = ({
       />
       <div className="text-center text-[#111111] font-bold text-base leading-relaxed pointer-events-none space-y-1">
         <p>運転される方は安全のため走行中は操作しないでください。</p>
-        <p>実際の交通規則に従って走行してください。</p>
+        <p>実際の交通規制に従って走行してください。</p>
       </div>
-      <div className="absolute bottom-4 right-6 text-[#111111] text-sm font-bold pointer-events-none">
+      <div className="absolute bottom-4 inset-x-0 text-center text-[#52525b] text-xs font-medium pointer-events-none">
+        タップして乗務員ログインへ
+      </div>
+      <div className="absolute bottom-4 right-6 text-[#111111] text-sm font-bold pointer-events-none tabular-nums">
         Ver.{appVersion}
       </div>
     </div>

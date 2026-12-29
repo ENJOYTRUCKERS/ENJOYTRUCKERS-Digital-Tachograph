@@ -391,7 +391,6 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
     null,
     null,
     null,
-    null,
   ];
 
   const pages: (WorkMenuTile | null)[][] = [
@@ -427,8 +426,8 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
                   btn.danger
                     ? "bg-gradient-to-b from-[#b93848] to-[#8e2230] hover:from-[#cc4253] hover:to-[#a12a3a]"
                     : tealTheme
-                    ? "bg-gradient-to-b from-[#0e7a82] to-[#0a5a61] hover:from-[#128f98] hover:to-[#0c6b73] active:from-[#0a5a61] active:to-[#08464b]"
-                    : "bg-gradient-to-b from-[#2f9cc8] to-[#217fa6] hover:from-[#38aad6] hover:to-[#288db7] active:from-[#1f759a] active:to-[#185d7c]"
+                    ? "bg-gradient-to-b from-[#138a94] to-[#0b6870] hover:from-[#179da8] hover:to-[#0d7882] active:from-[#0b6870] active:to-[#084e54] border-t border-white/15"
+                    : "bg-gradient-to-b from-[#2f9cc8] to-[#217fa6] hover:from-[#38aad6] hover:to-[#288db7] active:from-[#1f759a] active:to-[#185d7c] border-t border-white/15"
                 }`}
               >
                 {btn.icon}
@@ -468,7 +467,9 @@ export const WorkMenuView: React.FC<WorkMenuViewProps> = ({
             onClick={() => setPage(idx)}
             className={`w-2.5 h-2.5 rounded-full transition-colors ${
               page === idx
-                ? "bg-white"
+                ? tealTheme
+                  ? "bg-[#1398a3] ring-1 ring-white"
+                  : "bg-[#3fa7da] ring-1 ring-white"
                 : "border border-zinc-400 bg-transparent hover:border-white"
             }`}
           />

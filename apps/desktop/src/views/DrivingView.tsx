@@ -131,11 +131,18 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       : workState.status === "Resting"
       ? workState.active_work_elapsed_seconds ?? 0
       : 0;
+  const is430ResetDone =
+    workState.continuous_driving_seconds === 0 &&
+    workState.break_bank_seconds === 0 &&
+    workState.total_break_seconds > 0;
   const showLiveRestHint =
-    (workState.status === "Resting" &&
-      workState.current_break_seconds < 600) ||
-    (workState.current_break_seconds > 0 &&
-      workState.current_break_seconds < 600);
+    !is430ResetDone &&
+    ((workState.status === "Resting" &&
+      workState.current_break_seconds < 600 &&
+      liveRestDisplaySec < 600) ||
+      (workState.current_break_seconds > 0 &&
+        workState.current_break_seconds < 600));
+  const show430ResetHint = is430ResetDone && workState.status === "Resting";
 
   const gxPx = Math.max(-34, Math.min(34, workState.live_g_lat * 76));
   const gzPx = Math.max(-34, Math.min(34, -workState.live_g_long * 76));
@@ -287,6 +294,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                 (10分〜有効)
               </div>
             )}
+            {show430ResetHint && (
+              <div className="mt-1 text-[11px] font-bold text-[#4ee05c] tabular-nums">
+                430リセット済 (0:00)
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -303,12 +315,18 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               viewBox="0 0 216 172"
               className="overflow-visible"
             >
-              {/* Outer thin accent ring: 0-60 gray, 60-120 red */}
+              {/* Outer thin accent ring: 0-50 gray, 50-60 amber, 60-120 red */}
               <path
-                d={describeArc(108, 92, 77, 135, 270)}
+                d={describeArc(108, 92, 77, 135, 247.5)}
                 fill="none"
                 stroke="#6b7280"
                 strokeWidth="2.5"
+              />
+              <path
+                d={describeArc(108, 92, 77, 247.5, 270)}
+                fill="none"
+                stroke="#f5b82e"
+                strokeWidth="3"
               />
               <path
                 d={describeArc(108, 92, 77, 270, 405)}
@@ -488,7 +506,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                 fill={engineRpm >= 3000 ? "#ef4444" : "#4ee05c"}
                 fontWeight="700"
               >
-                {engineRpm}
+                {engineRpm.toLocaleString()}
               </text>
               <text
                 x="108"
@@ -529,11 +547,11 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               >
                 {Array.from({ length: 30 }).map((_, idx) => {
                   const isLit = idx < litSegments;
-                  let bg = "#3b3c4f";
+                  let bg = "#3a3b40";
                   if (idx >= 21 && idx < 24) {
-                    bg = isLit ? "#f5b82e" : "#625a2e";
+                    bg = isLit ? "#f5b82e" : "#5e5628";
                   } else if (idx >= 24) {
-                    bg = isLit ? "#ef4444" : "#5c2a32";
+                    bg = isLit ? "#ef4444" : "#5a282c";
                   } else if (isLit) {
                     bg = "#48b8e0";
                   }
@@ -596,8 +614,8 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               onClick={() => onSetRoadType("local")}
               className={`w-32 h-28 rounded-[3px] flex flex-col items-center justify-center gap-2 font-bold text-base transition-colors ${
                 !isHighwaySelected
-                  ? "bg-gradient-to-b from-[#55b9ea] to-[#3999cb] text-white"
-                  : "bg-[#3b3b58] hover:bg-[#49496b] text-zinc-200"
+                  ? "bg-gradient-to-b from-[#138a94] to-[#0b6870] text-white"
+                  : "bg-[#3d3f44] hover:bg-[#4c4e54] text-zinc-200"
               }`}
             >
               <DtsLocalRoadIcon className="w-8 h-8" />
@@ -609,8 +627,8 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               onClick={() => onSetRoadType("highway")}
               className={`w-32 h-28 rounded-[3px] flex flex-col items-center justify-center gap-2 font-bold text-base transition-colors ${
                 isHighwaySelected
-                  ? "bg-gradient-to-b from-[#55b9ea] to-[#3999cb] text-white"
-                  : "bg-[#3b3b58] hover:bg-[#49496b] text-zinc-200"
+                  ? "bg-gradient-to-b from-[#138a94] to-[#0b6870] text-white"
+                  : "bg-[#3d3f44] hover:bg-[#4c4e54] text-zinc-200"
               }`}
             >
               <DtsHighwayIcon className="w-8 h-8" />
@@ -623,7 +641,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
       {/* PATTERN C: DTS-G1D 運転状況 (3-Axis G Sensor & 430 Compliance Detail) */}
       {pattern === "C" && (
         <div className="flex-1 flex flex-col min-h-0">
-          <div className="h-10 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center justify-between text-white font-bold text-base shrink-0">
+          <div className="h-10 bg-[#0c6b73] px-4 flex items-center justify-between text-white font-bold text-base shrink-0">
             <span className="flex items-center gap-2">
               <Activity className="w-5 h-5" />
               運転状況（3軸G・430法令順守）
@@ -635,7 +653,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
 
           <div className="flex-1 grid grid-cols-12 gap-3 p-3 min-h-0">
             {/* Left: 3-Axis G Reticle */}
-            <div className="col-span-5 bg-[#151828] border border-[#2a2e45] p-2.5 flex flex-col justify-between">
+            <div className="col-span-5 bg-[#141519] border border-[#2a2c32] p-2.5 flex flex-col justify-between">
               <div className="text-xs font-bold text-zinc-300 flex items-center justify-between">
                 <span>3軸Gセンサー</span>
                 <span className="text-[#4eb4e4]">
@@ -644,10 +662,10 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               </div>
 
               <div className="flex items-center justify-around my-1">
-                <div className="w-20 h-20 rounded-full bg-[#0c0f1a] border border-[#3a3f5c] relative flex items-center justify-center">
-                  <div className="w-10 h-10 rounded-full border border-dashed border-[#3a3f5c]" />
-                  <div className="absolute inset-x-0 h-px bg-[#262a3d]" />
-                  <div className="absolute inset-y-0 w-px bg-[#262a3d]" />
+                <div className="w-20 h-20 rounded-full bg-black border border-[#3a3c42] relative flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-full border border-dashed border-[#3a3c42]" />
+                  <div className="absolute inset-x-0 h-px bg-[#26282e]" />
+                  <div className="absolute inset-y-0 w-px bg-[#26282e]" />
                   <div
                     style={{ transform: `translate(${gxPx}px, ${gzPx}px)` }}
                     className={`w-3 h-3 rounded-full ${
@@ -685,25 +703,25 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
               </div>
 
               <div className="grid grid-cols-4 gap-1 text-center text-[10px]">
-                <div className="bg-[#0c0f1a] py-1">
+                <div className="bg-black py-1">
                   <div className="text-zinc-400">急加速</div>
                   <div className="font-bold text-white">
                     {workState.harsh_accel_count}
                   </div>
                 </div>
-                <div className="bg-[#0c0f1a] py-1">
+                <div className="bg-black py-1">
                   <div className="text-zinc-400">急減速</div>
                   <div className="font-bold text-white">
                     {workState.harsh_brake_count}
                   </div>
                 </div>
-                <div className="bg-[#0c0f1a] py-1">
+                <div className="bg-black py-1">
                   <div className="text-zinc-400">急旋回</div>
                   <div className="font-bold text-white">
                     {workState.harsh_corner_count}
                   </div>
                 </div>
-                <div className="bg-[#0c0f1a] py-1">
+                <div className="bg-black py-1">
                   <div className="text-zinc-400">衝撃</div>
                   <div className="font-bold text-red-400">
                     {workState.impact_count}
@@ -713,7 +731,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
             </div>
 
             {/* Right: 430 Compliance & Truck Quick Info */}
-            <div className="col-span-7 bg-[#151828] border border-[#2a2e45] p-3 flex flex-col justify-between">
+            <div className="col-span-7 bg-[#141519] border border-[#2a2c32] p-3 flex flex-col justify-between">
               <div className="space-y-2">
                 <div>
                   <div className="flex justify-between text-xs font-bold mb-1">
@@ -725,14 +743,14 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                       {formatHm(continuousSec)} / 4:00
                     </span>
                   </div>
-                  <div className="w-full h-2.5 bg-[#0c0f1a] overflow-hidden">
+                  <div className="w-full h-2.5 bg-black overflow-hidden">
                     <div
                       className={`h-full ${
                         workState.is_430_violation
                           ? "bg-red-500"
                           : workState.is_430_warning
                           ? "bg-amber-400"
-                          : "bg-[#3ca4d4]"
+                          : "bg-[#1398a3]"
                       }`}
                       style={{ width: `${drivePct}%` }}
                     />
@@ -748,7 +766,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                       {Math.floor(effectiveBreakSec / 60)}分 / 30分
                     </span>
                   </div>
-                  <div className="w-full h-2.5 bg-[#0c0f1a] overflow-hidden">
+                  <div className="w-full h-2.5 bg-black overflow-hidden">
                     <div
                       className="h-full bg-[#4ee05c]"
                       style={{ width: `${breakPct}%` }}
@@ -764,10 +782,15 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                       (10分〜有効)
                     </div>
                   )}
+                  {show430ResetHint && (
+                    <div className="mt-1 text-[11px] font-bold text-[#4ee05c] tabular-nums text-right">
+                      430リセット済 (0:00)
+                    </div>
+                  )}
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2 text-xs bg-[#0c0f1a] p-2">
+              <div className="grid grid-cols-3 gap-2 text-xs bg-black p-2">
                 <div>
                   <div className="text-[10px] text-zinc-400">走行距離</div>
                   <div className="font-bold text-white tabular-nums">
@@ -793,7 +816,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onScsInputCommand("hazard_warning")}
-                    className="h-8 bg-[#494968] hover:bg-[#57577a] text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                    className="h-8 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold flex items-center justify-center gap-1.5"
                   >
                     <Siren className="w-3.5 h-3.5" />
                     ハザード
@@ -801,7 +824,7 @@ export const DrivingView: React.FC<DrivingViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onScsInputCommand("beacon")}
-                    className="h-8 bg-[#494968] hover:bg-[#57577a] text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                    className="h-8 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold flex items-center justify-center gap-1.5"
                   >
                     <Power className="w-3.5 h-3.5" />
                     回転灯
