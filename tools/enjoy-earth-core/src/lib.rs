@@ -521,17 +521,35 @@ pub fn decode_globe_roads(bytes: &[u8]) -> Result<Vec<GlobeRoadLine>, CoreError>
     Ok(out)
 }
 
+/// Maps any dataset variant ID (`ets2_tmp`, `ats_promods`, etc.) to its canonical base game (`ets2` | `ats` | `sakurajimap`).
+pub fn base_game_of(dataset: &str) -> &'static str {
+    match dataset.trim().to_ascii_lowercase().as_str() {
+        "ats" | "ats_tmp" | "ats_promods" | "atspm" => "ats",
+        "sakurajimap" | "japan" => "sakurajimap",
+        _ => "ets2",
+    }
+}
+
+/// Returns true when `dataset` is a supported ENJOY Earth dataset ID.
+pub fn is_supported_dataset(dataset: &str) -> bool {
+    matches!(
+        dataset.trim().to_ascii_lowercase().as_str(),
+        "ets2" | "ats" | "ets2_tmp" | "ats_tmp" | "ets2_promods" | "ats_promods" | "sakurajimap"
+    )
+}
+
 /// Transforms SCS game coordinates `(game_x, game_z)` into WGS84 `(lng_deg, lat_deg)`.
 pub fn game_to_lng_lat(game_x: f64, game_z: f64, dataset: &str) -> (f64, f64) {
+    let base = base_game_of(dataset);
     if !game_x.is_finite() || !game_z.is_finite() {
-        return match dataset {
+        return match base {
             "sakurajimap" => (138.0, 36.0),
             "ats" => (-103.5, 39.5),
             _ => (12.0, 51.0),
         };
     }
 
-    match dataset {
+    match base {
         "sakurajimap" => {
             let proj = LccProjection::new(33.0, 40.0, 36.0, 138.0);
             proj.inverse(game_x, -game_z)
@@ -565,13 +583,13 @@ pub fn lng_lat_to_game(lng_deg: f64, lat_deg: f64, dataset: &str) -> (f64, f64) 
         return (0.0, 0.0);
     }
 
-    match dataset {
-        "sakurajimap" | "japan" => {
+    match base_game_of(dataset) {
+        "sakurajimap" => {
             let proj = LccProjection::new(33.0, 40.0, 36.0, 138.0);
             let (px, py) = proj.forward(lng_deg, lat_deg);
             (px, -py)
         }
-        "ats" | "atspm" => {
+        "ats" => {
             let proj = LccProjection::new(33.0, 45.0, 39.0, -96.0);
             let (px, py) = proj.forward(lng_deg, lat_deg);
             (px / (ATS_MAP_FACTOR.1 * BW), py / (ATS_MAP_FACTOR.0 * BW))
@@ -734,7 +752,7 @@ fn parse_sector_coords_from_filename(name: &str) -> Option<(i32, i32)> {
 }
 
 fn find_map_sectors(vfs: &VirtualFs, dataset: &str) -> Result<Vec<(i32, i32, String, String)>, CoreError> {
-    let mut candidate_dirs: Vec<String> = match dataset {
+    let mut candidate_dirs: Vec<String> = match base_game_of(dataset) {
         "ats" => vec!["map/usa".to_string()],
         "sakurajimap" => vec![
             "map/japan".to_string(),
@@ -1036,9 +1054,9 @@ where
     F: Fn(ExtractProgress) + Send + Sync,
 {
     let dataset = cfg.dataset.trim().to_lowercase();
-    if !matches!(dataset.as_str(), "ets2" | "ats" | "sakurajimap") {
+    if !is_supported_dataset(&dataset) {
         return Err(CoreError::InvalidInput(format!(
-            "unsupported dataset '{}'; expected ets2, ats, or sakurajimap",
+            "unsupported dataset '{}'; expected ets2, ats, ets2_tmp, ats_tmp, ets2_promods, ats_promods, or sakurajimap",
             cfg.dataset
         )));
     }
@@ -1398,14 +1416,14 @@ where
         [0.0, 0.0, 0.0, 0.0]
     };
 
-    let projection = match dataset.as_str() {
+    let projection = match base_game_of(&dataset) {
         "ats" => "ats_lcc",
         "sakurajimap" => "japan_lcc",
         _ => "ets2_lcc",
     }
     .to_string();
     let driving_side = if driving_side_u8 == 1 { "left" } else { "right" }.to_string();
-    let scale = Some(match dataset.as_str() {
+    let scale = Some(match base_game_of(&dataset) {
         "sakurajimap" => 1.0_f32,
         "ats" => 19.8_f32,
         _ => 19.35_f32,

@@ -200,6 +200,52 @@ export interface TelemetryData {
 
   events: GameplayEventData[];
   timestamp: number;
+
+  map_environment?: "standard" | "truckersmp" | "promods" | "sakurajimap" | string;
+  is_truckersmp?: boolean;
+  is_convoy?: boolean;
+  convoy_session_id?: string | null;
+  connected_server_id?: number | null;
+  connected_server_name?: string | null;
+  connected_server_ip?: string | null;
+  weather_sync?: "server" | "local" | "convoy" | "unknown" | string;
+  mounted_mods?: string[];
+  env_detection_source?: "sdk" | "log" | "none" | string;
+}
+
+export interface SdkNearbyPlayer {
+  playerId: number;
+  accountId: number;
+  steamId: string;
+  username: string;
+  tagText: string;
+  tagColor: string;
+  isPatron: boolean;
+  isGameModerator: boolean;
+  isTeamMember: boolean;
+  isManager: boolean;
+  latencyMs: number;
+  x: number;
+  y: number;
+  z: number;
+  qw: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  bboxW: number;
+  bboxH: number;
+  bboxL: number;
+  hasTrailer: boolean;
+  trailerX: number;
+  trailerY: number;
+  trailerZ: number;
+  trailerQw: number;
+  trailerQx: number;
+  trailerQy: number;
+  trailerQz: number;
 }
 
 export type WorkStatus = "Idle" | "Working" | "Resting";

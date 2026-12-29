@@ -4,6 +4,7 @@ pub mod city_extractor;
 pub mod companion_server;
 pub mod dashcam;
 pub mod earth_sync;
+pub mod env_detector;
 pub mod game_audio;
 pub mod geofence;
 pub mod hardware_peripherals;
@@ -105,6 +106,8 @@ pub struct AppState {
     pub telemetry_bind_error: Arc<Mutex<Option<String>>>,
     pub telemetry_listener_stop: Mutex<Arc<AtomicBool>>,
     pub pending_scs_inputs: Arc<Mutex<VecDeque<String>>>,
+    pub detected_env: Arc<Mutex<env_detector::DetectedEnvironment>>,
+    pub tmp_sdk_packet: Arc<Mutex<Option<env_detector::TmpSdkPacket>>>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -326,6 +329,28 @@ fn get_telemetry(state: State<'_, AppState>) -> TelemetryData {
         .telemetry
         .lock()
         .map(|d| d.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_detected_environment(state: State<'_, AppState>) -> env_detector::DetectedEnvironment {
+    state
+        .detected_env
+        .lock()
+        .map(|d| d.clone())
+        .unwrap_or_else(|_| env_detector::DetectedEnvironment::unknown())
+}
+
+#[tauri::command]
+fn get_nearby_tmp_players(state: State<'_, AppState>) -> Vec<env_detector::SdkNearbyPlayer> {
+    let now = now_unix_secs();
+    state
+        .tmp_sdk_packet
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|p| p.connected && now.saturating_sub(p.timestamp) <= 5)
+        .map(|p| p.players)
         .unwrap_or_default()
 }
 
@@ -993,11 +1018,42 @@ fn spawn_telemetry_listener(
 
             let mut content = String::new();
             if request.as_reader().read_to_string(&mut content).is_ok() {
+                // Phase 2.5: TruckersMP GameClientSDK native plugin endpoint (10-20 Hz)
+                if url.starts_with("/tmp-sdk") {
+                    if let Ok(mut pkt) = serde_json::from_str::<env_detector::TmpSdkPacket>(&content) {
+                        pkt.timestamp = now_unix_secs();
+                        let state = app_handle.state::<AppState>();
+                        if let Ok(mut slot) = state.tmp_sdk_packet.lock() {
+                            *slot = Some(pkt.clone());
+                        }
+                        let _ = app_handle.emit("tmp_sdk_players", &pkt.players);
+                        let response = tiny_http::Response::from_string("OK");
+                        let _ = request.respond(response);
+                    } else {
+                        let response = tiny_http::Response::from_string("BAD_JSON")
+                            .with_status_code(400);
+                        let _ = request.respond(response);
+                    }
+                    continue;
+                }
+
                 if let Ok(mut parsed) = serde_json::from_str::<TelemetryData>(&content) {
                     let now_secs = now_unix_secs();
                     parsed.timestamp = now_secs;
 
                     let state = app_handle.state::<AppState>();
+                    if let Ok(env_guard) = state.detected_env.lock() {
+                        parsed.map_environment = env_guard.map_environment.clone();
+                        parsed.is_truckersmp = env_guard.is_truckersmp;
+                        parsed.is_convoy = env_guard.is_convoy;
+                        parsed.convoy_session_id = env_guard.convoy_session_id.clone();
+                        parsed.connected_server_id = env_guard.connected_server_id;
+                        parsed.connected_server_name = env_guard.connected_server_name.clone();
+                        parsed.connected_server_ip = env_guard.connected_server_ip.clone();
+                        parsed.weather_sync = env_guard.weather_sync.clone();
+                        parsed.mounted_mods = env_guard.mounted_mods.clone();
+                        parsed.env_detection_source = env_guard.detection_source.clone();
+                    }
 
                     let (jump_or_pause, new_gameplay_events) = {
                         let mut prev_paused = state
@@ -1372,6 +1428,14 @@ pub fn run() {
     let tel_bind_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let tel_listener_stop = Arc::new(AtomicBool::new(false));
     let pending_scs_inputs: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let detected_env: Arc<Mutex<env_detector::DetectedEnvironment>> = Arc::new(Mutex::new(
+        env_detector::DetectedEnvironment::unknown(),
+    ));
+    let tmp_sdk_packet: Arc<Mutex<Option<env_detector::TmpSdkPacket>>> =
+        Arc::new(Mutex::new(None));
+    let poller_env = Arc::clone(&detected_env);
+    let poller_sdk = Arc::clone(&tmp_sdk_packet);
+    let poller_tel = Arc::clone(&telemetry_data);
 
     let setup_active_port = Arc::clone(&active_tel_port);
     let setup_preferred_port = Arc::clone(&preferred_tel_port);
@@ -1431,6 +1495,8 @@ pub fn run() {
             telemetry_bind_error: tel_bind_error,
             telemetry_listener_stop: Mutex::new(tel_listener_stop),
             pending_scs_inputs,
+            detected_env,
+            tmp_sdk_packet,
         })
         .manage(overlay_manager)
         .manage(in_game_bridge_mgr)
@@ -1733,6 +1799,35 @@ pub fn run() {
                 };
             });
 
+            // 3s local environment detector poller (DLL + game.log + TMP logs + SDK packet)
+            let env_handle = app.handle().clone();
+            thread::spawn(move || loop {
+                let (game_hint, mp_offset) = poller_tel
+                    .lock()
+                    .map(|t| (t.game.clone(), t.multiplayer_time_offset))
+                    .unwrap_or_default();
+                let sdk_snap = poller_sdk.lock().ok().and_then(|g| g.clone());
+                let detected =
+                    env_detector::detect_local_environment(&game_hint, mp_offset, sdk_snap.as_ref());
+                let changed = if let Ok(mut cur) = poller_env.lock() {
+                    let diff = cur.map_environment != detected.map_environment
+                        || cur.is_truckersmp != detected.is_truckersmp
+                        || cur.is_convoy != detected.is_convoy
+                        || cur.connected_server_id != detected.connected_server_id
+                        || cur.connected_server_name != detected.connected_server_name
+                        || cur.weather_sync != detected.weather_sync
+                        || cur.detection_source != detected.detection_source;
+                    *cur = detected.clone();
+                    diff
+                } else {
+                    false
+                };
+                if changed {
+                    let _ = env_handle.emit("environment_detected", &detected);
+                }
+                thread::sleep(Duration::from_secs(3));
+            });
+
             // 1Hz Tick Engine (430 rule, continuous drive, adaptive trace, periodic queue flush)
             let ticker_handle = app.handle().clone();
             thread::spawn(move || {
@@ -1923,6 +2018,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_telemetry,
+            get_detected_environment,
+            get_nearby_tmp_players,
             get_work_state,
             auto_updater::get_auto_updater_status,
             auto_updater::notify_user_activity,

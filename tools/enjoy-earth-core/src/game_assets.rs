@@ -346,13 +346,22 @@ pub fn extract_post_assets(
         "garage_large_ico",
         "garage_free_ico",
         "parking_ico",
+        "port_ico",
         "port_overlay",
+        "ferry_ico",
+        "train_ico",
         "recruitment_ico",
         "bus_ico",
         "toll_ico",
+        "toll_gate_ico",
         "weigh_ico",
+        "weigh_station_ico",
         "viewpoint_ico",
         "photo_ico",
+        "photo_sight_ico",
+        "player_arrow",
+        "map_arrow",
+        "gps_arrow",
         "city_names_ico",
     ]
     .into_iter()
@@ -363,7 +372,17 @@ pub fn extract_post_assets(
         for e in entries {
             if !e.is_dir && e.name.ends_with(".tobj") {
                 if let Some(stem) = e.name.strip_suffix(".tobj") {
-                    if stem.ends_with("_ico") || stem.contains("port") {
+                    let lc = stem.to_ascii_lowercase();
+                    if lc.ends_with("_ico")
+                        || lc.contains("port")
+                        || lc.contains("ferry")
+                        || lc.contains("train")
+                        || lc.contains("toll")
+                        || lc.contains("view")
+                        || lc.contains("photo")
+                        || lc.contains("arrow")
+                        || lc.contains("player")
+                    {
                         map_icon_stems.insert(stem.to_string());
                     }
                 }
