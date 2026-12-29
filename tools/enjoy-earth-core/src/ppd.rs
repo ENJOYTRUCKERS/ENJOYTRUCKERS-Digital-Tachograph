@@ -35,10 +35,27 @@ pub struct PpdMapPoint {
     pub neighbour_count: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct PpdSign {
+    pub sign_token_raw: u64,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // [w, x, y, z]
+}
+
+#[derive(Debug, Clone)]
+pub struct PpdSemaphore {
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // [w, x, y, z]
+    pub sem_type: u32,
+    pub sem_id: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedPpd {
     pub nodes: Vec<PpdNode>,
     pub nav_curves: Vec<PpdNavCurve>,
+    pub signs: Vec<PpdSign>,
+    pub semaphores: Vec<PpdSemaphore>,
     pub spawn_points: Vec<PpdSpawnPoint>,
     pub map_points: Vec<PpdMapPoint>,
 }
@@ -73,12 +90,15 @@ pub fn parse_ppd(data: &[u8]) -> Option<ParsedPpd> {
 
     let node_cnt = r_u32(data, 4)? as usize;
     let curve_cnt = r_u32(data, 8)? as usize;
+    let sign_cnt = r_u32(data, 12)? as usize;
+    let sem_cnt = r_u32(data, 16)? as usize;
     let spawn_cnt = r_u32(data, 20)? as usize;
     let mp_cnt = r_u32(data, 32)? as usize;
 
     let node_off = r_u32(data, 48)? as usize;
     let curve_off = r_u32(data, 52)? as usize;
     let sign_off = r_u32(data, 56)? as usize;
+    let sem_off = r_u32(data, 60)? as usize;
     let spawn_off = r_u32(data, 64)? as usize;
     let terrain_pos_off = r_u32(data, 68)? as usize;
     let mp_off = r_u32(data, 80)? as usize;
@@ -154,6 +174,70 @@ pub fn parse_ppd(data: &[u8]) -> Option<ParsedPpd> {
                         end_rot: er,
                         length,
                     });
+                }
+            }
+        }
+    }
+
+    // Signs (v21..v26: token(8), pos(12), rot(16), model(8) => stride >= 44B)
+    if sign_cnt > 0 && sign_off < sem_off && sem_off <= data.len() {
+        let stride = (sem_off - sign_off) / sign_cnt;
+        if stride >= 36 {
+            for i in 0..sign_cnt {
+                let o = sign_off + i * stride;
+                if o + 36 > data.len() {
+                    break;
+                }
+                let sign_token_raw = u64::from_le_bytes([
+                    data[o], data[o + 1], data[o + 2], data[o + 3],
+                    data[o + 4], data[o + 5], data[o + 6], data[o + 7],
+                ]);
+                let pos = [
+                    r_f32(data, o + 8).unwrap_or(0.0),
+                    r_f32(data, o + 12).unwrap_or(0.0),
+                    r_f32(data, o + 16).unwrap_or(0.0),
+                ];
+                let rot = [
+                    r_f32(data, o + 20).unwrap_or(1.0),
+                    r_f32(data, o + 24).unwrap_or(0.0),
+                    r_f32(data, o + 28).unwrap_or(0.0),
+                    r_f32(data, o + 32).unwrap_or(0.0),
+                ];
+                if pos.iter().all(|v| v.is_finite() && v.abs() < 5000.0) {
+                    out.signs.push(PpdSign { sign_token_raw, pos, rot });
+                }
+            }
+        }
+    }
+
+    // Semaphores (v21..v26: pos(12), rot(16), type(4), id(4) => stride >= 36B)
+    if sem_cnt > 0 && sem_off < spawn_off && spawn_off <= data.len() {
+        let stride = (spawn_off - sem_off) / sem_cnt;
+        if stride >= 32 {
+            for i in 0..sem_cnt {
+                let o = sem_off + i * stride;
+                if o + 32 > data.len() {
+                    break;
+                }
+                let pos = [
+                    r_f32(data, o).unwrap_or(0.0),
+                    r_f32(data, o + 4).unwrap_or(0.0),
+                    r_f32(data, o + 8).unwrap_or(0.0),
+                ];
+                let rot = [
+                    r_f32(data, o + 12).unwrap_or(1.0),
+                    r_f32(data, o + 16).unwrap_or(0.0),
+                    r_f32(data, o + 20).unwrap_or(0.0),
+                    r_f32(data, o + 24).unwrap_or(0.0),
+                ];
+                let sem_type = r_u32(data, o + 28).unwrap_or(0);
+                let sem_id = if stride >= 36 && o + 36 <= data.len() {
+                    r_u32(data, o + 32).unwrap_or(0)
+                } else {
+                    0
+                };
+                if pos.iter().all(|v| v.is_finite() && v.abs() < 5000.0) {
+                    out.semaphores.push(PpdSemaphore { pos, rot, sem_type, sem_id });
                 }
             }
         }
@@ -289,6 +373,10 @@ pub struct PpdAlignResult {
     pub spawn_pois: Vec<([f32; 3], u8, &'static str, &'static str, &'static str)>,
     /// `(kind, avg_y, world_xz_ring)` where `kind`: `1=park/grass, 2=building_zone, 3=urban_yard, 4=farmland`.
     pub map_polys: Vec<(u8, f32, Vec<[f32; 2]>)>,
+    /// `(world_pos, bearing_deg, sem_type)`
+    pub semaphores: Vec<([f32; 3], f32, u32)>,
+    /// `(world_pos, bearing_deg, sign_token_raw)`
+    pub signs: Vec<([f32; 3], f32, u64)>,
     pub world_model_origin: [f32; 3],
     pub world_model_yaw_rad: f32,
     pub max_port_err_m: f32,
@@ -517,6 +605,8 @@ pub fn align_ppd_ordered(
             curves: Vec::new(),
             spawn_pois: Vec::new(),
             map_polys: Vec::new(),
+            semaphores: Vec::new(),
+            signs: Vec::new(),
             world_model_origin: world_nodes.first().map(|w| w.0).unwrap_or([0.0, 0.0, 0.0]),
             world_model_yaw_rad: 0.0,
             max_port_err_m: 0.0,
@@ -713,10 +803,34 @@ fn transform_ppd_with_rot(
         }
     }
 
+    let semaphores: Vec<([f32; 3], f32, u32)> = ppd
+        .semaphores
+        .iter()
+        .map(|s| {
+            let wp = to_world(s.pos);
+            let wf = rot_y(quat_fwd_wxyz(s.rot), cos_a, sin_a);
+            let bearing = wf[0].atan2(-wf[2]).to_degrees().rem_euclid(360.0);
+            (wp, bearing, s.sem_type)
+        })
+        .collect();
+
+    let signs: Vec<([f32; 3], f32, u64)> = ppd
+        .signs
+        .iter()
+        .map(|s| {
+            let wp = to_world(s.pos);
+            let wf = rot_y(quat_fwd_wxyz(s.rot), cos_a, sin_a);
+            let bearing = wf[0].atan2(-wf[2]).to_degrees().rem_euclid(360.0);
+            (wp, bearing, s.sign_token_raw)
+        })
+        .collect();
+
     PpdAlignResult {
         curves,
         spawn_pois,
         map_polys,
+        semaphores,
+        signs,
         world_model_origin,
         world_model_yaw_rad,
         max_port_err_m,
@@ -737,6 +851,8 @@ mod tests {
                 PpdNode { pos: [0.0, 0.0, 18.0], dir: [0.0, 0.0, -1.0] },
             ],
             nav_curves: vec![],
+            signs: vec![],
+            semaphores: vec![],
             spawn_points: vec![],
             map_points: vec![
                 PpdMapPoint {

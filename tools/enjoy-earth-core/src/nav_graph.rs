@@ -11,6 +11,12 @@ pub const NODE_FLAG_ROUNDABOUT: u32 = 1 << 2;
 pub const NODE_FLAG_TOLL: u32 = 1 << 3;
 pub const NODE_FLAG_FERRY_PORT: u32 = 1 << 4;
 pub const NODE_FLAG_IC_JCT: u32 = 1 << 5;
+pub const NODE_FLAG_STOP: u32 = 1 << 6;
+pub const NODE_FLAG_YIELD: u32 = 1 << 7;
+pub const NODE_FLAG_RAILWAY: u32 = 1 << 8;
+pub const NODE_FLAG_SPEED_CAMERA: u32 = 1 << 9;
+pub const NODE_FLAG_NO_TRUCKS: u32 = 1 << 10;
+pub const NODE_FLAG_NO_OVERTAKING: u32 = 1 << 11;
 
 pub const EDGE_FLAG_HIGHWAY: u8 = 1 << 0;
 pub const EDGE_FLAG_FERRY: u8 = 1 << 1;
@@ -369,6 +375,53 @@ pub fn build_nav_graph(sectors: &[ParsedSector], driving_side: u8) -> NavGraph {
                         name: pf.token.clone(),
                     });
                 }
+            }
+        }
+    }
+
+    // Attach real traffic control flags (signals, speed cameras, STOP, yield, railway, no_trucks)
+    // to nearest 3D nav nodes within horizontal <= 25m and vertical <= 4m.
+    for sec in sectors {
+        for tc in &sec.traffic_controls {
+            let nflag = match tc.kind.as_str() {
+                "signal" => NODE_FLAG_SIGNAL,
+                "speed_camera" => NODE_FLAG_SPEED_CAMERA,
+                "stop" => NODE_FLAG_STOP,
+                "yield" => NODE_FLAG_YIELD,
+                "railway" => NODE_FLAG_RAILWAY,
+                "no_trucks" => NODE_FLAG_NO_TRUCKS,
+                "no_overtake" => NODE_FLAG_NO_OVERTAKING,
+                _ => 0,
+            };
+            if nflag == 0 {
+                continue;
+            }
+            let cx = (tc.pos[0] / 1.5).round() as i32;
+            let cy = (tc.pos[1] / 2.5).round() as i32;
+            let cz = (tc.pos[2] / 1.5).round() as i32;
+            let mut best_id: Option<u32> = None;
+            let mut best_d2 = 25.0f32 * 25.0f32;
+            for dy_c in -2..=2 {
+                for dz_c in -16..=16 {
+                    for dx_c in -16..=16 {
+                        if let Some(cands) = index.by_cell3d.get(&(cx + dx_c, cy + dy_c, cz + dz_c)) {
+                            for &nid in cands {
+                                let node = &index.nodes[nid as usize];
+                                if (node.y_alt - tc.pos[1]).abs() > 4.0 {
+                                    continue;
+                                }
+                                let d2 = (node.x - tc.pos[0]).powi(2) + (node.z - tc.pos[2]).powi(2);
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    best_id = Some(nid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(nid) = best_id {
+                index.nodes[nid as usize].flags |= nflag;
             }
         }
     }

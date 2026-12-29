@@ -27,6 +27,7 @@ import {
 import { QrCodeSvg } from "../components/QrCodeSvg";
 import { PeripheralManagerPanel } from "../components/PeripheralManagerPanel";
 import { DashcamSettingsPanel } from "../components/DashcamSettingsPanel";
+import { Local3dSettingsPanel } from "../components/Local3dSettingsPanel";
 import type {
   CompanionInfo,
   DesktopFeatureFlags,
@@ -1838,6 +1839,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         )}
+
+        <Local3dSettingsPanel />
 
         {canExtractEarthMap === true && (
           <FounderEarthSyncPanel

@@ -21,6 +21,37 @@ pub struct RoadLookDef {
     pub is_bridge: bool,
     pub is_tunnel: bool,
     pub is_toll: bool,
+    pub material_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CountrySpeedLimit {
+    pub urban_kph: u8,
+    pub local_kph: u8,
+    pub expressway_kph: u8,
+    pub motorway_kph: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignKind {
+    SpeedLimit(u8),
+    SpeedCamera { is_fake: bool },
+    Stop,
+    Yield,
+    NoOvertaking,
+    RailwayCrossing,
+    NoTrucks,
+    HeightLimit(u16),
+    WeightLimit(u16),
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignDef {
+    pub token: String,
+    pub kind: SignKind,
+    pub model_path: Option<String>,
+    pub raw_desc: String,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +112,10 @@ pub struct SiiDefs {
     pub map_data: Option<MapDataDef>,
     pub locale_ja: HashMap<String, String>,
     pub country_driving_left: HashMap<String, bool>,
+    pub country_speed_limits: HashMap<String, CountrySpeedLimit>,
+    pub sign_defs: HashMap<String, SignDef>,
+    pub traffic_rules: HashMap<String, u8>,
+    pub semaphore_models: HashMap<String, String>,
 }
 
 fn extract_quoted(line: &str) -> Option<String> {
@@ -228,6 +263,12 @@ impl SiiDefs {
                     defs.parse_building_schemes(&text);
                 } else if name.starts_with("overlay") {
                     defs.parse_overlays(&text);
+                } else if name.starts_with("sign") {
+                    defs.parse_signs(&text);
+                } else if name.starts_with("traffic_rules") {
+                    defs.parse_traffic_rules(&text);
+                } else if name.starts_with("semaphore_model") {
+                    defs.parse_semaphore_models(&text);
                 }
             }
         }
@@ -315,7 +356,7 @@ impl SiiDefs {
             }
         }
 
-        // 4. def/country/*.sui + def/country.sii
+        // 4. def/country/*.sui + def/country.sii + def/country/*/speed_limits.sii
         if let Ok(entries) = vfs.list_dir("def/country") {
             for e in entries {
                 if !e.is_dir && (e.name.ends_with(".sui") || e.name.ends_with(".sii")) {
@@ -323,6 +364,13 @@ impl SiiDefs {
                     if let Ok(bytes) = vfs.read_file(&path) {
                         let text = String::from_utf8_lossy(&bytes);
                         defs.parse_countries(&text);
+                    }
+                } else if e.is_dir {
+                    let country_key = e.name.to_lowercase();
+                    let sl_path = format!("def/country/{}/speed_limits.sii", e.name);
+                    if let Ok(bytes) = vfs.read_file(&sl_path) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        defs.parse_country_speed_limits(&country_key, &text);
                     }
                 }
             }
@@ -409,6 +457,7 @@ impl SiiDefs {
         let mut lanes_right: u8 = 0;
         let mut lane_types: Vec<String> = Vec::new();
         let mut is_dirt = false;
+        let mut material_hint: Option<String> = None;
 
         let flush = |defs: &mut SiiDefs,
                      tok: String,
@@ -423,7 +472,8 @@ impl SiiDefs {
                      ll: u8,
                      lr: u8,
                      ltypes: &[String],
-                     dirt: bool| {
+                     dirt: bool,
+                     mat_hint: Option<String>| {
             let oneway = (ll == 0 && lr > 0) || (lr == 0 && ll > 0) || tok.contains("ow");
             let lanes_fwd = if lr > 0 { lr } else { 1 };
             let lanes_bwd = if oneway { 0 } else if ll > 0 { ll } else { 1 };
@@ -471,6 +521,7 @@ impl SiiDefs {
                     is_bridge,
                     is_tunnel,
                     is_toll,
+                    material_hint: mat_hint,
                 },
             );
         };
@@ -497,6 +548,7 @@ impl SiiDefs {
                         lanes_right,
                         &lane_types,
                         is_dirt,
+                        material_hint.take(),
                     );
                 }
                 cur_tok = parse_unit_token(t, "road.");
@@ -512,6 +564,7 @@ impl SiiDefs {
                 lanes_right = 0;
                 lane_types.clear();
                 is_dirt = false;
+                material_hint = None;
                 continue;
             }
 
@@ -533,6 +586,7 @@ impl SiiDefs {
                             lanes_right,
                             &lane_types,
                             is_dirt,
+                            material_hint.take(),
                         );
                     }
                 } else if t.starts_with("name:") {
@@ -573,6 +627,13 @@ impl SiiDefs {
                     lanes_right = lanes_right.saturating_add(1);
                     if let Some(val) = extract_after_colon(t) {
                         lane_types.push(val.to_string());
+                    }
+                } else if t.starts_with("material:") && material_hint.is_none() {
+                    if let Some(v) = extract_quoted(t) {
+                        let norm = v.trim_start_matches('/').to_string();
+                        if !norm.is_empty() {
+                            material_hint = Some(norm);
+                        }
                     }
                 }
             }
@@ -1024,6 +1085,267 @@ impl SiiDefs {
                 } else if t.starts_with("leftside_traffic:") {
                     if let Some(v) = extract_after_colon(t) {
                         left_hand = v.eq_ignore_ascii_case("true");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_country_speed_limits(&mut self, country_key: &str, text: &str) {
+        let mut in_truck = false;
+        let mut current_lane = String::new();
+        let mut cur_limit: Option<u8> = None;
+        let mut sl = CountrySpeedLimit::default();
+
+        let apply_limit = |sl: &mut CountrySpeedLimit, lane: &str, kph: u8| {
+            let l = lane.to_lowercase();
+            if l.contains("motorway") || l.contains("highway") || l.contains("freeway") {
+                if sl.motorway_kph == 0 || kph < sl.motorway_kph {
+                    sl.motorway_kph = kph;
+                }
+            } else if l.contains("expressway") || l.contains("dual") {
+                if sl.expressway_kph == 0 || kph < sl.expressway_kph {
+                    sl.expressway_kph = kph;
+                }
+            } else if l.contains("urban") || l.contains("city") {
+                if sl.urban_kph == 0 || kph < sl.urban_kph {
+                    sl.urban_kph = kph;
+                }
+            } else if l.contains("local") || l.contains("no_urban") || l.contains("country") {
+                if sl.local_kph == 0 || kph < sl.local_kph {
+                    sl.local_kph = kph;
+                }
+            }
+        };
+
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("vehicle_speed_class:") {
+                let lc = t.to_lowercase();
+                in_truck = lc.contains("truck");
+            } else if t.starts_with("lane_speed_class[") {
+                if let Some(val) = extract_after_colon(t) {
+                    current_lane = val.trim_matches('"').to_string();
+                }
+            } else if t.starts_with("limit[") {
+                if let Some(v) = parse_f32_prop(t) {
+                    if (15.0..=150.0).contains(&v) {
+                        cur_limit = Some(v.round() as u8);
+                    }
+                }
+            } else if t.starts_with("urban_limit[") {
+                if in_truck {
+                    if let Some(v) = parse_f32_prop(t) {
+                        if (15.0..=100.0).contains(&v) {
+                            sl.urban_kph = v.round() as u8;
+                        }
+                    }
+                }
+            } else if t.starts_with('}') {
+                if in_truck {
+                    if let Some(kph) = cur_limit.take() {
+                        if !current_lane.is_empty() {
+                            apply_limit(&mut sl, &current_lane, kph);
+                        }
+                    }
+                } else {
+                    cur_limit = None;
+                }
+                current_lane.clear();
+            }
+        }
+        if sl.motorway_kph > 0 || sl.local_kph > 0 || sl.expressway_kph > 0 || sl.urban_kph > 0 {
+            self.country_speed_limits.insert(country_key.to_string(), sl);
+        }
+    }
+
+    pub fn parse_traffic_rules(&mut self, text: &str) {
+        let mut cur_tok: Option<String> = None;
+        let mut num_val: Option<u8> = None;
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.contains("traffic_rule.") && t.contains(':') {
+                cur_tok = parse_unit_token(t, "traffic_rule.");
+                num_val = None;
+                continue;
+            }
+            if let Some(ref tok) = cur_tok {
+                if t.starts_with('}') {
+                    let tok_owned = tok.clone();
+                    if let Some(kph) = num_val.take() {
+                        self.traffic_rules.insert(tok_owned, kph);
+                    } else if let Some(rest) = tok_owned.strip_prefix("limit_") {
+                        if let Ok(n) = rest.split('_').next().unwrap_or("").parse::<u8>() {
+                            if (10..=150).contains(&n) {
+                                self.traffic_rules.insert(tok_owned, n);
+                            }
+                        }
+                    }
+                    cur_tok = None;
+                } else if t.starts_with("num_params[") {
+                    if let Some(v) = parse_f32_prop(t) {
+                        if (10.0..=150.0).contains(&v) {
+                            num_val = Some(v.round() as u8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_signs(&mut self, text: &str) {
+        let mut cur_tok: Option<String> = None;
+        let mut desc = String::new();
+        let mut model_path: Option<String> = None;
+        let mut traffic_rule = String::new();
+
+        let classify = |tok: &str, desc: &str, rule: &str| -> SignKind {
+            let combined = format!("{tok} {desc} {rule}").to_lowercase();
+            // Speed cameras (ETS2 speedcamera_* & *_fake)
+            if combined.contains("speedcamera")
+                || combined.contains("speed_camera")
+                || combined.contains("radar_camera")
+                || combined.contains("gatso")
+            {
+                let is_fake = combined.contains("fake") || combined.contains("dummy");
+                return SignKind::SpeedCamera { is_fake };
+            }
+            // Stop / Yield / Railway
+            if combined.contains("stop_sign")
+                || combined.contains("/stop")
+                || combined.contains(" stop ")
+                || tok.contains("stop")
+                || rule.contains("stop")
+            {
+                if !combined.contains("bus_stop") && !combined.contains("truck_stop") && !combined.contains("rest_stop") {
+                    return SignKind::Stop;
+                }
+            }
+            if combined.contains("give_way")
+                || combined.contains("giveway")
+                || combined.contains("yield")
+                || rule.contains("yield")
+            {
+                return SignKind::Yield;
+            }
+            if combined.contains("railway")
+                || combined.contains("rail_cross")
+                || combined.contains("rr_cross")
+                || combined.contains("level_crossing")
+                || combined.contains("crossing_rail")
+            {
+                return SignKind::RailwayCrossing;
+            }
+            if combined.contains("no_overtak") || combined.contains("overtaking_prohibited") {
+                return SignKind::NoOvertaking;
+            }
+            if combined.contains("no_truck")
+                || combined.contains("no_hgv")
+                || combined.contains("truck_prohibited")
+                || combined.contains("no_heavy")
+            {
+                return SignKind::NoTrucks;
+            }
+            // Speed limit signs (extract integer 20..=140)
+            if combined.contains("speed") || combined.contains("limit_") || rule.starts_with("traffic_rule.limit_") {
+                for raw in combined.split(|c: char| !c.is_ascii_digit()) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    if let Ok(n) = raw.parse::<u16>() {
+                        if (20..=140).contains(&n) && n % 5 == 0 {
+                            return SignKind::SpeedLimit(n as u8);
+                        }
+                    }
+                }
+            }
+            SignKind::Other
+        };
+
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("sign_model") && t.contains("sign.") {
+                cur_tok = parse_unit_token(t, "sign.");
+                desc.clear();
+                model_path = None;
+                traffic_rule.clear();
+                continue;
+            }
+            if cur_tok.is_some() {
+                if t.starts_with('}') {
+                    if let Some(tok) = cur_tok.take() {
+                        let kind = classify(&tok, &desc, &traffic_rule);
+                        self.sign_defs.insert(
+                            tok.clone(),
+                            SignDef {
+                                token: tok,
+                                kind,
+                                model_path: model_path.take(),
+                                raw_desc: desc.clone(),
+                            },
+                        );
+                    }
+                } else if t.starts_with("sign_name:") || t.starts_with("model_desc:") {
+                    if let Some(v) = extract_quoted(t) {
+                        if t.starts_with("model_desc:") {
+                            let norm = v.trim_start_matches('/').to_string();
+                            model_path = Some(if norm.ends_with(".pmd") {
+                                norm
+                            } else if let Some(stem) = norm.strip_suffix(".pmg") {
+                                format!("{stem}.pmd")
+                            } else {
+                                format!("{norm}.pmd")
+                            });
+                        }
+                        if !desc.is_empty() {
+                            desc.push(' ');
+                        }
+                        desc.push_str(&v);
+                    }
+                } else if t.starts_with("traffic_rule:") {
+                    if let Some(v) = extract_after_colon(t) {
+                        traffic_rule = v.trim_matches('"').to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn parse_semaphore_models(&mut self, text: &str) {
+        let mut cur_tok: Option<String> = None;
+        let mut model_path: Option<String> = None;
+        for raw_line in text.lines() {
+            let t = strip_comment(raw_line);
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("tr_semaphore_model") && t.contains("tr_sem_mdl.") {
+                cur_tok = parse_unit_token(t, "tr_sem_mdl.");
+                model_path = None;
+                continue;
+            }
+            if cur_tok.is_some() {
+                if t.starts_with('}') {
+                    if let Some(tok) = cur_tok.take() {
+                        if let Some(p) = model_path.take() {
+                            self.semaphore_models.insert(tok, p);
+                        }
+                    }
+                } else if t.starts_with("model:") {
+                    if let Some(v) = extract_quoted(t) {
+                        let norm = v.trim_start_matches('/').to_string();
+                        if !norm.is_empty() {
+                            model_path = Some(norm);
+                        }
                     }
                 }
             }

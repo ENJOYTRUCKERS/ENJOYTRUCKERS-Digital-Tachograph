@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::ppd::{align_ppd_ordered, PpdCache};
-use crate::sii::SiiDefs;
+use crate::sii::{SiiDefs, SignKind};
 
 pub const ROAD_FLAG_BRIDGE: u8 = 1 << 0;
 pub const ROAD_FLAG_TUNNEL: u8 = 1 << 1;
@@ -106,6 +106,18 @@ pub struct PlacedModel {
     pub is_prefab: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedTrafficControl {
+    pub pos: [f32; 3],
+    pub bearing_deg: f32,
+    pub kind: String,
+    pub value: u16,
+    pub is_fake: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedSector {
     pub sx: i32,
@@ -118,7 +130,98 @@ pub struct ParsedSector {
     pub areas: Vec<ParsedArea>,
     pub terrain_samples: Vec<[f32; 3]>,
     pub pois: Vec<ParsedPoi>,
+    pub traffic_controls: Vec<ParsedTrafficControl>,
     pub ferry_ports: Vec<(String, [f32; 3])>,
+}
+
+fn sign_kind_to_traffic_control(
+    kind: &SignKind,
+    pos: [f32; 3],
+    bearing_deg: f32,
+) -> Option<ParsedTrafficControl> {
+    match *kind {
+        SignKind::SpeedLimit(kph) => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "speed_limit".to_string(),
+            value: kph as u16,
+            is_fake: false,
+            icon_key: Some(format!("tc/speed_{}", ((kph + 5) / 10 * 10).clamp(30, 130))),
+        }),
+        SignKind::SpeedCamera { is_fake } => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: if is_fake {
+                "speed_camera_fake".to_string()
+            } else {
+                "speed_camera".to_string()
+            },
+            value: 0,
+            is_fake,
+            icon_key: Some(if is_fake {
+                "tc/speed_camera_fake".to_string()
+            } else {
+                "tc/speed_camera".to_string()
+            }),
+        }),
+        SignKind::Stop => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "stop".to_string(),
+            value: 0,
+            is_fake: false,
+            icon_key: Some("tc/stop".to_string()),
+        }),
+        SignKind::Yield => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "yield".to_string(),
+            value: 0,
+            is_fake: false,
+            icon_key: Some("tc/yield".to_string()),
+        }),
+        SignKind::NoOvertaking => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "no_overtake".to_string(),
+            value: 0,
+            is_fake: false,
+            icon_key: Some("tc/no_overtake".to_string()),
+        }),
+        SignKind::RailwayCrossing => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "railway".to_string(),
+            value: 0,
+            is_fake: false,
+            icon_key: Some("tc/railway".to_string()),
+        }),
+        SignKind::NoTrucks => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "no_trucks".to_string(),
+            value: 0,
+            is_fake: false,
+            icon_key: Some("tc/no_trucks".to_string()),
+        }),
+        SignKind::HeightLimit(cm) => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "height_limit".to_string(),
+            value: cm,
+            is_fake: false,
+            icon_key: None,
+        }),
+        SignKind::WeightLimit(kg) => Some(ParsedTrafficControl {
+            pos,
+            bearing_deg,
+            kind: "weight_limit".to_string(),
+            value: kg,
+            is_fake: false,
+            icon_key: None,
+        }),
+        SignKind::Other => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1158,6 +1261,26 @@ pub fn parse_sector_files_with_ppd(
                                 company_token: None,
                             });
                         }
+                        for (sem_pos, sem_bearing, sem_type) in aligned.semaphores {
+                            out.traffic_controls.push(ParsedTrafficControl {
+                                pos: sem_pos,
+                                bearing_deg: sem_bearing,
+                                kind: "signal".to_string(),
+                                value: sem_type.min(u16::MAX as u32) as u16,
+                                is_fake: false,
+                                icon_key: Some("tc/signal".to_string()),
+                            });
+                        }
+                        for (sg_pos, sg_bearing, sg_tok_raw) in aligned.signs {
+                            let sg_tok = decode_token(sg_tok_raw);
+                            if let Some(sdef) = defs.sign_defs.get(&sg_tok) {
+                                if let Some(tc) =
+                                    sign_kind_to_traffic_control(&sdef.kind, sg_pos, sg_bearing)
+                                {
+                                    out.traffic_controls.push(tc);
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1493,6 +1616,51 @@ pub fn parse_sector_files_with_ppd(
                     }
                 }
             }
+            36 if chunk.len() >= 65 => {
+                // Real SCS Sign item (speed limit, speed camera, STOP, yield, railway, no overtake, no trucks)
+                let Some(tok_raw) = read_u64_le(chunk, 57) else {
+                    continue;
+                };
+                let tok = decode_token(tok_raw);
+                let node = if chunk.len() >= 73 {
+                    read_u64_le(chunk, 65)
+                        .and_then(|u| base.nodes.get(&u))
+                        .or_else(|| nlist.first().and_then(|(u, _)| base.nodes.get(u)))
+                } else {
+                    nlist.first().and_then(|(u, _)| base.nodes.get(u))
+                };
+                let Some(n) = node else {
+                    continue;
+                };
+                let bearing = quat_yaw(n).to_degrees().rem_euclid(360.0);
+                if let Some(sdef) = defs.sign_defs.get(&tok) {
+                    if let Some(tc) = sign_kind_to_traffic_control(&sdef.kind, [n.x, n.y, n.z], bearing)
+                    {
+                        out.traffic_controls.push(tc);
+                    }
+                } else {
+                    let lc = tok.to_lowercase();
+                    if lc.contains("speedcam") || lc.contains("radar_cam") {
+                        let is_fake = lc.contains("fake") || lc.contains("dummy");
+                        out.traffic_controls.push(ParsedTrafficControl {
+                            pos: [n.x, n.y, n.z],
+                            bearing_deg: bearing,
+                            kind: if is_fake {
+                                "speed_camera_fake".to_string()
+                            } else {
+                                "speed_camera".to_string()
+                            },
+                            value: 0,
+                            is_fake,
+                            icon_key: Some(if is_fake {
+                                "tc/speed_camera_fake".to_string()
+                            } else {
+                                "tc/speed_camera".to_string()
+                            }),
+                        });
+                    }
+                }
+            }
             42 if chunk.len() >= 65 => {
                 // MapArea polygon
                 let ncnt = read_u32_le(chunk, 57).unwrap_or(0) as usize;
@@ -1633,6 +1801,29 @@ pub fn parse_sector_files_with_ppd(
                                         is_prefab: false,
                                     });
                                 }
+                            }
+                            let model_lc = format!("{tok} {desc}").to_lowercase();
+                            if model_lc.contains("speedcamera")
+                                || model_lc.contains("speed_camera")
+                                || model_lc.contains("radar_camera")
+                            {
+                                let is_fake = model_lc.contains("fake") || model_lc.contains("dummy");
+                                out.traffic_controls.push(ParsedTrafficControl {
+                                    pos: [node.x, node.y, node.z],
+                                    bearing_deg: yaw.to_degrees().rem_euclid(360.0),
+                                    kind: if is_fake {
+                                        "speed_camera_fake".to_string()
+                                    } else {
+                                        "speed_camera".to_string()
+                                    },
+                                    value: 0,
+                                    is_fake,
+                                    icon_key: Some(if is_fake {
+                                        "tc/speed_camera_fake".to_string()
+                                    } else {
+                                        "tc/speed_camera".to_string()
+                                    }),
+                                });
                             }
                             if let Some(prop_kind) = classify_prop_model(desc, &tok) {
                                 let height_m = defs

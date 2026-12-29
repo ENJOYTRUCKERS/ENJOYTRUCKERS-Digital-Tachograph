@@ -2692,6 +2692,10 @@ function App() {
       } else if (roadType === "local" || roadType === "city") {
         playDtsPhrase("road_local", voiceEnabledRef.current);
       }
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: "ENJOY_ROAD_MODE_CHANGE", payload: { mode: roadType } },
+        "*"
+      );
       scheduleAutoReturnToGame();
     } catch (e) {
       console.error(e);
@@ -3801,6 +3805,7 @@ function App() {
             null
           }
           upcomingEvent={dispatchEvents[0] || null}
+          voiceEnabled={voiceEnabled && featureFlags.feat_voice_guidance}
           onRequestToggleFullScreen={requestNavFullscreen}
           onNavigate={navigateTo}
         />

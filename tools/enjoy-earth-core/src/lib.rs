@@ -12,6 +12,7 @@ pub mod ppd;
 pub mod sector;
 pub mod sii;
 pub mod terrain;
+pub mod vehicle_mesh;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
@@ -887,6 +888,46 @@ fn dedup_radius_m(kind: u8) -> f32 {
     }
 }
 
+fn deduplicate_traffic_controls(sectors: &[ParsedSector]) -> Vec<crate::sector::ParsedTrafficControl> {
+    let mut out: Vec<crate::sector::ParsedTrafficControl> = Vec::new();
+    let mut buckets: HashMap<(String, i32, i32, i32), Vec<usize>> = HashMap::new();
+    for sec in sectors {
+        for tc in &sec.traffic_controls {
+            let cell_m = if tc.kind == "signal" { 12.0 } else { 8.0 };
+            let cx = (tc.pos[0] / cell_m).round() as i32;
+            let cy = (tc.pos[1] / 6.0).round() as i32;
+            let cz = (tc.pos[2] / cell_m).round() as i32;
+            let mut dup = false;
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(list) = buckets.get(&(tc.kind.clone(), cx + dx, cy, cz + dz)) {
+                        for &idx in list {
+                            let o = &out[idx];
+                            let d2 = (o.pos[0] - tc.pos[0]).powi(2) + (o.pos[2] - tc.pos[2]).powi(2);
+                            if d2 <= cell_m * cell_m && o.value == tc.value {
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if dup {
+                        break;
+                    }
+                }
+                if dup {
+                    break;
+                }
+            }
+            if !dup {
+                let idx = out.len();
+                out.push(tc.clone());
+                buckets.entry((tc.kind.clone(), cx, cy, cz)).or_default().push(idx);
+            }
+        }
+    }
+    out
+}
+
 fn deduplicate_pois(sectors: &[ParsedSector]) -> Vec<ParsedPoi> {
     let mut seen_cities: HashSet<String> = HashSet::new();
     let mut spatial_buckets: HashMap<(u8, String, i32, i32), Vec<usize>> = HashMap::new();
@@ -1506,6 +1547,13 @@ where
     let poi_bytes = encode_pois(&all_pois)?;
     fs::write(cfg.out_dir.join("nav/pois.bin"), poi_bytes)?;
     extract_post_assets(&vfs, &defs, &all_pois, &cfg.out_dir)?;
+
+    let traffic_controls = deduplicate_traffic_controls(&parsed_sectors);
+    fs::write(
+        cfg.out_dir.join("assets/traffic-controls.json"),
+        serde_json::to_vec(&traffic_controls)
+            .map_err(|e| CoreError::Protocol(format!("serialize traffic-controls.json: {e}")))?,
+    )?;
 
     let ferry_conns = build_ferry_connections_json(&parsed_sectors, &defs);
     if !ferry_conns.is_empty() {

@@ -9,6 +9,7 @@ pub mod game_audio;
 pub mod geofence;
 pub mod hardware_peripherals;
 pub mod in_game_bridge;
+pub mod local_3d_cache;
 pub mod mp4_concat;
 pub mod native_capture;
 pub mod overlay;
@@ -1512,6 +1513,7 @@ pub fn run() {
             self_updater_enabled,
         ))
         .setup(move |app| {
+            app.manage(local_3d_cache::Local3dManager::start(app.handle()));
             let args: Vec<String> = std::env::args().collect();
             let start_minimized = args.contains(&"--minimized".to_string())
                 || auto_updater::consume_restore_hidden_marker(&app.handle());
@@ -2121,6 +2123,9 @@ pub fn run() {
             native_capture::start_native_academy_recording,
             native_capture::capture_native_academy_frame,
             native_capture::stop_native_academy_recording,
+            local_3d_cache::get_local_3d_status,
+            local_3d_cache::set_local_3d_settings,
+            local_3d_cache::clear_local_3d_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
