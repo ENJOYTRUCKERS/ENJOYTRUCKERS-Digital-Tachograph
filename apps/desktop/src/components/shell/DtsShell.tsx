@@ -82,6 +82,10 @@ export const DtsShell: React.FC<DtsShellProps> = ({
     });
 
     const showBarAbove = inCabProfile.y >= 44;
+    const LOGICAL_WIDTH = 800;
+    const LOGICAL_HEIGHT = 480;
+    const scaleX = inCabProfile.width / LOGICAL_WIDTH;
+    const scaleY = inCabProfile.height / LOGICAL_HEIGHT;
 
     return (
       <div
@@ -158,7 +162,7 @@ export const DtsShell: React.FC<DtsShellProps> = ({
             transformOrigin: tx.transformOrigin,
             filter: tx.filter,
           }}
-          className={`flex flex-col bg-black text-white font-sans overflow-hidden transition-opacity duration-200 motion-reduce:transition-none ${
+          className={`bg-black text-white font-sans overflow-hidden transition-opacity duration-200 motion-reduce:transition-none relative ${
             inCabInteractionMode
               ? "ring-2 ring-[#ff1155] shadow-[0_0_24px_rgba(255,17,85,0.4)]"
               : isSos
@@ -166,24 +170,35 @@ export const DtsShell: React.FC<DtsShellProps> = ({
                 : ""
           }`}
         >
-          {inCabPoweredOff && !inCabInteractionMode && (
-            <div className="absolute inset-0 z-50 bg-black pointer-events-none" aria-hidden="true" />
-          )}
-          {topBar}
-          <div className="flex-1 flex min-h-0 overflow-hidden">
-            <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-              <main className="flex-1 flex flex-col relative overflow-hidden min-h-0">
-                {children}
-              </main>
-              {bottomBar}
+          <div
+            data-testid="dts-incab-logical-canvas"
+            style={{
+              width: LOGICAL_WIDTH,
+              height: LOGICAL_HEIGHT,
+              transform: `scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`,
+              transformOrigin: "0 0",
+            }}
+            className="flex flex-col bg-black text-white font-sans overflow-hidden relative"
+          >
+            {inCabPoweredOff && !inCabInteractionMode && (
+              <div className="absolute inset-0 z-50 bg-black pointer-events-none" aria-hidden="true" />
+            )}
+            {topBar}
+            <div className="flex-1 flex min-h-0 overflow-hidden">
+              <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+                <main className="flex-1 flex flex-col relative overflow-hidden min-h-0">
+                  {children}
+                </main>
+                {bottomBar}
+              </div>
+              {rightSidebar}
             </div>
-            {rightSidebar}
+            {shutdownCountdownSec !== null && shutdownCountdownSec > 0 && (
+              <div className="absolute inset-x-0 bottom-0 z-40 bg-black/80 border-t border-[#ff1155]/60 px-3 py-1.5 text-center text-[11px] font-bold text-zinc-100">
+                エンジン停止検知：{Math.ceil(shutdownCountdownSec)}秒後に電源OFF
+              </div>
+            )}
           </div>
-          {shutdownCountdownSec !== null && shutdownCountdownSec > 0 && (
-            <div className="absolute inset-x-0 bottom-0 z-40 bg-black/80 border-t border-[#ff1155]/60 px-3 py-1.5 text-center text-[11px] font-bold text-zinc-100">
-              エンジン停止検知：{Math.ceil(shutdownCountdownSec)}秒後に電源OFF
-            </div>
-          )}
         </div>
       </div>
     );

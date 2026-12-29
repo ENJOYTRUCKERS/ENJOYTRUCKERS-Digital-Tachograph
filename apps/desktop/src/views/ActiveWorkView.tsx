@@ -134,6 +134,13 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
     workState.continuous_driving_seconds === 0 &&
     workState.break_bank_seconds === 0 &&
     workState.total_break_seconds > 0;
+  const isPreDriveIdleRest =
+    !is430ResetDone &&
+    workState.continuous_driving_seconds === 0 &&
+    workState.break_bank_seconds === 0 &&
+    workState.current_break_seconds === 0 &&
+    workState.total_break_seconds === 0 &&
+    elapsedSec > 0;
 
   const effectiveLabel = displayLabel || workState.work_status_label || "作業中";
   const isWashMode = workState.work_type === "wash" || effectiveLabel === "洗車中";
@@ -198,8 +205,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   // 1. Sub-screen: 燃料量入力 (#43-#49)
   if (subScreen === "fuel") {
     return (
-      <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0">
-        <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center text-white font-bold text-lg shrink-0">
+      <div className="flex-1 bg-black flex flex-col justify-between min-h-0">
+        <div className="h-11 bg-[#0c6b73] px-4 flex items-center text-white font-bold text-lg shrink-0">
           燃料量
         </div>
 
@@ -250,7 +257,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             onConfirm={() => setShowKeypad(false)}
           />
         ) : (
-          <div className="bg-[#222436] px-4 py-2.5 border-t border-[#32344a] flex items-center justify-between shrink-0">
+          <div className="bg-[#1a1b1f] px-4 py-2.5 border-t border-[#2c2e33] flex items-center justify-between shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -310,7 +317,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   // 2. Sub-screen: アラーム時間設定 (#56-#58)
   if (subScreen === "alarm") {
     return (
-      <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0">
+      <div className="flex-1 bg-black flex flex-col justify-between min-h-0">
         <div className="flex-1 flex flex-col items-center justify-center px-8 space-y-4">
           <div className="text-base font-bold text-white">
             1～120分の範囲で設定してください
@@ -340,7 +347,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             onConfirm={() => setShowKeypad(false)}
           />
         ) : (
-          <div className="bg-[#222436] px-4 py-2.5 border-t border-[#32344a] flex items-center justify-between shrink-0">
+          <div className="bg-[#1a1b1f] px-4 py-2.5 border-t border-[#2c2e33] flex items-center justify-between shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -375,8 +382,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   // 3. Sub-screen: 商品選択 (#76-#79)
   if (subScreen === "product") {
     return (
-      <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0">
-        <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center text-white font-bold text-lg shrink-0">
+      <div className="flex-1 bg-black flex flex-col justify-between min-h-0">
+        <div className="h-11 bg-[#0c6b73] px-4 flex items-center text-white font-bold text-lg shrink-0">
           商品選択
         </div>
 
@@ -424,7 +431,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             onConfirm={() => setShowKeypad(false)}
           />
         ) : (
-          <div className="bg-[#222436] px-4 py-2.5 border-t border-[#32344a] flex items-center justify-between shrink-0">
+          <div className="bg-[#1a1b1f] px-4 py-2.5 border-t border-[#2c2e33] flex items-center justify-between shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -457,8 +464,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   if (subScreen === "quantity") {
     const paddedCode = (productCode || "1").padStart(8, "0");
     return (
-      <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0">
-        <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center text-white font-bold text-lg shrink-0">
+      <div className="flex-1 bg-black flex flex-col justify-between min-h-0">
+        <div className="h-11 bg-[#0c6b73] px-4 flex items-center text-white font-bold text-lg shrink-0">
           個数トン数
         </div>
 
@@ -521,7 +528,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             onConfirm={() => setShowKeypad(false)}
           />
         ) : (
-          <div className="bg-[#222436] px-4 py-2.5 border-t border-[#32344a] flex items-center justify-between shrink-0">
+          <div className="bg-[#1a1b1f] px-4 py-2.5 border-t border-[#2c2e33] flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2">
               <button
                 type="button"
@@ -601,8 +608,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
   if (subScreen === "detail") {
     const paddedCode = (productCode || "1").padStart(8, "0");
     return (
-      <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between min-h-0">
-        <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center text-white font-bold text-lg shrink-0">
+      <div className="flex-1 bg-black flex flex-col justify-between min-h-0">
+        <div className="h-11 bg-[#0c6b73] px-4 flex items-center text-white font-bold text-lg shrink-0">
           詳細登録（荷主・オーダー）
         </div>
 
@@ -674,7 +681,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
             onConfirm={() => setDetailFocus("none")}
           />
         ) : (
-          <div className="bg-[#222436] px-4 py-2.5 border-t border-[#32344a] flex items-center justify-between shrink-0">
+          <div className="bg-[#1a1b1f] px-4 py-2.5 border-t border-[#2c2e33] flex items-center justify-between shrink-0">
             <button
               type="button"
               onClick={() => setSubScreen("quantity")}
@@ -769,6 +776,8 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
           <div className="mt-3 text-xs text-zinc-300">
             {is430ResetDone
               ? "430連続走行リセット済（次の走行開始まで 0:00）"
+              : isPreDriveIdleRest
+              ? "連続走行 0:00（走行開始後に430休憩を自動計測）"
               : `430有効休憩: ${Math.min(30, totalEffectiveBreakMin)}分 / 30分（${
                   splitQualified
                     ? "10分以上有効加算中"
@@ -991,7 +1000,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
 
       {showAlcoholModal && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="bg-[#121626] border border-[#3fa7da] rounded p-4 w-full max-w-sm space-y-3">
+          <div className="bg-[#141519] border border-[#0e7a82] rounded p-4 w-full max-w-sm space-y-3">
             <div className="flex items-center gap-2 text-[#64c4ed] font-bold text-base">
               <ShieldCheck className="w-5 h-5" />
               <span>乗務中アルコール測定（動画17）</span>
@@ -1014,7 +1023,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
               <button
                 type="button"
                 onClick={() => setShowAlcoholModal(false)}
-                className="bg-[#525074] hover:bg-[#62608a] text-white h-9 px-4 text-xs font-bold rounded-[2px]"
+                className="bg-[#3d3f44] hover:bg-[#4c4e54] text-white h-9 px-4 text-xs font-bold rounded-[2px]"
               >
                 取消
               </button>
@@ -1026,7 +1035,7 @@ export const ActiveWorkView: React.FC<ActiveWorkViewProps> = ({
                   setShowAlcoholModal(false);
                   showQuickToast(`測定記録: ${res.label}`);
                 }}
-                className="bg-gradient-to-b from-[#55b9ea] to-[#3999cb] text-white h-9 px-6 text-xs font-bold rounded-[2px]"
+                className="bg-[#0e7a82] hover:bg-[#1398a3] text-white h-9 px-6 text-xs font-bold rounded-[2px]"
               >
                 記録
               </button>

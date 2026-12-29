@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, Image as ImageIcon, X } from "lucide-react";
+import { playDtsChime, speakJapanese } from "../lib/voiceEngine";
 import type {
   DesktopFeatureFlags,
   DispatchEventItem,
@@ -18,6 +20,7 @@ interface NavViewProps {
   hazardWarningText: string | null;
   activeOrder: DispatchOrderItem | null;
   upcomingEvent: DispatchEventItem | null;
+  voiceEnabled?: boolean;
   onRequestToggleFullScreen: () => void;
   onNavigate: (view: DtsViewId) => void;
 }
@@ -32,11 +35,50 @@ export const NavView: React.FC<NavViewProps> = ({
   hazardWarningText,
   activeOrder,
   upcomingEvent,
+  voiceEnabled = true,
   onRequestToggleFullScreen,
   onNavigate,
 }) => {
   const [showParkingModal, setShowParkingModal] = useState(false);
   const [splitDispatchMode, setSplitDispatchMode] = useState(false);
+  const [local3dBridge, setLocal3dBridge] = useState<{
+    baseUrl?: string | null;
+    token?: string;
+    quality?: string;
+    enabled?: boolean;
+    games?: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    invoke<{
+      available: boolean;
+      enabled: boolean;
+      baseUrl: string | null;
+      token: string;
+      quality: string;
+      games: string[];
+      cacheBytes: number;
+      maxCacheBytes: number;
+    }>("get_local_3d_status")
+      .then((status) => {
+        if (!alive || !status?.baseUrl) return;
+        setLocal3dBridge(status);
+        iframeRef.current?.contentWindow?.postMessage(
+          {
+            type: "ENJOY_LOCAL_3D_BRIDGE",
+            payload: status,
+          },
+          "*"
+        );
+      })
+      .catch(() => {
+        // Running outside Tauri (web preview) — local 3D stays gracefully disabled
+      });
+    return () => {
+      alive = false;
+    };
+  }, [iframeRef]);
 
   const parkingImageUrl =
     activeOrder?.parkingImageUrl ||
@@ -59,7 +101,25 @@ export const NavView: React.FC<NavViewProps> = ({
   useEffect(() => {
     const onMsg = (ev: MessageEvent) => {
       const msg = ev.data;
-      if (!msg || typeof msg !== "object" || msg.type !== "ENJOY_NAV_UI_COMMAND") {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "ENJOY_NAV_VOICE_CUE" && msg.payload) {
+        if (!voiceEnabled) return;
+        const cue = msg.payload as {
+          textJa?: string;
+          chime?: "none" | "confirm" | "warning" | "alarm";
+          priority?: "low" | "normal" | "high";
+        };
+        if (cue.chime && cue.chime !== "none") {
+          playDtsChime(cue.chime, true);
+        }
+        if (cue.textJa) {
+          void speakJapanese(cue.textJa, true, {
+            interrupt: cue.priority === "high",
+          });
+        }
+        return;
+      }
+      if (msg.type !== "ENJOY_NAV_UI_COMMAND") {
         return;
       }
       switch (msg.command) {
@@ -91,6 +151,7 @@ export const NavView: React.FC<NavViewProps> = ({
     onNavigate,
     onRequestToggleFullScreen,
     parkingImageUrl,
+    voiceEnabled,
   ]);
 
   return (
@@ -119,6 +180,12 @@ export const NavView: React.FC<NavViewProps> = ({
               { type: "ENJOY_DESKTOP_VISIBILITY", visible: isVisible },
               "*"
             );
+            if (local3dBridge?.baseUrl) {
+              win.postMessage(
+                { type: "ENJOY_LOCAL_3D_BRIDGE", payload: local3dBridge },
+                "*"
+              );
+            }
             const stops = [
               ...(srcCity ? [{ kind: "load", label: srcCity }] : []),
               ...(activeOrder?.notes ? [{ kind: "rest", label: activeOrder.notes }] : []),

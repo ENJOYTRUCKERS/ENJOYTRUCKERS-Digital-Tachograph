@@ -58,4 +58,29 @@ describe("inCabPresets", () => {
       "dashboard_left",
     ]);
   });
+
+  it("clamps legacy pixel-only profiles without rel_x into an 800x480 viewport", () => {
+    const legacy = {
+      truck_id: "scania.s_2016",
+      x: 1075,
+      y: 604,
+      width: 420,
+      height: 252,
+      tilt_x_deg: 4,
+      tilt_y_deg: -10,
+      rotate_z_deg: 0,
+      perspective_px: 900,
+      corner_offsets: null,
+      opacity: 0.94,
+      bezel_enabled: false,
+      dimmer_enabled: true,
+      cabin_shake_strength: 0.35,
+      hide_on_pause: true,
+    };
+    const clamped = resolveInCabProfileForViewport("scania.s_2016", { "scania.s_2016": legacy }, 800, 480);
+    expect(clamped.x).toBeGreaterThanOrEqual(0);
+    expect(clamped.y).toBeGreaterThanOrEqual(0);
+    expect(clamped.x + clamped.width).toBeLessThanOrEqual(800);
+    expect(clamped.y + clamped.height).toBeLessThanOrEqual(480);
+  });
 });

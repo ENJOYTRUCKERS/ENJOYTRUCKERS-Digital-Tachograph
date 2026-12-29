@@ -113,6 +113,32 @@ struct GeoPoi {
     icon: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTrafficControl {
+    pos: [f32; 3],
+    #[serde(default)]
+    bearing_deg: f32,
+    kind: String,
+    #[serde(default)]
+    value: u16,
+    #[serde(default)]
+    is_fake: bool,
+    #[serde(default)]
+    icon_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GeoTrafficControl {
+    lng: f32,
+    lat: f32,
+    bearing_deg: f32,
+    kind: String,
+    value: u16,
+    is_fake: bool,
+    icon: String,
+}
+
 // ---------------------------------------------------------------------------
 // Mercator & Hilbert TileID helpers (PMTiles v3 spec)
 // ---------------------------------------------------------------------------
@@ -659,7 +685,7 @@ fn find_best_e2d_dir(dataset_dir: &Path) -> Option<PathBuf> {
 
 fn load_dataset_vectors(
     cfg: &PmtilesBuildConfig,
-) -> Result<(Vec<GeoRoad>, Vec<GeoPoly>, Vec<GeoPoi>, Vec<GeoBoundary>, [f64; 4]), CoreError> {
+) -> Result<(Vec<GeoRoad>, Vec<GeoPoly>, Vec<GeoPoi>, Vec<GeoTrafficControl>, Vec<GeoBoundary>, [f64; 4]), CoreError> {
     let e2d_dir = find_best_e2d_dir(&cfg.dataset_dir).ok_or_else(|| {
         CoreError::InvalidInput(format!(
             "no chunks2d/z{{4,3,2}} directory in {}",
@@ -821,6 +847,32 @@ fn load_dataset_vectors(
         }
     }
 
+    // Load extracted real traffic controls (signals, speed cameras, STOP, yield, railway, speed limits)
+    let mut traffic_controls = Vec::new();
+    let tc_path = cfg.dataset_dir.join("assets").join("traffic-controls.json");
+    if tc_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&tc_path) {
+            if let Ok(items) = serde_json::from_str::<Vec<RawTrafficControl>>(&raw) {
+                traffic_controls.reserve(items.len());
+                for it in items {
+                    let (lng, lat) = game_to_lng_lat(it.pos[0] as f64, it.pos[2] as f64, ds);
+                    if !lng.is_finite() || !lat.is_finite() {
+                        continue;
+                    }
+                    traffic_controls.push(GeoTrafficControl {
+                        lng: lng as f32,
+                        lat: lat as f32,
+                        bearing_deg: it.bearing_deg,
+                        kind: it.kind,
+                        value: it.value,
+                        is_fake: it.is_fake,
+                        icon: it.icon_key.unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+
     // Load optional WGS84 boundaries.e2d (Natural Earth landmass + borders)
     let mut boundaries = Vec::new();
     if let Some(bp) = &cfg.boundaries_e2d {
@@ -867,7 +919,7 @@ fn load_dataset_vectors(
         max_lat.clamp(-85.0, 85.0),
     ];
 
-    Ok((roads, polys, pois, boundaries, bounds))
+    Ok((roads, polys, pois, traffic_controls, boundaries, bounds))
 }
 
 // ---------------------------------------------------------------------------
@@ -958,6 +1010,7 @@ fn encode_tile_mvt(
     roads: &[&GeoRoad],
     polys: &[&GeoPoly],
     pois: &[&GeoPoi],
+    tcs: &[&GeoTrafficControl],
     boundaries: &[&GeoBoundary],
 ) -> Option<Vec<u8>> {
     let n = (1u32 << z) as f64;
@@ -1078,10 +1131,28 @@ fn encode_tile_mvt(
         p_layer.add_point(fx.round() as i32, fy.round() as i32, props);
     }
 
+    let mut tc_layer = MvtLayerBuilder::new("traffic_controls");
+    if z >= 9 {
+        for tc in tcs {
+            let (fx, fy) = to_tile(tc.lng as f64, tc.lat as f64);
+            let mut props = vec![
+                ("kind", PropVal::Str(tc.kind.clone())),
+                ("value", PropVal::Uint(tc.value as u64)),
+                ("bearing", PropVal::Uint((tc.bearing_deg.rem_euclid(360.0)).round() as u64)),
+                ("is_fake", PropVal::Uint(u64::from(tc.is_fake))),
+            ];
+            if !tc.icon.is_empty() {
+                props.push(("icon", PropVal::Str(tc.icon.clone())));
+            }
+            tc_layer.add_point(fx.round() as i32, fy.round() as i32, props);
+        }
+    }
+
     if b_layer.features.is_empty()
         && a_layer.features.is_empty()
         && r_layer.features.is_empty()
         && p_layer.features.is_empty()
+        && tc_layer.features.is_empty()
     {
         return None;
     }
@@ -1091,6 +1162,7 @@ fn encode_tile_mvt(
     a_layer.encode(&mut tile_pb);
     r_layer.encode(&mut tile_pb);
     p_layer.encode(&mut tile_pb);
+    tc_layer.encode(&mut tile_pb);
     if tile_pb.data.is_empty() {
         None
     } else {
@@ -1099,7 +1171,7 @@ fn encode_tile_mvt(
 }
 
 pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, CoreError> {
-    let (roads, polys, pois, boundaries, bounds) = load_dataset_vectors(cfg)?;
+    let (roads, polys, pois, traffic_controls, boundaries, bounds) = load_dataset_vectors(cfg)?;
     let min_z = cfg.min_zoom.min(cfg.max_zoom);
     let max_z = cfg.max_zoom.max(min_z);
 
@@ -1177,6 +1249,18 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
             poi_bins.entry((wx.floor() as u32, wy.floor() as u32)).or_default().push(idx);
         }
 
+        let mut tc_bins: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        if z >= 9 {
+            for (idx, tc) in traffic_controls.iter().enumerate() {
+                let wx = lng_to_world_x(tc.lng as f64, nf);
+                let wy = lat_to_world_y(tc.lat as f64, nf);
+                if wx < 0.0 || wy < 0.0 || wx >= nf || wy >= nf {
+                    continue;
+                }
+                tc_bins.entry((wx.floor() as u32, wy.floor() as u32)).or_default().push(idx);
+            }
+        }
+
         // Only emit tiles covering the dataset bounds (+ small padding)
         let b_x0 = (lng_to_world_x(bounds[0], nf) - 1.0).floor().max(0.0) as u32;
         let b_x1 = (lng_to_world_x(bounds[2], nf) + 1.0).floor().min(nf - 1.0) as u32;
@@ -1191,6 +1275,9 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
             coords.insert(k);
         }
         for &k in poi_bins.keys() {
+            coords.insert(k);
+        }
+        for &k in tc_bins.keys() {
             coords.insert(k);
         }
         if !boundaries.is_empty() {
@@ -1231,12 +1318,16 @@ pub fn build_pmtiles(cfg: &PmtilesBuildConfig) -> Result<PmtilesBuildSummary, Co
                     .get(&(tx, ty))
                     .map(|v| v.iter().map(|&i| &pois[i]).collect())
                     .unwrap_or_default();
+                let tc_refs: Vec<&GeoTrafficControl> = tc_bins
+                    .get(&(tx, ty))
+                    .map(|v| v.iter().map(|&i| &traffic_controls[i]).collect())
+                    .unwrap_or_default();
                 let bd_refs: Vec<&GeoBoundary> = boundaries
                     .iter()
                     .filter(|b| bbox_intersects(b.bbox, tile_bbox))
                     .collect();
 
-                let raw = encode_tile_mvt(z, tx, ty, &r_refs, &pl_refs, &p_refs, &bd_refs)?;
+                let raw = encode_tile_mvt(z, tx, ty, &r_refs, &pl_refs, &p_refs, &tc_refs, &bd_refs)?;
                 let gz = gzip_bytes(&raw, Compression::fast()).ok()?;
                 Some((zxy_to_tile_id(z, tx, ty), gz))
             })
@@ -1941,7 +2032,7 @@ mod tests {
             country: "germany".into(),
             icon: String::new(),
         };
-        let tile = encode_tile_mvt(5, 16, 10, &[&road], &[], &[&poi], &[]).expect("tile encoded");
+        let tile = encode_tile_mvt(5, 16, 10, &[&road], &[], &[&poi], &[], &[]).expect("tile encoded");
         assert!(tile.len() > 20);
         // Quick sanity check: contains UTF-8 city name bytes
         assert!(tile.windows("Test City".len()).any(|w| w == b"Test City"));

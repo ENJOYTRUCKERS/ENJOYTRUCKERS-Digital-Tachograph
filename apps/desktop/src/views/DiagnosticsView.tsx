@@ -42,8 +42,8 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
   onBack,
 }) => {
   return (
-    <div className="flex-1 bg-[#0c0f1a] flex flex-col justify-between overflow-hidden min-h-0">
-      <div className="h-11 bg-gradient-to-b from-[#3fa7da] to-[#2e8ec0] px-4 flex items-center justify-between text-white shrink-0">
+    <div className="flex-1 bg-black flex flex-col justify-between overflow-hidden min-h-0">
+      <div className="h-11 bg-[#0c6b73] px-4 flex items-center justify-between text-white shrink-0">
         <span className="flex items-center gap-2 font-bold text-lg">
           <Stethoscope className="w-5 h-5" />
           点検・システム診断
@@ -52,7 +52,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
           type="button"
           onClick={onRunDiagnostics}
           disabled={isRunning}
-          className="px-2.5 py-1 bg-[#1e6a92] hover:bg-[#247ba8] text-white text-xs font-bold flex items-center gap-1 rounded-[2px]"
+          className="px-2.5 py-1 bg-[#0a5a61] hover:bg-[#0e7a82] text-white text-xs font-bold flex items-center gap-1 rounded-[2px]"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${isRunning ? "animate-spin" : ""}`} />
           再診断
@@ -63,7 +63,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
         {report ? (
           <>
             <div className="grid grid-cols-3 gap-2 text-xs">
-              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 flex items-center justify-between">
+              <div className="bg-[#141519] border border-[#2a2c32] p-2.5 flex items-center justify-between">
                 <span className="text-zinc-300">認証トークン</span>
                 <span
                   className={`font-bold ${
@@ -73,7 +73,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                   {report.tokenConfigured ? "OK" : "未設定"}
                 </span>
               </div>
-              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 flex items-center justify-between">
+              <div className="bg-[#141519] border border-[#2a2c32] p-2.5 flex items-center justify-between">
                 <span className="text-zinc-300">ポータル通信</span>
                 <span
                   className={`font-bold ${
@@ -83,7 +83,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                   {report.portalReachable ? "正常" : "切断"}
                 </span>
               </div>
-              <div className="bg-[#151828] border border-[#2a2e45] p-2.5 flex items-center justify-between">
+              <div className="bg-[#141519] border border-[#2a2c32] p-2.5 flex items-center justify-between">
                 <span className="text-zinc-300">未送信キュー</span>
                 <span className="font-bold text-white tabular-nums">
                   {report.pendingQueueCount} 件
@@ -92,7 +92,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             </div>
 
             <div className="grid grid-cols-2 gap-2 text-[11px]">
-              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="bg-[#141519] border border-[#2a2c32] px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <span className="text-zinc-400">テレメトリ受信ポート</span>
                 <span
                   className={`font-mono font-bold ${
@@ -110,7 +110,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                       }`}
                 </span>
               </div>
-              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="bg-[#141519] border border-[#2a2c32] px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <span className="text-zinc-400">LANコンパニオンポート</span>
                 <span
                   className={`font-mono font-bold ${
@@ -132,7 +132,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             )}
 
             <div className="grid grid-cols-2 gap-2 text-[11px]">
-              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="bg-[#141519] border border-[#2a2c32] px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <span className="text-zinc-400 shrink-0">配布チャネル / 更新</span>
                 <span className="font-bold text-white text-right truncate">
                   {report.distributionChannel === "microsoft_store"
@@ -152,7 +152,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                               : "通常インストーラー版 (起動時・待機時自動更新)"}
                 </span>
               </div>
-              <div className="bg-[#151828] border border-[#2a2e45] px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <div className="bg-[#141519] border border-[#2a2c32] px-2.5 py-1.5 flex items-center justify-between gap-2">
                 <span className="text-zinc-400">同梱DLL</span>
                 <span
                   className={`font-mono font-bold ${
@@ -182,7 +182,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             {report.games.map((g) => (
               <div
                 key={g.path}
-                className="bg-[#151828] border border-[#2a2e45] p-2.5 text-xs space-y-1"
+                className="bg-[#141519] border border-[#2a2c32] p-2.5 text-xs space-y-1"
               >
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-white">{g.game}</span>
@@ -212,7 +212,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             ))}
 
             {report.games.length === 0 && (
-              <div className="bg-[#151828] border border-[#2a2e45] p-3 text-xs text-amber-300">
+              <div className="bg-[#141519] border border-[#2a2c32] p-3 text-xs text-amber-300">
                 ETS2 / ATS インストール先が未検出です。ゲーム起動後に「DLL/INI修復」を実行してください。
               </div>
             )}
@@ -236,11 +236,11 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
         )}
       </div>
 
-      <div className="bg-[#222436] px-3 py-2 border-t border-[#32344a] flex items-center gap-1.5 shrink-0">
+      <div className="bg-[#1a1b1f] px-3 py-2 border-t border-[#2c2e33] flex items-center gap-1.5 shrink-0">
         <button
           type="button"
           onClick={onBack}
-          className="h-10 px-4 bg-[#525074] hover:bg-[#62608a] text-white text-xs font-bold rounded-[2px]"
+          className="h-10 px-4 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold rounded-[2px]"
         >
           戻る
         </button>
@@ -248,14 +248,14 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
           type="button"
           onClick={onSyncDlc}
           disabled={isSyncingDlc}
-          className="h-10 px-3 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-xs font-bold rounded-[2px]"
+          className="h-10 px-3 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold rounded-[2px]"
         >
           {isSyncingDlc ? "DLC同期中..." : "DLC同期"}
         </button>
         <button
           type="button"
           onClick={onFlushQueue}
-          className="h-10 px-3 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-xs font-bold rounded-[2px]"
+          className="h-10 px-3 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold rounded-[2px]"
         >
           未送信再送
         </button>
@@ -264,7 +264,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
             type="button"
             onClick={onSyncCities}
             disabled={isSyncingCities}
-            className="h-10 px-3 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-xs font-bold rounded-[2px]"
+            className="h-10 px-3 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold rounded-[2px]"
           >
             {isSyncingCities ? "抽出中..." : "都市辞書"}
           </button>
@@ -273,7 +273,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
           type="button"
           onClick={onManualInstallPlugin}
           disabled={isRepairing}
-          className="ml-auto h-10 px-3 bg-[#4e4c73] hover:bg-[#5c5a86] text-white text-xs font-bold rounded-[2px]"
+          className="ml-auto h-10 px-3 bg-[#3d3f44] hover:bg-[#4c4e54] text-white text-xs font-bold rounded-[2px]"
           title="ETS2 / ATS のフォルダを手動で指定して DLL / INI を配置します"
         >
           手動フォルダ配置
@@ -282,7 +282,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
           type="button"
           onClick={onRepairPlugin}
           disabled={isRepairing}
-          className="h-10 px-4 bg-gradient-to-b from-[#55b9ea] to-[#3999cb] hover:from-[#65c4f2] hover:to-[#45a5d6] text-white text-xs font-bold rounded-[2px]"
+          className="h-10 px-4 bg-[#0e7a82] hover:bg-[#1398a3] text-white text-xs font-bold rounded-[2px]"
         >
           {isRepairing ? "修復中..." : "DLL/INI修復"}
         </button>

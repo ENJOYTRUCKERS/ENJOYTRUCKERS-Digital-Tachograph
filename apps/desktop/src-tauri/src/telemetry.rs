@@ -871,6 +871,8 @@ pub struct AppConfig {
     pub feature_flags: HashMap<String, bool>,
     #[serde(default)]
     pub dashcam: crate::dashcam::DashcamConfig,
+    #[serde(default)]
+    pub local_3d: crate::local_3d_cache::Local3dConfig,
 }
 
 impl Default for AppConfig {
@@ -901,6 +903,7 @@ impl Default for AppConfig {
             custom_work_labels: HashMap::new(),
             feature_flags: HashMap::new(),
             dashcam: crate::dashcam::DashcamConfig::default(),
+            local_3d: crate::local_3d_cache::Local3dConfig::default(),
         }
     }
 }

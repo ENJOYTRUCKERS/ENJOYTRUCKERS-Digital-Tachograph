@@ -224,5 +224,26 @@ describe("powerStateMachine", () => {
         isAuthenticatedDriver: false,
       })
     ).toBe("login");
+
+    // Cold boot with WAL-restored Working/Resting session must still show login first when unauthenticated
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Working",
+        workType: "driving",
+        isAuthenticatedDriver: false,
+      })
+    ).toBe("login");
+
+    expect(
+      resolvePostSplashView({
+        isTraineeOnly: false,
+        isAcademyTestMode: false,
+        workStatus: "Resting",
+        workType: "rest",
+        isAuthenticatedDriver: false,
+      })
+    ).toBe("login");
   });
 });

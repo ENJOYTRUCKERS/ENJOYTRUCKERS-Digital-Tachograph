@@ -9,6 +9,7 @@ pub mod game_audio;
 pub mod geofence;
 pub mod hardware_peripherals;
 pub mod in_game_bridge;
+pub mod local_3d_cache;
 pub mod mp4_concat;
 pub mod native_capture;
 pub mod overlay;
@@ -1512,6 +1513,7 @@ pub fn run() {
             self_updater_enabled,
         ))
         .setup(move |app| {
+            app.manage(local_3d_cache::Local3dManager::start(app.handle()));
             let args: Vec<String> = std::env::args().collect();
             let start_minimized = args.contains(&"--minimized".to_string())
                 || auto_updater::consume_restore_hidden_marker(&app.handle());
@@ -1624,14 +1626,11 @@ pub fn run() {
             let init_token = init_cfg.telemetry_token.clone();
 
             // Load persisted overlay / in-cab / window display settings
+            // Keep the startup window in normal 800x480 interactive mode until a game is detected.
             {
                 let ov_mgr = app.state::<overlay::OverlayManager>();
                 if let Ok(mut g) = ov_mgr.state.lock() {
                     g.opacity = init_cfg.overlay_opacity.clamp(0.25, 1.0);
-                    if init_cfg.in_cab.enabled {
-                        g.enabled = true;
-                        g.always_on_top = true;
-                    }
                 }
                 if let Ok(mut g) = ov_mgr.in_cab_config.lock() {
                     *g = init_cfg.in_cab.clone();
@@ -2124,6 +2123,9 @@ pub fn run() {
             native_capture::start_native_academy_recording,
             native_capture::capture_native_academy_frame,
             native_capture::stop_native_academy_recording,
+            local_3d_cache::get_local_3d_status,
+            local_3d_cache::set_local_3d_settings,
+            local_3d_cache::clear_local_3d_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

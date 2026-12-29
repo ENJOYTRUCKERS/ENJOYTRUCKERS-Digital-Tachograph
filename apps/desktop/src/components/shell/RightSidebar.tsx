@@ -67,7 +67,11 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     "bg-[#232427] text-[#66686e] border-b border-[#18191c] cursor-not-allowed";
 
   const roadDisabled = isActiveWork;
-  const loadedDisabled = false;
+  const loadedDisabled =
+    isActiveWork &&
+    workState.work_type !== "loading" &&
+    workState.work_type !== "unloading" &&
+    workState.work_type !== "bus_boarding";
   const cameraDisabled = isCapturingDashcam || !featureFlags.feat_auto_dashcam;
   const contactDisabled =
     !compact && (isDrivingMoving || !featureFlags.feat_office_chat);

@@ -1449,8 +1449,9 @@ pub fn spawn_alt_d_hotkey_listener(
                         }
                     }
 
-                    let (rt_snap, rt_changed) = {
+                    let (rt_snap, rt_changed, game_just_exited) = {
                         let mut rt = in_cab_rt_arc.lock().unwrap();
+                        let was_detected = prev_game_detected;
                         let detected = game_opt.is_some();
                         let fg = game_opt.map(|g| g.is_foreground).unwrap_or(false);
                         let (gx, gy, gw, gh) = game_opt
@@ -1473,15 +1474,45 @@ pub fn spawn_alt_d_hotkey_listener(
                         if detected {
                             prev_game_rect = Some((gx, gy, gw, gh));
                         }
-                        (rt.clone(), changed)
+                        (rt.clone(), changed, was_detected && !detected)
                     };
 
                     if rt_changed {
                         let _ = app.emit("in_cab_runtime_changed", &rt_snap);
                     }
 
-                    // Auto-follow game window & auto-hide when game loses focus (unless interacting/placing)
-                    if in_cab_cfg.enabled && in_cab_cfg.auto_show_with_game && !rt_snap.interaction_mode && !rt_snap.placement_mode {
+                    // Restore normal 800x480 interactive desktop window when the game exits
+                    // while in-cab mode is enabled, so the window is never stranded click-through.
+                    if in_cab_cfg.enabled && game_just_exited {
+                        let next_ov = {
+                            let mut guard = state_arc.lock().unwrap();
+                            guard.enabled = false;
+                            guard.click_through = false;
+                            guard.always_on_top = false;
+                            guard.clone()
+                        };
+                        let wmgr = app.state::<crate::window_mode::WindowModeManager>();
+                        wmgr.restoring.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = apply_overlay_to_window(&app, &next_ov);
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.set_ignore_cursor_events(false);
+                            set_windows_no_activate(&win, false);
+                            let _ = win.set_resizable(true);
+                            let _ = win.set_decorations(true);
+                            restore_windows_decorations(&win);
+                            let _ = win.set_shadow(true);
+                            let _ = win.set_size(Size::Physical(PhysicalSize::new(800, 480)));
+                            if let Ok(Some(primary)) = win.primary_monitor() {
+                                let mp = *primary.position();
+                                let ms = *primary.size();
+                                let cx = mp.x + ((ms.width as i32 - 800) / 2).max(0);
+                                let cy = mp.y + ((ms.height as i32 - 480) / 2).max(0);
+                                let _ = win.set_position(Position::Physical(PhysicalPosition::new(cx, cy)));
+                            }
+                            let _ = win.show();
+                        }
+                        wmgr.restoring.store(false, std::sync::atomic::Ordering::SeqCst);
+                    } else if in_cab_cfg.enabled && in_cab_cfg.auto_show_with_game && !rt_snap.interaction_mode && !rt_snap.placement_mode {
                         let hide_for_dx11 = should_hide_native_overlay_for_dx11(
                             dx11_nav,
                             in_cab_cfg.hide_overlay_when_dx11_nav_active,

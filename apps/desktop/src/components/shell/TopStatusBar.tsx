@@ -60,7 +60,7 @@ export const TopStatusBar: React.FC<TopStatusBarProps> = ({
     <header
       onMouseDown={handleHeaderMouseDown}
       data-tauri-drag-region={canDrag ? true : undefined}
-      className={`h-8 bg-[#222326] border-b border-[#0d6e75] px-3 flex items-center justify-between select-none shrink-0 ${
+      className={`h-8 bg-[#222326] border-b border-[#0e7a82] px-3 flex items-center justify-between select-none shrink-0 ${
         canDrag ? "cursor-move" : ""
       }`}
     >

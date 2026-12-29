@@ -40,7 +40,7 @@ export const BottomTelemetryBar: React.FC<BottomTelemetryBarProps> = ({
       : workState.break_bank_seconds + workState.current_break_seconds;
 
   return (
-    <footer className="h-7 bg-[#0a0a0c] border-t border-[#2a2b2f] flex items-center px-3 text-[11px] text-[#b8bac0] gap-3.5 w-full shrink-0 select-none">
+    <footer className="h-7 bg-black border-t border-[#2a2b2f] flex items-center px-3 text-[11px] text-[#b8bac0] gap-3.5 w-full shrink-0 select-none">
       <span className="flex items-baseline gap-1">
         <span>連続走行</span>
         <span
