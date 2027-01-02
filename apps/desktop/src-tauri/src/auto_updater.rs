@@ -10,8 +10,26 @@ use crate::earth_sync;
 use crate::game_audio;
 use crate::native_capture;
 use crate::recorder;
-use crate::telemetry::{now_unix_secs, WorkStatus};
+use crate::telemetry::{
+    normalize_auto_update_mode, normalize_update_channel, now_unix_secs, read_app_config,
+    write_app_config, WorkStatus, PORTAL_BASE_URL,
+};
 use crate::AppState;
+
+pub fn build_updater_endpoint(channel: &str) -> String {
+    let ch = normalize_update_channel(channel);
+    format!("{}/api/desktop/updater?channel={}", PORTAL_BASE_URL, ch)
+}
+
+pub fn is_prerelease_version(version: &str) -> bool {
+    version.contains("-dev.") || version.contains('-')
+}
+
+pub fn should_allow_channel_switch_install(current_version: &str, target_channel: &str) -> bool {
+    let ch = normalize_update_channel(target_channel);
+    let current_is_dev = is_prerelease_version(current_version);
+    (ch == "dev" && !current_is_dev) || (ch == "public" && current_is_dev)
+}
 
 /// 起動直後に即時アップデート確認を行う（遅延なし）
 pub const INITIAL_CHECK_DELAY_SECS: u64 = 0;
@@ -238,6 +256,9 @@ pub fn consume_restore_hidden_marker(app: &AppHandle) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct AutoUpdaterStatus {
     pub enabled: bool,
+    pub channel: String,
+    pub auto_update_mode: String,
+    pub update_ready_for_manual_install: bool,
     pub phase: String,
     pub current_version: String,
     pub available_version: Option<String>,
@@ -250,24 +271,45 @@ pub struct AutoUpdaterManager {
     last_app_activity_unix: AtomicU64,
     #[allow(dead_code)]
     loop_started: AtomicBool,
+    manual_check_requested: AtomicBool,
+    manual_install_requested: AtomicBool,
+    allow_downgrade_once: AtomicBool,
     wake_signal: (Mutex<bool>, Condvar),
     status: Mutex<AutoUpdaterStatus>,
 }
 
 impl AutoUpdaterManager {
     pub fn new(current_version: String, enabled: bool) -> Self {
+        Self::new_with_prefs(current_version, enabled, "public".to_string(), "auto".to_string())
+    }
+
+    pub fn new_with_prefs(
+        current_version: String,
+        enabled: bool,
+        channel: String,
+        auto_update_mode: String,
+    ) -> Self {
+        let norm_channel = normalize_update_channel(&channel);
+        let norm_mode = normalize_auto_update_mode(&auto_update_mode);
+        let initial_phase = if !enabled || norm_mode == "off" {
+            "disabled".to_string()
+        } else {
+            "idle".to_string()
+        };
         Self {
             // 0 = 未操作。起動直後の自動表示だけで操作中扱いにならないようにする
             last_app_activity_unix: AtomicU64::new(0),
             loop_started: AtomicBool::new(false),
+            manual_check_requested: AtomicBool::new(false),
+            manual_install_requested: AtomicBool::new(false),
+            allow_downgrade_once: AtomicBool::new(false),
             wake_signal: (Mutex::new(false), Condvar::new()),
             status: Mutex::new(AutoUpdaterStatus {
                 enabled,
-                phase: if enabled {
-                    "idle".to_string()
-                } else {
-                    "disabled".to_string()
-                },
+                channel: norm_channel,
+                auto_update_mode: norm_mode,
+                update_ready_for_manual_install: false,
+                phase: initial_phase,
                 current_version,
                 available_version: None,
                 last_checked_unix: None,
@@ -292,10 +334,35 @@ impl AutoUpdaterManager {
     }
 
     pub fn request_immediate_check(&self) {
+        self.manual_check_requested.store(true, Ordering::SeqCst);
         let (lock, cvar) = &self.wake_signal;
         if let Ok(mut requested) = lock.lock() {
             *requested = true;
             cvar.notify_all();
+        }
+    }
+
+    pub fn request_manual_install(&self, allow_downgrade: bool) {
+        self.allow_downgrade_once
+            .store(allow_downgrade, Ordering::SeqCst);
+        self.manual_install_requested.store(true, Ordering::SeqCst);
+        self.manual_check_requested.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &self.wake_signal;
+        if let Ok(mut requested) = lock.lock() {
+            *requested = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn take_manual_check_flag(&self) -> bool {
+        self.manual_check_requested.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn take_manual_install_request(&self) -> Option<bool> {
+        if self.manual_install_requested.swap(false, Ordering::SeqCst) {
+            Some(self.allow_downgrade_once.swap(false, Ordering::SeqCst))
+        } else {
+            None
         }
     }
 
@@ -328,6 +395,9 @@ impl AutoUpdaterManager {
             Ok(s) => s.clone(),
             Err(_) => AutoUpdaterStatus {
                 enabled: false,
+                channel: "public".to_string(),
+                auto_update_mode: "auto".to_string(),
+                update_ready_for_manual_install: false,
                 phase: "error".to_string(),
                 current_version: env!("CARGO_PKG_VERSION").to_string(),
                 available_version: None,
@@ -375,6 +445,62 @@ pub fn notify_user_activity(state: State<'_, AutoUpdaterManager>) {
 #[tauri::command]
 pub fn trigger_update_check(state: State<'_, AutoUpdaterManager>) -> AutoUpdaterStatus {
     state.request_immediate_check();
+    state.snapshot_status()
+}
+
+#[tauri::command]
+pub fn set_updater_preferences(
+    app: AppHandle,
+    state: State<'_, AutoUpdaterManager>,
+    channel: String,
+    auto_update_mode: String,
+) -> Result<AutoUpdaterStatus, String> {
+    let norm_channel = normalize_update_channel(&channel);
+    let norm_mode = normalize_auto_update_mode(&auto_update_mode);
+
+    let mut cfg = read_app_config(&app);
+    let channel_changed = cfg.update_channel != norm_channel;
+    cfg.update_channel = norm_channel.clone();
+    cfg.auto_update_mode = norm_mode.clone();
+    write_app_config(&app, &cfg)?;
+
+    state.update_status(&app, |st| {
+        st.channel = norm_channel.clone();
+        st.auto_update_mode = norm_mode.clone();
+        if norm_mode == "off" {
+            st.phase = "disabled".to_string();
+            st.blocked_reason = None;
+            st.update_ready_for_manual_install = st.available_version.is_some();
+        } else if st.phase == "disabled" {
+            st.phase = "idle".to_string();
+        }
+        if channel_changed {
+            st.available_version = None;
+            st.update_ready_for_manual_install = false;
+            st.last_error = None;
+        }
+    });
+
+    if channel_changed || norm_mode != "off" {
+        state.request_immediate_check();
+    }
+
+    Ok(state.snapshot_status())
+}
+
+#[tauri::command]
+pub fn install_available_update(
+    app: AppHandle,
+    state: State<'_, AutoUpdaterManager>,
+    allow_downgrade: Option<bool>,
+) -> AutoUpdaterStatus {
+    let allow = allow_downgrade.unwrap_or(false);
+    state.update_status(&app, |st| {
+        st.phase = "checking".to_string();
+        st.blocked_reason = None;
+        st.last_error = None;
+    });
+    state.request_manual_install(allow);
     state.snapshot_status()
 }
 
@@ -476,16 +602,53 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
         let mut pending_update: Option<(String, Update)> = None;
         let mut staged_update: Option<StagedUpdate> = None;
         let mut last_failed: Option<(String, u64)> = None;
+        let mut last_channel = normalize_update_channel(&read_app_config(&app).update_channel);
         let mut force_check = true;
         let mut is_startup_pass = true;
 
         loop {
             let manager = app.state::<AutoUpdaterManager>();
+            let cfg = read_app_config(&app);
+            let channel = normalize_update_channel(&cfg.update_channel);
+            let mode = normalize_auto_update_mode(&cfg.auto_update_mode);
+
+            if channel != last_channel {
+                last_channel = channel.clone();
+                pending_update = None;
+                staged_update = None;
+                last_failed = None;
+                force_check = true;
+            }
+
+            let manual_install_req = manager.take_manual_install_request();
+            let manual_check = manager.take_manual_check_flag() || manual_install_req.is_some();
+
+            manager.update_status(&app, |st| {
+                st.channel = channel.clone();
+                st.auto_update_mode = mode.clone();
+            });
+
+            if mode == "off" && !manual_check {
+                pending_update = None;
+                staged_update = None;
+                manager.update_status(&app, |st| {
+                    if st.phase != "disabled" && st.phase != "update_available" {
+                        st.phase = "disabled".to_string();
+                        st.blocked_reason = None;
+                    }
+                });
+                if manager.wait_or_wake(Duration::from_secs(IDLE_POLL_INTERVAL_SECS)) {
+                    force_check = true;
+                }
+                continue;
+            }
 
             let should_check = force_check
-                || last_check_instant
-                    .map(|t| t.elapsed() >= Duration::from_secs(CHECK_INTERVAL_SECS))
-                    .unwrap_or(true);
+                || manual_check
+                || (mode != "off"
+                    && last_check_instant
+                        .map(|t| t.elapsed() >= Duration::from_secs(CHECK_INTERVAL_SECS))
+                        .unwrap_or(true));
 
             if should_check {
                 force_check = false;
@@ -498,8 +661,17 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                     });
                 }
 
+                let endpoint_str = build_updater_endpoint(&channel);
+                let allow_channel_switch =
+                    should_allow_channel_switch_install(env!("CARGO_PKG_VERSION"), &channel)
+                        || manual_install_req.unwrap_or(false);
                 let check_res = tauri::async_runtime::block_on(async {
-                    let updater = app.updater()?;
+                    let parsed_url = tauri::Url::parse(&endpoint_str)?;
+                    let mut builder = app.updater_builder().endpoints(vec![parsed_url])?;
+                    if allow_channel_switch {
+                        builder = builder.version_comparator(|current, remote| remote.version != current);
+                    }
+                    let updater = builder.build()?;
                     updater.check().await
                 });
 
@@ -523,7 +695,17 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                             st.last_checked_unix = Some(checked_at);
                             st.available_version = Some(new_ver);
                             st.last_error = None;
-                            if st.phase == "idle" || st.phase == "checking" || st.phase == "error"
+                            st.update_ready_for_manual_install = true;
+                            if mode == "notify_only" || mode == "off" {
+                                st.phase = "update_available".to_string();
+                                st.blocked_reason = None;
+                            } else if allow_channel_switch && manual_install_req.is_none() {
+                                st.phase = "channel_switch_available".to_string();
+                                st.blocked_reason = Some("チャネル切替のため手動確認待ち".to_string());
+                            } else if st.phase == "idle"
+                                || st.phase == "checking"
+                                || st.phase == "error"
+                                || st.phase == "disabled"
                             {
                                 st.phase = "waiting_for_idle".to_string();
                             }
@@ -535,9 +717,14 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                         manager.update_status(&app, |st| {
                             st.last_checked_unix = Some(checked_at);
                             st.available_version = None;
+                            st.update_ready_for_manual_install = false;
                             st.blocked_reason = None;
                             st.last_error = None;
-                            st.phase = "idle".to_string();
+                            st.phase = if mode == "off" {
+                                "disabled".to_string()
+                            } else {
+                                "idle".to_string()
+                            };
                         });
                     }
                     Err(e) => {
@@ -551,6 +738,73 @@ pub fn spawn_auto_updater_loop(app: AppHandle) {
                         });
                     }
                 }
+            }
+
+            // Explicit user-triggered install works in any mode (notify_only, off, channel switch)
+            if manual_install_req.is_some() {
+                if let Some((dl_ver, dl_update)) = pending_update.take() {
+                    manager.update_status(&app, |st| {
+                        st.phase = "downloading".to_string();
+                        st.available_version = Some(dl_ver.clone());
+                        st.blocked_reason = None;
+                        st.last_error = None;
+                    });
+                    match tauri::async_runtime::block_on(dl_update.download(|_, _| {}, || {})) {
+                        Ok(bytes) => {
+                            let wrote_marker = mark_restore_hidden_if_needed(&app);
+                            manager.update_status(&app, |st| {
+                                st.phase = "installing".to_string();
+                                st.available_version = Some(dl_ver.clone());
+                                st.blocked_reason = None;
+                                st.last_error = None;
+                            });
+                            match dl_update.install(&bytes) {
+                                Ok(()) => {
+                                    #[cfg(not(target_os = "windows"))]
+                                    app.restart();
+                                }
+                                Err(e) => {
+                                    if wrote_marker {
+                                        clear_restore_hidden_marker(&app);
+                                    }
+                                    manager.update_status(&app, |st| {
+                                        st.phase = "error".to_string();
+                                        st.last_error = Some(e.to_string());
+                                    });
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            manager.update_status(&app, |st| {
+                                st.phase = "error".to_string();
+                                st.last_error = Some(e.to_string());
+                            });
+                        }
+                    }
+                }
+                is_startup_pass = false;
+                if manager.wait_or_wake(Duration::from_secs(IDLE_POLL_INTERVAL_SECS)) {
+                    force_check = true;
+                }
+                continue;
+            }
+
+            // In notify_only or off mode, never auto-download or auto-install
+            if mode != "auto" {
+                is_startup_pass = false;
+                if manager.wait_or_wake(Duration::from_secs(IDLE_POLL_INTERVAL_SECS)) {
+                    force_check = true;
+                }
+                continue;
+            }
+
+            // Wait for explicit user confirmation when switching between Public and Developer channels
+            if should_allow_channel_switch_install(env!("CARGO_PKG_VERSION"), &channel) {
+                is_startup_pass = false;
+                if manager.wait_or_wake(Duration::from_secs(IDLE_POLL_INTERVAL_SECS)) {
+                    force_check = true;
+                }
+                continue;
             }
 
             let snap = collect_idle_safety_snapshot(&app, now_unix_secs());
@@ -958,5 +1212,25 @@ mod tests {
         assert!(!marker.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn channel_endpoints_and_switch_detection() {
+        assert_eq!(
+            build_updater_endpoint("public"),
+            "https://portal.truckers.jp/api/desktop/updater?channel=public"
+        );
+        assert_eq!(
+            build_updater_endpoint("dev"),
+            "https://portal.truckers.jp/api/desktop/updater?channel=dev"
+        );
+        assert_eq!(
+            build_updater_endpoint("unknown"),
+            "https://portal.truckers.jp/api/desktop/updater?channel=public"
+        );
+        assert!(should_allow_channel_switch_install("0.1.73", "dev"));
+        assert!(should_allow_channel_switch_install("0.1.74-dev.2", "public"));
+        assert!(!should_allow_channel_switch_install("0.1.73", "public"));
+        assert!(!should_allow_channel_switch_install("0.1.74-dev.2", "dev"));
     }
 }

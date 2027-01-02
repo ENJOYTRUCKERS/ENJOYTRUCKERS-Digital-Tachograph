@@ -390,8 +390,9 @@ bool IsOffroadSubstance(const std::string& name) {
            lower.find("shingle") != std::string::npos;
 }
 
+// Caller MUST hold state_mutex. Never re-lock state_mutex here (std::mutex is non-recursive
+// and re-locking throws std::system_error resource_deadlock_would_occur, crashing the game).
 void RecomputeWheelOffroadLocked() {
-    std::lock_guard<std::mutex> lock(state_mutex);
     bool offroad = false;
     for (size_t i = 0; i < kTrackedWheels; ++i) {
         if (!current_state.wheel_on_ground[i]) continue;
@@ -943,7 +944,10 @@ static void ParseInputCommandsFromResponse(const std::string& body) {
 
 static SCSAPI_VOID enjoy_input_active_cb(const scs_u8_t active, const scs_context_t context) {
     UNUSED(context);
-    input_device_active.store(active != 0);
+    try {
+        input_device_active.store(active != 0);
+    } catch (...) {
+    }
 }
 
 static SCSAPI_RESULT enjoy_input_event_cb(
@@ -952,23 +956,27 @@ static SCSAPI_RESULT enjoy_input_event_cb(
     const scs_context_t context) {
     UNUSED(flags);
     UNUSED(context);
-    if (!event_info) {
+    try {
+        if (!event_info) {
+            return SCS_RESULT_generic_error;
+        }
+        std::lock_guard<std::mutex> lock(input_mutex);
+        if (input_queue.empty()) {
+            return SCS_RESULT_not_found;
+        }
+        PendingInputPulse& front = input_queue.front();
+        event_info->input_index = front.input_index;
+        if (!front.press_sent) {
+            event_info->value_bool.value = 1;
+            front.press_sent = true;
+        } else {
+            event_info->value_bool.value = 0;
+            input_queue.pop_front();
+        }
+        return SCS_RESULT_ok;
+    } catch (...) {
         return SCS_RESULT_generic_error;
     }
-    std::lock_guard<std::mutex> lock(input_mutex);
-    if (input_queue.empty()) {
-        return SCS_RESULT_not_found;
-    }
-    PendingInputPulse& front = input_queue.front();
-    event_info->input_index = front.input_index;
-    if (!front.press_sent) {
-        event_info->value_bool.value = 1;
-        front.press_sent = true;
-    } else {
-        event_info->value_bool.value = 0;
-        input_queue.pop_front();
-    }
-    return SCS_RESULT_ok;
 }
 
 void WaitInterruptible(uint32_t ms) {
@@ -977,6 +985,7 @@ void WaitInterruptible(uint32_t ms) {
 }
 
 void DesktopSenderLoop() {
+    try {
 #ifdef _WIN32
     HINTERNET hInternet = InternetOpenA("ENJOYTRUCKERS-Telemetry/2.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) return;
@@ -1121,9 +1130,12 @@ void DesktopSenderLoop() {
         WaitInterruptible(50);
     }
 #endif
+    } catch (...) {
+    }
 }
 
 void PortalFallbackLoop() {
+    try {
 #ifdef _WIN32
     HINTERNET hInternet = InternetOpenA("ENJOYTRUCKERS-Fallback/2.0", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
     if (!hInternet) return;
@@ -1196,12 +1208,15 @@ void PortalFallbackLoop() {
         (void)BuildPortalFallbackJson(copy);
     }
 #endif
+    } catch (...) {
+    }
 }
 
 // Channel callbacks
 SCSAPI_VOID telemetry_frame_start(const scs_event_t event, const void* const event_info, const scs_context_t context) {
     UNUSED(event);
     UNUSED(context);
+    try {
     const auto* info = static_cast<const scs_telemetry_frame_start_t*>(event_info);
     if (!info) return;
 
@@ -1234,11 +1249,14 @@ SCSAPI_VOID telemetry_frame_start(const scs_event_t event, const void* const eve
         low_beam_val,
         elec_val,
         eng_val);
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_paused_or_started(const scs_event_t event, const void* const event_info, const scs_context_t context) {
     UNUSED(event_info);
     UNUSED(context);
+    try {
     std::lock_guard<std::mutex> lock(state_mutex);
     if (event == SCS_TELEMETRY_EVENT_paused) {
         current_state.paused = true;
@@ -1255,11 +1273,14 @@ SCSAPI_VOID telemetry_paused_or_started(const scs_event_t event, const void* con
         current_state.paused = false;
         current_state.last_started_ms = NowMs();
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_dplacement(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
     UNUSED(name);
     UNUSED(index);
+    try {
     if (!value || value->type != SCS_VALUE_TYPE_dplacement) return;
 
     const intptr_t slot = reinterpret_cast<intptr_t>(context);
@@ -1281,12 +1302,15 @@ SCSAPI_VOID telemetry_store_dplacement(const scs_string_t name, const scs_u32_t 
         tr.pitch = static_cast<float>(value->value_dplacement.orientation.pitch * 360.0);
         tr.roll = static_cast<float>(value->value_dplacement.orientation.roll * 360.0);
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_fvector(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
     UNUSED(index);
     UNUSED(context);
-    if (!value || value->type != SCS_VALUE_TYPE_fvector) return;
+    try {
+    if (!value || !name || value->type != SCS_VALUE_TYPE_fvector) return;
 
     std::lock_guard<std::mutex> lock(state_mutex);
     const auto& v = value->value_fvector;
@@ -1329,22 +1353,28 @@ SCSAPI_VOID telemetry_store_fvector(const scs_string_t name, const scs_u32_t ind
         current_state.cabin_angular_vel_y = v.y;
         current_state.cabin_angular_vel_z = v.z;
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_fplacement(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
     UNUSED(name);
     UNUSED(index);
     UNUSED(context);
+    try {
     if (!value || value->type != SCS_VALUE_TYPE_fplacement) return;
 
     std::lock_guard<std::mutex> lock(state_mutex);
     current_state.cabin_offset_x = value->value_fplacement.position.x;
     current_state.cabin_offset_y = value->value_fplacement.position.y;
     current_state.cabin_offset_z = value->value_fplacement.position.z;
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_float(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
-    if (!value || value->type != SCS_VALUE_TYPE_float) return;
+    try {
+    if (!value || !name || value->type != SCS_VALUE_TYPE_float) return;
     const float f = value->value_float.value;
     const intptr_t slot = reinterpret_cast<intptr_t>(context);
 
@@ -1423,11 +1453,14 @@ SCSAPI_VOID telemetry_store_float(const scs_string_t name, const scs_u32_t index
     } else if (std::strcmp(name, SCS_TELEMETRY_TRUCK_CHANNEL_wheel_susp_deflection) == 0 && index < kTrackedWheels) {
         current_state.wheel_susp_deflection[index] = f;
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_u32(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
     UNUSED(context);
-    if (!value || value->type != SCS_VALUE_TYPE_u32) return;
+    try {
+    if (!value || !name || value->type != SCS_VALUE_TYPE_u32) return;
     const uint32_t u = value->value_u32.value;
 
     std::lock_guard<std::mutex> lock(state_mutex);
@@ -1443,12 +1476,15 @@ SCSAPI_VOID telemetry_store_u32(const scs_string_t name, const scs_u32_t index, 
         current_state.wheel_substance[index] = u;
         RecomputeWheelOffroadLocked();
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_s32(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
     UNUSED(index);
     UNUSED(context);
-    if (!value || value->type != SCS_VALUE_TYPE_s32) return;
+    try {
+    if (!value || !name || value->type != SCS_VALUE_TYPE_s32) return;
     const int32_t s = value->value_s32.value;
 
     std::lock_guard<std::mutex> lock(state_mutex);
@@ -1463,10 +1499,13 @@ SCSAPI_VOID telemetry_store_s32(const scs_string_t name, const scs_u32_t index, 
     } else if (std::strcmp(name, SCS_TELEMETRY_CHANNEL_next_mandatory_break) == 0) {
         current_state.mandatory_break = s;
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_store_bool(const scs_string_t name, const scs_u32_t index, const scs_value_t* const value, const scs_context_t context) {
-    if (!value || value->type != SCS_VALUE_TYPE_bool) return;
+    try {
+    if (!value || !name || value->type != SCS_VALUE_TYPE_bool) return;
     const bool b = (value->value_bool.value != 0);
     const intptr_t slot = reinterpret_cast<intptr_t>(context);
 
@@ -1542,11 +1581,14 @@ SCSAPI_VOID telemetry_store_bool(const scs_string_t name, const scs_u32_t index,
         current_state.wheel_on_ground[index] = b;
         RecomputeWheelOffroadLocked();
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_configuration(const scs_event_t event, const void* const event_info, const scs_context_t context) {
     UNUSED(event);
     UNUSED(context);
+    try {
     const auto* info = static_cast<const scs_telemetry_configuration_t*>(event_info);
     if (!info || !info->id) return;
 
@@ -1781,11 +1823,14 @@ SCSAPI_VOID telemetry_configuration(const scs_event_t event, const void* const e
             }
         }
     }
+    } catch (...) {
+    }
 }
 
 SCSAPI_VOID telemetry_gameplay_event(const scs_event_t event, const void* const event_info, const scs_context_t context) {
     UNUSED(event);
     UNUSED(context);
+    try {
     const auto* info = static_cast<const scs_telemetry_gameplay_event_t*>(event_info);
     if (!info || !info->id) return;
 
@@ -1807,11 +1852,14 @@ SCSAPI_VOID telemetry_gameplay_event(const scs_event_t event, const void* const 
         event_queue.pop_front();
     }
     event_queue.push_back(std::move(item));
+    } catch (...) {
+    }
 }
 
 } // namespace
 
 SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_init_params_t* const params) {
+    try {
     if (version != SCS_TELEMETRY_VERSION_1_01) {
         return SCS_RESULT_unsupported;
     }
@@ -1954,6 +2002,7 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
         version_params->register_for_channel(chName, SCS_U32_NIL, SCS_VALUE_TYPE_float, SCS_TELEMETRY_CHANNEL_FLAG_none, telemetry_store_float, trCtx);
     }
 
+#ifndef ENJOY_TELEMETRY_UNIT_TEST
     thread_running.store(true);
     desktop_thread = std::thread(DesktopSenderLoop);
     portal_thread = std::thread(PortalFallbackLoop);
@@ -1962,11 +2011,17 @@ SCSAPI_RESULT scs_telemetry_init(const scs_u32_t version, const scs_telemetry_in
 #else
     enjoy_dx11::Init("", in_game_dx11_enabled);
 #endif
+#endif
 
     return SCS_RESULT_ok;
+    } catch (...) {
+        return SCS_RESULT_generic_error;
+    }
 }
 
 SCSAPI_VOID scs_telemetry_shutdown(void) {
+    try {
+#ifndef ENJOY_TELEMETRY_UNIT_TEST
     enjoy_dx11::Shutdown();
     if (thread_running.exchange(false)) {
         sleep_cv.notify_all();
@@ -1977,9 +2032,13 @@ SCSAPI_VOID scs_telemetry_shutdown(void) {
             portal_thread.join();
         }
     }
+#endif
+    } catch (...) {
+    }
 }
 
 SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_init_params_t* const params) {
+    try {
     if (version != SCS_INPUT_VERSION_1_00) {
         return SCS_RESULT_unsupported;
     }
@@ -1999,12 +2058,18 @@ SCSAPI_RESULT scs_input_init(const scs_u32_t version, const scs_input_init_param
     device.input_event_callback = enjoy_input_event_cb;
 
     return version_params->register_device(&device);
+    } catch (...) {
+        return SCS_RESULT_generic_error;
+    }
 }
 
 SCSAPI_VOID scs_input_shutdown(void) {
+    try {
     input_device_active.store(false);
     std::lock_guard<std::mutex> lock(input_mutex);
     input_queue.clear();
+    } catch (...) {
+    }
 }
 
 #ifdef _WIN32

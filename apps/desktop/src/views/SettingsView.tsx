@@ -28,6 +28,7 @@ import { QrCodeSvg } from "../components/QrCodeSvg";
 import { PeripheralManagerPanel } from "../components/PeripheralManagerPanel";
 import { DashcamSettingsPanel } from "../components/DashcamSettingsPanel";
 import { Local3dSettingsPanel } from "../components/Local3dSettingsPanel";
+import { UpdateAndDiagnosticsPanel } from "../components/UpdateAndDiagnosticsPanel";
 import type {
   CompanionInfo,
   DesktopFeatureFlags,
@@ -40,6 +41,7 @@ import type {
   InCabConfig,
   InCabRuntimeState,
   InGameRenderStatus,
+  MapPlayerVisibility,
   MonitorInfo,
   OverlayState,
   TelemetryPortStatus,
@@ -706,6 +708,8 @@ interface SettingsViewProps {
   drivingPattern: "A" | "B" | "C" | "D";
   dtsTealTheme?: boolean;
   onToggleTealTheme?: () => void;
+  mapPlayerVisibility?: MapPlayerVisibility;
+  onChangeMapPlayerVisibility?: (next: MapPlayerVisibility) => void;
   overlayState: OverlayState;
   companionInfo: CompanionInfo | null;
   featureFlags: DesktopFeatureFlags;
@@ -791,6 +795,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   drivingPattern,
   dtsTealTheme = true,
   onToggleTealTheme,
+  mapPlayerVisibility = "auto",
+  onChangeMapPlayerVisibility,
   overlayState,
   companionInfo,
   featureFlags,
@@ -1791,6 +1797,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         />
 
         <DashcamSettingsPanel />
+
+        <UpdateAndDiagnosticsPanel
+          mapPlayerVisibility={mapPlayerVisibility}
+          onChangeMapPlayerVisibility={(next) => onChangeMapPlayerVisibility?.(next)}
+        />
 
         <div className="bg-[#141519] border border-[#2a2c32] p-2.5">
           <div className="font-bold text-[#64c4ed] mb-2">

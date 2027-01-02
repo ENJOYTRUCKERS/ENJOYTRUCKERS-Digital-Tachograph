@@ -359,7 +359,7 @@ pub fn request_founder_grant(
 
     let mut client_builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::limited(5));
     if is_loopback_url(&base) {
         client_builder = client_builder.no_proxy();
     }
@@ -386,12 +386,6 @@ pub fn request_founder_grant(
         })?;
 
     let status = response.status();
-    if status.is_redirection() {
-        return Err(format!(
-            "Founder認可サーバーがリダイレクトを返したため拒否しました (HTTP {})。",
-            status.as_u16()
-        ));
-    }
     if status.as_u16() == 403 {
         return Err(
             "Founder権限が必要です（ENJOY Earth マップ抽出・LAN同期はFounderアカウント限定です）。"

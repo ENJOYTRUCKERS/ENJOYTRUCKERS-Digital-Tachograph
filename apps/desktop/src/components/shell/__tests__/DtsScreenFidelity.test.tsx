@@ -19,7 +19,7 @@ import { InCabPlacementOverlay } from "../InCabPlacementOverlay";
 const OS_EMOJI_REGEX = /\p{Extended_Pictographic}/u;
 
 const SAMPLE_WORK_STATE: WorkState = {
-  status: "Driving",
+  status: "Working",
   work_type: "driving",
   road_type: "local",
   is_loaded: true,
@@ -96,19 +96,16 @@ const LEGACY_BEZEL_PROFILE: InCabProfile = {
 describe("DTS-G1D3 screen-only fidelity", () => {
   it("renders DtsShell without hardware frame, nameplate, LED lamps, or physical keys", () => {
     const normalHtml = renderToStaticMarkup(
-      React.createElement(
-        DtsShell,
-        {
-          overlayState: {
-            enabled: false,
-            clickThrough: false,
-            alwaysOnTop: false,
-            opacity: 1,
-          },
-          isSos: false,
+      React.createElement(DtsShell, {
+        overlayState: {
+          enabled: false,
+          clickThrough: false,
+          alwaysOnTop: false,
+          opacity: 1,
         },
-        React.createElement("div", null, "SCREEN_CONTENT")
-      )
+        isSos: false,
+        children: React.createElement("div", null, "SCREEN_CONTENT"),
+      })
     );
     expect(normalHtml).toContain("SCREEN_CONTENT");
     expect(normalHtml).not.toContain("border-x-[6px]");
@@ -122,23 +119,20 @@ describe("DTS-G1D3 screen-only fidelity", () => {
 
   it("ignores legacy bezel_enabled=true in in-cab mode", () => {
     const inCabHtml = renderToStaticMarkup(
-      React.createElement(
-        DtsShell,
-        {
-          overlayState: {
-            enabled: true,
-            clickThrough: false,
-            alwaysOnTop: true,
-            opacity: 0.94,
-          },
-          isSos: false,
-          inCabEnabled: true,
-          inCabVisible: true,
-          inCabProfile: LEGACY_BEZEL_PROFILE,
-          telemetry: SAMPLE_TELEMETRY,
+      React.createElement(DtsShell, {
+        overlayState: {
+          enabled: true,
+          clickThrough: false,
+          alwaysOnTop: true,
+          opacity: 0.94,
         },
-        React.createElement("div", null, "INCAB_SCREEN")
-      )
+        isSos: false,
+        inCabEnabled: true,
+        inCabVisible: true,
+        inCabProfile: LEGACY_BEZEL_PROFILE,
+        telemetry: SAMPLE_TELEMETRY,
+        children: React.createElement("div", null, "INCAB_SCREEN"),
+      })
     );
     expect(inCabHtml).toContain("INCAB_SCREEN");
     expect(inCabHtml).not.toContain("border-[6px]");
@@ -200,23 +194,20 @@ describe("DTS-G1D3 screen-only fidelity", () => {
 
   it("scales in-cab content from an 800x480 logical canvas", () => {
     const inCabHtml = renderToStaticMarkup(
-      React.createElement(
-        DtsShell,
-        {
-          overlayState: {
-            enabled: true,
-            clickThrough: false,
-            alwaysOnTop: true,
-            opacity: 0.94,
-          },
-          isSos: false,
-          inCabEnabled: true,
-          inCabVisible: true,
-          inCabProfile: LEGACY_BEZEL_PROFILE,
-          telemetry: SAMPLE_TELEMETRY,
+      React.createElement(DtsShell, {
+        overlayState: {
+          enabled: true,
+          clickThrough: false,
+          alwaysOnTop: true,
+          opacity: 0.94,
         },
-        React.createElement("div", null, "SCALED_CONTENT")
-      )
+        isSos: false,
+        inCabEnabled: true,
+        inCabVisible: true,
+        inCabProfile: LEGACY_BEZEL_PROFILE,
+        telemetry: SAMPLE_TELEMETRY,
+        children: React.createElement("div", null, "SCALED_CONTENT"),
+      })
     );
     expect(inCabHtml).toContain('data-testid="dts-incab-logical-canvas"');
     expect(inCabHtml).toContain("width:800px;height:480px");

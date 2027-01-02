@@ -25,6 +25,7 @@ constexpr uint32_t kCompatDx11Faulted = 1u << 1;
 constexpr uint32_t kCompatHookDelayed = 1u << 2;
 constexpr uint32_t kCompatWarmupDone = 1u << 3;
 constexpr uint32_t kCompatThirdPartyOverlay = 1u << 4;
+constexpr uint32_t kCompatSafeSkipped = 1u << 5;
 
 // Third-party overlay detection bitmask written to SharedFrameHeader::reserved[5]
 constexpr uint32_t kOverlayMaskOverwolf = 1u << 0;
@@ -455,6 +456,7 @@ std::atomic<bool> g_shutting_down(false);
 std::atomic<bool> g_faulted(false);
 std::atomic<bool> g_overwolf_detected(false);
 std::atomic<bool> g_hook_delayed(false);
+std::atomic<bool> g_safe_skipped(false);
 std::atomic<uint32_t> g_overlay_mask(0u);
 std::thread g_init_thread;
 
@@ -644,6 +646,7 @@ uint32_t ComputeCompatFlags() {
     if (g_hook_delayed.load(std::memory_order_relaxed)) flags |= kCompatHookDelayed;
     if (g_warmup_frames.load(std::memory_order_relaxed) >= kWarmupPresentFrames) flags |= kCompatWarmupDone;
     if (g_overlay_mask.load(std::memory_order_relaxed) != 0u) flags |= kCompatThirdPartyOverlay;
+    if (g_safe_skipped.load(std::memory_order_relaxed)) flags |= kCompatSafeSkipped;
     return flags;
 }
 
@@ -1703,6 +1706,17 @@ bool RestoreVTableEntryIfMatch(void** vtable, size_t index, void* expected_hook,
 
 void EnsureContextVTableHooked(ID3D11DeviceContext* ctx) {
     if (!ctx) return;
+    if (g_safe_skipped.load(std::memory_order_relaxed)) return;
+    // Skip OMSetRenderTargets VTable patching if high-risk DXGI proxy overlays loaded late
+    const uint32_t late_mask = DetectThirdPartyOverlayMask();
+    if ((late_mask & (kOverlayMaskReShade | kOverlayMaskSpecialK)) != 0u) {
+        if (!g_safe_skipped.exchange(true, std::memory_order_acq_rel)) {
+            g_overlay_mask.store(late_mask, std::memory_order_relaxed);
+            WriteDiagLogLine("[safe] High-risk DXGI proxy overlay detected late; skipping OMSetRenderTargets hook");
+            UpdateCompatFlagsInSharedMemory();
+        }
+        return;
+    }
     void** vt = *reinterpret_cast<void***>(ctx);
     if (!vt) return;
     const size_t fast_count = g_ctx_hook_count.load(std::memory_order_acquire);
@@ -1734,6 +1748,7 @@ void EnsureContextVTableHooked(ID3D11DeviceContext* ctx) {
 }
 
 void InstallDx11HooksThread() {
+    try {
     // Wait up to 30 seconds for d3d11.dll and dxgi.dll (gracefully skip on OpenGL/Vulkan)
     for (int i = 0; i < 60 && g_running.load(); ++i) {
         if (GetModuleHandleW(L"d3d11.dll") && GetModuleHandleW(L"dxgi.dll")) {
@@ -1770,7 +1785,19 @@ void InstallDx11HooksThread() {
 
     mask = DetectThirdPartyOverlayMask();
     g_overlay_mask.store(mask, std::memory_order_relaxed);
-    if ((mask & (kOverlayMaskOverwolf | kOverlayMaskTruckersMp | kOverlayMaskReShade | kOverlayMaskSpecialK)) != 0u) {
+    if ((mask & (kOverlayMaskReShade | kOverlayMaskSpecialK)) != 0u) {
+        g_safe_skipped.store(true, std::memory_order_relaxed);
+        char skip_line[224] = {};
+        std::snprintf(
+            skip_line,
+            sizeof(skip_line),
+            "[safe] High-risk DXGI proxy overlay detected (mask=0x%X); skipping DX11 VTable hooks for safe coexistence",
+            mask);
+        WriteDiagLogLine(skip_line);
+        UpdateCompatFlagsInSharedMemory();
+        return;
+    }
+    if ((mask & (kOverlayMaskOverwolf | kOverlayMaskTruckersMp)) != 0u) {
         if ((mask & kOverlayMaskOverwolf) != 0u) {
             g_overwolf_detected.store(true, std::memory_order_relaxed);
         }
@@ -1897,6 +1924,11 @@ void InstallDx11HooksThread() {
 
     DestroyWindow(dummy);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    } catch (...) {
+        g_safe_skipped.store(true, std::memory_order_relaxed);
+        WriteDiagLogLine("[safe] Exception caught during DX11 hook init; safely disabled");
+        UpdateCompatFlagsInSharedMemory();
+    }
 }
 
 } // namespace detail
@@ -1913,6 +1945,7 @@ inline void Init(const char* telemetry_ini_path, bool enabled) {
     detail::g_faulted.store(false);
     detail::g_overwolf_detected.store(false);
     detail::g_hook_delayed.store(false);
+    detail::g_safe_skipped.store(false);
     detail::g_overlay_mask.store(0u);
     detail::g_warmup_frames.store(0u);
     {

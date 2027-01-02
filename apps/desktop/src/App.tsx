@@ -53,6 +53,7 @@ import {
   type InCabProfile,
   type InCabRuntimeState,
   type InGameRenderStatus,
+  type MapPlayerVisibility,
   type MonitorInfo,
   type OverlayState,
   type RoadType,
@@ -72,6 +73,7 @@ import {
 import {
   resolveLoadedStateOnWorkFinish,
   resolveWorkStartPhraseId,
+  shouldResumeDrivingAfterFerryOrTrain,
 } from "./lib/phase1Helpers";
 import {
   profileToNormalized,
@@ -434,6 +436,12 @@ function App() {
     useState<string>("");
   const [drivingPattern, setDrivingPattern] = useState<"A" | "B" | "C" | "D">("A");
   const [dtsTealTheme, setDtsTealTheme] = useState(true);
+  const [mapPlayerVisibility, setMapPlayerVisibility] =
+    useState<MapPlayerVisibility>("auto");
+  const mapPlayerVisibilityRef = useRef<MapPlayerVisibility>("auto");
+  useEffect(() => {
+    mapPlayerVisibilityRef.current = mapPlayerVisibility;
+  }, [mapPlayerVisibility]);
   const [customWorkLabels, setCustomWorkLabels] = useState<Record<string, string>>({});
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [voiceCabDsp, setVoiceCabDsp] = useState(false);
@@ -536,6 +544,18 @@ function App() {
   const alerted430ViolRef = useRef(false);
   const lastHazardAlertTimeRef = useRef(0);
   const prevSpeedRef = useRef<number>(0);
+  const ferryStateRef = useRef<{
+    active: boolean;
+    enteredAtMs: number;
+    enteredOdometerKm: number;
+    movingSinceMs: number | null;
+  }>({
+    active: false,
+    enteredAtMs: 0,
+    enteredOdometerKm: 0,
+    movingSinceMs: null,
+  });
+  const ferryResumeInFlightRef = useRef(false);
 
   useEffect(() => {
     workStateRef.current = workState;
@@ -1196,6 +1216,24 @@ function App() {
   useEffect(() => {
     if (!isDesktopTauri) return;
 
+    const handleGlobalError = (event: ErrorEvent) => {
+      invoke("report_frontend_error", {
+        source: "window.error",
+        message: event.message || "Unknown frontend error",
+        stack: event.error?.stack ?? null,
+      }).catch(() => {});
+    };
+    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      invoke("report_frontend_error", {
+        source: "unhandledrejection",
+        message: reason instanceof Error ? reason.message : String(reason ?? "Unhandled promise rejection"),
+        stack: reason instanceof Error ? reason.stack ?? null : null,
+      }).catch(() => {});
+    };
+    window.addEventListener("error", handleGlobalError);
+    window.addEventListener("unhandledrejection", handleUnhandledRejection);
+
     getVersion().then(setAppVersion).catch(() => {});
 
     isEnabled()
@@ -1213,6 +1251,14 @@ function App() {
         setVoiceCabDsp(cfg.voice_extra_cab_eq ?? false);
         setAutoEmptyAfterUnload(cfg.auto_empty_after_unload ?? false);
         setDtsTealTheme(cfg.dts_teal_theme ?? true);
+        if (
+          cfg.map_player_visibility === "auto" ||
+          cfg.map_player_visibility === "vtc_only" ||
+          cfg.map_player_visibility === "hidden"
+        ) {
+          setMapPlayerVisibility(cfg.map_player_visibility);
+          mapPlayerVisibilityRef.current = cfg.map_player_visibility;
+        }
         setCustomWorkLabels(cfg.custom_work_labels ?? {});
         if (cfg.in_cab) {
           setInCabConfig(cfg.in_cab);
@@ -1600,6 +1646,8 @@ function App() {
     });
 
     return () => {
+      window.removeEventListener("error", handleGlobalError);
+      window.removeEventListener("unhandledrejection", handleUnhandledRejection);
       unlistenPortStatus.then((f) => f());
       unlistenInCabCfg.then((f) => f());
       unlistenInCabRt.then((f) => f());
@@ -1979,13 +2027,49 @@ function App() {
       prevSpeedRef.current = currSpeed;
 
       const ws = workStateRef.current;
+      const isFerryOrTrain =
+        ws.work_type === "ferry" || ws.work_type === "train";
+      if (isFerryOrTrain && !ferryStateRef.current.active) {
+        ferryStateRef.current = {
+          active: true,
+          enteredAtMs: Date.now(),
+          enteredOdometerKm: Number(ev.odometer || 0),
+          movingSinceMs: null,
+        };
+      } else if (!isFerryOrTrain && ferryStateRef.current.active) {
+        ferryStateRef.current = {
+          active: false,
+          enteredAtMs: 0,
+          enteredOdometerKm: 0,
+          movingSinceMs: null,
+        };
+      }
+
       if (ws.status !== "Idle" && !ev.paused && currSpeed > 5) {
-        if (
+        const ferryCheck = isFerryOrTrain
+          ? shouldResumeDrivingAfterFerryOrTrain({
+              workType: ws.work_type,
+              paused: Boolean(ev.paused),
+              speedKmh: currSpeed,
+              odometerKm: Number(ev.odometer || 0),
+              enteredAtMs: ferryStateRef.current.enteredAtMs,
+              enteredOdometerKm: ferryStateRef.current.enteredOdometerKm,
+              movingSinceMs: ferryStateRef.current.movingSinceMs,
+              nowMs: Date.now(),
+            })
+          : { shouldResume: false, nextMovingSinceMs: null };
+        if (isFerryOrTrain) {
+          ferryStateRef.current.movingSinceMs = ferryCheck.nextMovingSinceMs;
+        }
+
+        const shouldAutoResume =
+          ws.is_smart_auto_mode &&
           ws.work_type !== "driving" &&
-          ws.work_type !== "ferry" &&
-          ws.work_type !== "train" &&
-          ws.is_smart_auto_mode
-        ) {
+          (!isFerryOrTrain || ferryCheck.shouldResume) &&
+          !ferryResumeInFlightRef.current;
+
+        if (shouldAutoResume) {
+          ferryResumeInFlightRef.current = true;
           const finishLoading = ws.work_type === "loading";
           Promise.resolve(
             finishLoading && !ws.is_loaded
@@ -2013,13 +2097,18 @@ function App() {
                 setCurrentView("driving");
               }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              ferryResumeInFlightRef.current = false;
+            });
         } else if (
           prevSpeed <= 5 &&
           currentViewRef.current === "work_menu"
         ) {
           setCurrentView("driving");
         }
+      } else if (isFerryOrTrain) {
+        ferryStateRef.current.movingSinceMs = null;
       }
 
       // Hazard Hotspot Proximity Warning (feat_hazard_heatmap)
@@ -2194,6 +2283,7 @@ function App() {
               weatherSync: ev.weather_sync ?? "unknown",
               mountedMods: ev.mounted_mods ?? [],
               envDetectionSource: ev.env_detection_source ?? "none",
+              map_player_visibility: mapPlayerVisibilityRef.current,
               nearby_tmp_players: nearbyTmpPlayersRef.current,
               is_430_warning: Boolean(wsState?.is_430_warning),
               continuousDrivingRemainingSec: remain430,
@@ -3886,6 +3976,19 @@ function App() {
               const cfg = await invoke<AppConfig>("get_config");
               await invoke("save_app_preferences", {
                 preferences: { ...cfg, dts_teal_theme: next },
+              });
+            } catch {
+              // ignore
+            }
+          }}
+          mapPlayerVisibility={mapPlayerVisibility}
+          onChangeMapPlayerVisibility={async (next) => {
+            setMapPlayerVisibility(next);
+            mapPlayerVisibilityRef.current = next;
+            try {
+              const cfg = await invoke<AppConfig>("get_config");
+              await invoke("save_app_preferences", {
+                preferences: { ...cfg, map_player_visibility: next },
               });
             } catch {
               // ignore

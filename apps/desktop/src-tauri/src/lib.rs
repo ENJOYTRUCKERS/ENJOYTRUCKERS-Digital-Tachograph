@@ -1,5 +1,6 @@
 pub mod academy_exam;
 pub mod auto_updater;
+pub mod error_reporter;
 pub mod city_extractor;
 pub mod companion_server;
 pub mod dashcam;
@@ -681,6 +682,20 @@ fn save_app_preferences(
     if merged.telemetry_token.trim().is_empty() && !existing.telemetry_token.trim().is_empty() {
         merged.telemetry_token = existing.telemetry_token;
     }
+    // Preserve server-tracked error report dedupe state unless explicitly updated via error_reporter
+    if merged.error_log.last_sent_hash.is_none() {
+        merged.error_log.last_sent_hash = existing.error_log.last_sent_hash;
+    }
+    if merged.error_log.last_sent_unix.is_none() {
+        merged.error_log.last_sent_unix = existing.error_log.last_sent_unix;
+    }
+    merged.update_channel = telemetry::normalize_update_channel(&merged.update_channel);
+    merged.auto_update_mode = telemetry::normalize_auto_update_mode(&merged.auto_update_mode);
+    merged.map_player_visibility =
+        telemetry::normalize_map_player_visibility(&merged.map_player_visibility);
+    merged.error_log.level = telemetry::normalize_error_log_level(&merged.error_log.level);
+    merged.error_log.upload_mode =
+        telemetry::normalize_error_log_upload_mode(&merged.error_log.upload_mode);
     write_app_config(&app, &merged)?;
 
     if let Ok(mut ws) = state.work_state.lock() {
@@ -1513,6 +1528,7 @@ pub fn run() {
             self_updater_enabled,
         ))
         .setup(move |app| {
+            error_reporter::install_panic_hook(&app.handle());
             app.manage(local_3d_cache::Local3dManager::start(app.handle()));
             let args: Vec<String> = std::env::args().collect();
             let start_minimized = args.contains(&"--minimized".to_string())
@@ -1733,8 +1749,21 @@ pub fn run() {
 
             #[cfg(not(feature = "store"))]
             if !plugin_manager::is_store_distribution() {
+                app.state::<auto_updater::AutoUpdaterManager>().update_status(
+                    &app.handle(),
+                    |st| {
+                        st.channel = telemetry::normalize_update_channel(&init_cfg.update_channel);
+                        st.auto_update_mode =
+                            telemetry::normalize_auto_update_mode(&init_cfg.auto_update_mode);
+                        if st.auto_update_mode == "off" {
+                            st.phase = "disabled".to_string();
+                        }
+                    },
+                );
                 auto_updater::spawn_auto_updater_loop(app.handle().clone());
             }
+
+            error_reporter::maybe_auto_upload_on_startup(app.handle().clone());
 
             // Bind local telemetry HTTP receiver with automatic port fallback
             let pref_port = init_cfg.preferred_telemetry_port;
@@ -2023,6 +2052,13 @@ pub fn run() {
             auto_updater::get_auto_updater_status,
             auto_updater::notify_user_activity,
             auto_updater::trigger_update_check,
+            auto_updater::set_updater_preferences,
+            auto_updater::install_available_update,
+            error_reporter::get_error_log_config,
+            error_reporter::save_error_log_config,
+            error_reporter::preview_error_log_bundle,
+            error_reporter::send_error_log_report,
+            error_reporter::report_frontend_error,
             set_work_status,
             set_detailed_work_type,
             set_road_type,

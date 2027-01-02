@@ -444,9 +444,9 @@ pub fn start_companion_loop(
                             .lock()
                             .map(|g| g.trim().to_string())
                             .unwrap_or_default();
-                        if !pin_enabled.load(Ordering::Relaxed)
-                            || (!expected.is_empty() && supplied == expected)
-                        {
+                        let is_auth_valid = !pin_enabled.load(Ordering::Relaxed)
+                            || (!expected.is_empty() && !supplied.is_empty() && supplied == expected);
+                        if is_auth_valid {
                             let sid = generate_random_session_id();
                             if let Ok(mut set) = valid_sessions.lock() {
                                 if set.len() > 64 {

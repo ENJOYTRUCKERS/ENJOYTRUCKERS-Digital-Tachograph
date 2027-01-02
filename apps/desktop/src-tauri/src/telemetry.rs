@@ -81,6 +81,102 @@ fn default_ignition_shutdown_delay_sec() -> u16 {
     5
 }
 
+fn default_update_channel() -> String {
+    "public".to_string()
+}
+
+fn default_auto_update_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_map_player_visibility() -> String {
+    "auto".to_string()
+}
+
+fn default_error_log_level() -> String {
+    "off".to_string()
+}
+
+fn default_error_log_upload_mode() -> String {
+    "manual".to_string()
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ErrorLogConfig {
+    #[serde(default = "default_error_log_level")]
+    pub level: String,
+    #[serde(default = "default_error_log_upload_mode")]
+    pub upload_mode: String,
+    #[serde(default = "default_true")]
+    pub include_game_log: bool,
+    #[serde(default = "default_true")]
+    pub include_game_crash: bool,
+    #[serde(default = "default_true")]
+    pub include_dx11_log: bool,
+    #[serde(default = "default_true")]
+    pub include_app_log: bool,
+    #[serde(default)]
+    pub last_sent_hash: Option<String>,
+    #[serde(default)]
+    pub last_sent_unix: Option<u64>,
+}
+
+impl Default for ErrorLogConfig {
+    fn default() -> Self {
+        Self {
+            level: default_error_log_level(),
+            upload_mode: default_error_log_upload_mode(),
+            include_game_log: true,
+            include_game_crash: true,
+            include_dx11_log: true,
+            include_app_log: true,
+            last_sent_hash: None,
+            last_sent_unix: None,
+        }
+    }
+}
+
+pub fn normalize_update_channel(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("dev") {
+        "dev".to_string()
+    } else {
+        "public".to_string()
+    }
+}
+
+pub fn normalize_auto_update_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "notify_only" | "notify" => "notify_only".to_string(),
+        "off" | "disabled" | "manual" => "off".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+pub fn normalize_map_player_visibility(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vtc_only" | "vtc" => "vtc_only".to_string(),
+        "hidden" | "off" | "none" => "hidden".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+pub fn normalize_error_log_level(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "basic" | "standard" => "basic".to_string(),
+        "detailed" | "full" => "detailed".to_string(),
+        _ => "off".to_string(),
+    }
+}
+
+pub fn normalize_error_log_upload_mode(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("auto") {
+        "auto".to_string()
+    } else {
+        "manual".to_string()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct InCabProfile {
@@ -873,6 +969,14 @@ pub struct AppConfig {
     pub dashcam: crate::dashcam::DashcamConfig,
     #[serde(default)]
     pub local_3d: crate::local_3d_cache::Local3dConfig,
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "default_auto_update_mode")]
+    pub auto_update_mode: String,
+    #[serde(default = "default_map_player_visibility")]
+    pub map_player_visibility: String,
+    #[serde(default)]
+    pub error_log: ErrorLogConfig,
 }
 
 impl Default for AppConfig {
@@ -904,6 +1008,10 @@ impl Default for AppConfig {
             feature_flags: HashMap::new(),
             dashcam: crate::dashcam::DashcamConfig::default(),
             local_3d: crate::local_3d_cache::Local3dConfig::default(),
+            update_channel: default_update_channel(),
+            auto_update_mode: default_auto_update_mode(),
+            map_player_visibility: default_map_player_visibility(),
+            error_log: ErrorLogConfig::default(),
         }
     }
 }
@@ -1044,6 +1152,13 @@ mod tests {
         assert!(!cfg.window_display.always_fullscreen);
         assert!(!cfg.window_display.window_locked);
         assert!(!cfg.voice_extra_cab_eq);
+        assert_eq!(cfg.update_channel, "public");
+        assert_eq!(cfg.auto_update_mode, "auto");
+        assert_eq!(cfg.map_player_visibility, "auto");
+        assert_eq!(cfg.error_log.level, "off");
+        assert_eq!(cfg.error_log.upload_mode, "manual");
+        assert!(cfg.error_log.include_game_log);
+        assert!(cfg.error_log.include_game_crash);
     }
 
     #[test]

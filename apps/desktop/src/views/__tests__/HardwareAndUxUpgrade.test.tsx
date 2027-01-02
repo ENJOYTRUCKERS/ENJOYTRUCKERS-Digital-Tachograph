@@ -281,6 +281,7 @@ describe("Hardware & UX upgrade UI components", () => {
         running: false,
         url: "",
         ip: "",
+        lanIp: null,
         port: 3002,
         activeClients: 0,
         maxClients: 8,

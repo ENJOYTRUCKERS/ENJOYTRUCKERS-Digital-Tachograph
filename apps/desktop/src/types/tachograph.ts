@@ -543,6 +543,55 @@ export interface AppConfig {
   dts_teal_theme?: boolean;
   custom_work_labels?: Record<string, string>;
   feature_flags: Record<string, boolean>;
+  update_channel?: "public" | "dev";
+  auto_update_mode?: "auto" | "notify_only" | "off";
+  map_player_visibility?: "auto" | "vtc_only" | "hidden";
+  error_log?: ErrorLogConfig;
+}
+
+export type UpdateChannel = "public" | "dev";
+export type AutoUpdateMode = "auto" | "notify_only" | "off";
+export type MapPlayerVisibility = "auto" | "vtc_only" | "hidden";
+export type ErrorLogLevel = "off" | "basic" | "detailed";
+export type ErrorLogUploadMode = "manual" | "auto";
+
+export interface ErrorLogConfig {
+  level: ErrorLogLevel;
+  upload_mode: ErrorLogUploadMode;
+  include_game_log: boolean;
+  include_game_crash: boolean;
+  include_dx11_log: boolean;
+  include_app_log: boolean;
+  last_sent_hash?: string | null;
+  last_sent_unix?: number | null;
+}
+
+export interface CollectedLogItem {
+  name: string;
+  sourceKind: string;
+  byteSize: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface ErrorLogBundlePreview {
+  level: ErrorLogLevel;
+  channel: UpdateChannel;
+  appVersion: string;
+  osInfo: string;
+  reportHash: string;
+  totalBytes: number;
+  files: CollectedLogItem[];
+  hasCrashMarker: boolean;
+}
+
+export interface ErrorReportSendResult {
+  sent: boolean;
+  skippedDuplicate: boolean;
+  reportHash: string;
+  statusCode: number | null;
+  message: string;
+  sentUnix: number | null;
 }
 
 export interface OverlayState {
@@ -593,6 +642,9 @@ export interface DistributionInfo {
 
 export interface AutoUpdaterStatus {
   enabled: boolean;
+  channel?: UpdateChannel;
+  autoUpdateMode?: AutoUpdateMode;
+  updateReadyForManualInstall?: boolean;
   phase: string;
   currentVersion: string;
   availableVersion: string | null;

@@ -145,11 +145,19 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({
                           ? `v${updaterStatus.availableVersion || ""} 待機中 (${
                               updaterStatus.blockedReason || "準備完了後に自動適用"
                             })`
-                          : updaterStatus?.phase === "installing"
-                            ? `v${updaterStatus.availableVersion || ""} 自動適用中`
-                            : updaterStatus?.phase === "error"
-                              ? "自動更新エラー (後で再試行)"
-                              : "通常インストーラー版 (起動時・待機時自動更新)"}
+                          : updaterStatus?.phase === "update_available"
+                            ? `v${updaterStatus.availableVersion || ""} 利用可能 (手動更新待ち)`
+                            : updaterStatus?.phase === "channel_switch_available"
+                              ? `v${updaterStatus.availableVersion || ""} チャネル切替準備完了`
+                              : updaterStatus?.phase === "disabled"
+                                ? `自動更新OFF (${updaterStatus.channel === "dev" ? "dev" : "main"})`
+                                : updaterStatus?.phase === "installing"
+                                  ? `v${updaterStatus.availableVersion || ""} 自動適用中`
+                                  : updaterStatus?.phase === "error"
+                                    ? "自動更新エラー (後で再試行)"
+                                    : updaterStatus?.channel === "dev"
+                                      ? "通常インストーラー版 (Developer / dev)"
+                                      : "通常インストーラー版 (起動時・待機時自動更新)"}
                 </span>
               </div>
               <div className="bg-[#141519] border border-[#2a2c32] px-2.5 py-1.5 flex items-center justify-between gap-2">
